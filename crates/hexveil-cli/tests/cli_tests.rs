@@ -557,9 +557,22 @@ fn test_cli_mcp_stdio_subprocess_exposes_14_tools() {
         3,
         "expected 3 JSON-RPC responses, got: {lines:?}"
     );
-    let tool_names: HashSet<&str> = lines[1]["result"]["tools"]
+    let init_resp = lines
+        .iter()
+        .find(|v| v["id"] == json!(1))
+        .unwrap_or_else(|| panic!("missing JSON-RPC response for id=1 in: {lines:?}"));
+    assert!(
+        init_resp.get("result").is_some(),
+        "initialize response failed: {init_resp:?}"
+    );
+
+    let list_resp = lines
+        .iter()
+        .find(|v| v["id"] == json!(2))
+        .unwrap_or_else(|| panic!("missing JSON-RPC response for id=2 in: {lines:?}"));
+    let tool_names: HashSet<&str> = list_resp["result"]["tools"]
         .as_array()
-        .unwrap()
+        .unwrap_or_else(|| panic!("missing result.tools in id=2 response: {list_resp:?}"))
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
@@ -567,7 +580,15 @@ fn test_cli_mcp_stdio_subprocess_exposes_14_tools() {
     assert!(tool_names.contains("open_binary"));
     assert!(tool_names.contains("export_c_project"));
 
-    let cg_text = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
+    let call_resp = lines
+        .iter()
+        .find(|v| v["id"] == json!(3))
+        .unwrap_or_else(|| panic!("missing JSON-RPC response for id=3 in: {lines:?}"));
+    let cg_text = call_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| {
+            panic!("missing result.content[0].text in id=3 response: {call_resp:?}")
+        });
     let cg_val: Value = serde_json::from_str(cg_text).unwrap();
     assert!(cg_val["nodes"].as_array().unwrap().len() >= 2);
 }
