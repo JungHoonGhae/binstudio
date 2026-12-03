@@ -1,0 +1,247 @@
+//! Core `HexIR` scalar/vector types, operators, and 4-ABI definitions.
+
+use hexveil_loader::{BinaryArch, BinaryFormat};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ValueId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BlockId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct VarId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Width {
+    B8,
+    B16,
+    B32,
+    B64,
+    B128,
+}
+
+impl Width {
+    #[inline]
+    pub fn bits(self) -> u32 {
+        match self {
+            Width::B8 => 8,
+            Width::B16 => 16,
+            Width::B32 => 32,
+            Width::B64 => 64,
+            Width::B128 => 128,
+        }
+    }
+
+    #[inline]
+    pub fn mask(self) -> u64 {
+        match self {
+            Width::B8 => 0xff,
+            Width::B16 => 0xffff,
+            Width::B32 => 0xffff_ffff,
+            Width::B64 | Width::B128 => u64::MAX,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BinKind {
+    Add,
+    Sub,
+    Mul,
+    UDiv,
+    SDiv,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Lshr,
+    Ashr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnKind {
+    Neg,
+    Not,
+    Zext,
+    Sext,
+    Trunc,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CmpPred {
+    Eq,
+    Ne,
+    Ult,
+    Ule,
+    Ugt,
+    Uge,
+    Slt,
+    Sle,
+    Sgt,
+    Sge,
+}
+
+impl CmpPred {
+    pub fn invert(self) -> Self {
+        match self {
+            CmpPred::Eq => CmpPred::Ne,
+            CmpPred::Ne => CmpPred::Eq,
+            CmpPred::Ult => CmpPred::Uge,
+            CmpPred::Ule => CmpPred::Ugt,
+            CmpPred::Ugt => CmpPred::Ule,
+            CmpPred::Uge => CmpPred::Ult,
+            CmpPred::Slt => CmpPred::Sge,
+            CmpPred::Sle => CmpPred::Sgt,
+            CmpPred::Sgt => CmpPred::Sle,
+            CmpPred::Sge => CmpPred::Slt,
+        }
+    }
+
+    pub fn is_signed(self) -> bool {
+        matches!(
+            self,
+            CmpPred::Slt | CmpPred::Sle | CmpPred::Sgt | CmpPred::Sge
+        )
+    }
+
+    pub fn is_unsigned(self) -> bool {
+        matches!(
+            self,
+            CmpPred::Ult | CmpPred::Ule | CmpPred::Ugt | CmpPred::Uge
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FlagOpKind {
+    Sub,
+    Add,
+    And,
+    BitTest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallTarget {
+    Direct(u64),
+    Indirect,
+    Named(String),
+}
+
+/// Supported v0.1 calling convention profiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbiKind {
+    Aapcs64,
+    DarwinArm64,
+    SysVAmd64,
+    Win64,
+}
+
+/// Calling convention metadata used during SSA lifting and argument recovery.
+#[derive(Clone, Copy, Debug)]
+pub struct AbiProfile {
+    pub kind: AbiKind,
+    pub sp_reg: u16,
+    pub fp_reg: u16,
+    pub ret_reg: u16,
+    pub arg_regs: &'static [u16],
+    pub callee_saved: &'static [u16],
+    pub variadic_on_stack: bool,
+    pub shadow_space_bytes: u16,
+}
+
+pub const ARM64_SP: u16 = 31;
+pub const ARM64_FP: u16 = 29;
+pub const ARM64_LR: u16 = 30;
+pub const ARM64_ARG_REGS: &[u16] = &[0, 1, 2, 3, 4, 5, 6, 7];
+pub const ARM64_CALLEE_SAVED: &[u16] = &[19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30];
+
+pub const X64_RAX: u16 = 0;
+pub const X64_RCX: u16 = 1;
+pub const X64_RDX: u16 = 2;
+pub const X64_RBX: u16 = 3;
+pub const X64_RSP: u16 = 4;
+pub const X64_RBP: u16 = 5;
+pub const X64_RSI: u16 = 6;
+pub const X64_RDI: u16 = 7;
+pub const X64_R8: u16 = 8;
+pub const X64_R9: u16 = 9;
+pub const X64_SYSV_ARG_REGS: &[u16] = &[X64_RDI, X64_RSI, X64_RDX, X64_RCX, X64_R8, X64_R9];
+pub const X64_SYSV_CALLEE_SAVED: &[u16] = &[X64_RBX, X64_RBP, 12, 13, 14, 15];
+pub const X64_WIN64_ARG_REGS: &[u16] = &[X64_RCX, X64_RDX, X64_R8, X64_R9];
+pub const X64_WIN64_CALLEE_SAVED: &[u16] = &[X64_RBX, X64_RBP, X64_RDI, X64_RSI, 12, 13, 14, 15];
+
+pub const REG_FLAGS: u16 = 64;
+pub const REG_VEC_BASE: u16 = 128;
+
+impl AbiProfile {
+    pub fn for_binary(arch: BinaryArch, format: BinaryFormat) -> Self {
+        match (arch, format) {
+            (BinaryArch::Arm64, BinaryFormat::MachO) => AbiProfile {
+                kind: AbiKind::DarwinArm64,
+                sp_reg: ARM64_SP,
+                fp_reg: ARM64_FP,
+                ret_reg: 0,
+                arg_regs: ARM64_ARG_REGS,
+                callee_saved: ARM64_CALLEE_SAVED,
+                variadic_on_stack: true,
+                shadow_space_bytes: 0,
+            },
+            (BinaryArch::Arm64, _) => AbiProfile {
+                kind: AbiKind::Aapcs64,
+                sp_reg: ARM64_SP,
+                fp_reg: ARM64_FP,
+                ret_reg: 0,
+                arg_regs: ARM64_ARG_REGS,
+                callee_saved: ARM64_CALLEE_SAVED,
+                variadic_on_stack: false,
+                shadow_space_bytes: 0,
+            },
+            (BinaryArch::X86_64, BinaryFormat::Pe) => AbiProfile {
+                kind: AbiKind::Win64,
+                sp_reg: X64_RSP,
+                fp_reg: X64_RBP,
+                ret_reg: X64_RAX,
+                arg_regs: X64_WIN64_ARG_REGS,
+                callee_saved: X64_WIN64_CALLEE_SAVED,
+                variadic_on_stack: false,
+                shadow_space_bytes: 32,
+            },
+            (BinaryArch::X86_64, _) => AbiProfile {
+                kind: AbiKind::SysVAmd64,
+                sp_reg: X64_RSP,
+                fp_reg: X64_RBP,
+                ret_reg: X64_RAX,
+                arg_regs: X64_SYSV_ARG_REGS,
+                callee_saved: X64_SYSV_CALLEE_SAVED,
+                variadic_on_stack: false,
+                shadow_space_bytes: 0,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_four_abi_profiles() {
+        let darwin = AbiProfile::for_binary(BinaryArch::Arm64, BinaryFormat::MachO);
+        assert_eq!(darwin.kind, AbiKind::DarwinArm64);
+        assert!(darwin.variadic_on_stack);
+
+        let aapcs = AbiProfile::for_binary(BinaryArch::Arm64, BinaryFormat::Elf);
+        assert_eq!(aapcs.kind, AbiKind::Aapcs64);
+        assert!(!aapcs.variadic_on_stack);
+
+        let sysv = AbiProfile::for_binary(BinaryArch::X86_64, BinaryFormat::Elf);
+        assert_eq!(sysv.kind, AbiKind::SysVAmd64);
+        assert_eq!(sysv.arg_regs[0], X64_RDI);
+        assert_eq!(sysv.shadow_space_bytes, 0);
+
+        let win64 = AbiProfile::for_binary(BinaryArch::X86_64, BinaryFormat::Pe);
+        assert_eq!(win64.kind, AbiKind::Win64);
+        assert_eq!(win64.arg_regs[0], X64_RCX);
+        assert_eq!(win64.shadow_space_bytes, 32);
+    }
+}
