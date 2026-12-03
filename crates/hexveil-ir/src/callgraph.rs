@@ -314,14 +314,10 @@ pub fn summarize_callee(
         return None;
     }
 
-    // Track definite writes (`must_written`) per block so `read_before_write_args`
-    // is flow-sensitive across `if/else` return early-exits.
+    // Track definite bit-level writes (`written_bits`) per block so 8/16-bit subregister
+    // writes like `setae %cl` do not create false read-before-write edges on the enclosing register.
     let n_bbs = blocks.len();
-    let tracked_mask = (1u64 << 32) - 1;
-    let init_mask = |reg: u16| -> u64 { if reg < 32 { 1u64 << reg } else { 0 } };
-    let mut in_written = vec![tracked_mask; n_bbs];
-    let mut out_written = vec![tracked_mask; n_bbs];
-    in_written[0] = 0;
+    let mut out_written_bits = vec![[u64::MAX; 32]; n_bbs];
 
     let mut read_before_write_args = FxHashSet::default();
     let mut ptr_reg_ids = FxHashSet::default();
@@ -330,80 +326,93 @@ pub fn summarize_callee(
 
     for _ in 0..8 {
         let mut changed = false;
+        read_before_write_args.clear();
         for (bi, blk) in blocks.iter().enumerate() {
-            let mw_in = if bi == 0 {
-                0u64
+            let mut written_bits = if bi == 0 || blk.preds.is_empty() {
+                [0u64; 32]
             } else {
-                blk.preds
-                    .iter()
-                    .map(|&p| out_written[p])
-                    .reduce(|a, b| a & b)
-                    .unwrap_or(0)
-            };
-            in_written[bi] = mw_in;
-            let mut mw = mw_in;
-            let mut written_set = FxHashSet::default();
-            for &areg in abi.arg_regs {
-                if (mw & init_mask(areg)) != 0 {
-                    written_set.insert(areg);
+                let mut acc = [u64::MAX; 32];
+                for &p in &blk.preds {
+                    for (r, slot) in acc.iter_mut().enumerate() {
+                        *slot &= out_written_bits[p][r];
+                    }
                 }
-            }
+                acc
+            };
 
             let visit_insn = |kind: &LowInsnKind,
-                              written_set: &mut FxHashSet<u16>,
-                              mw: &mut u64,
+                              written_bits: &mut [u64; 32],
                               read_before_write_args: &mut FxHashSet<u16>,
                               ptr_reg_ids: &mut FxHashSet<u16>,
                               writes_ret_reg: &mut bool,
                               has_ret: &mut bool| {
                 match kind {
                     LowInsnKind::Assign { dst, expr } => {
-                        collect_expr_reads(expr, written_set, read_before_write_args);
-                        collect_ptr_bases(expr, ptr_reg_ids);
+                        if let LowExpr::BitInsert {
+                            base,
+                            val,
+                            lsb,
+                            width,
+                        } = expr
+                            && matches!(base.as_ref(), LowExpr::Reg(b, _) if b == dst)
+                        {
+                            collect_expr_reads(val, written_bits, read_before_write_args);
+                            collect_ptr_bases(val, ptr_reg_ids);
+                            if (*dst as usize) < 32 {
+                                let mask = width.mask().wrapping_shl((*lsb as u32).min(63));
+                                written_bits[*dst as usize] |= mask;
+                            }
+                        } else {
+                            collect_expr_reads(expr, written_bits, read_before_write_args);
+                            collect_ptr_bases(expr, ptr_reg_ids);
+                            if (*dst as usize) < 32 {
+                                written_bits[*dst as usize] = u64::MAX;
+                            }
+                        }
                         if *dst == abi.ret_reg {
                             *writes_ret_reg = true;
                         }
-                        written_set.insert(*dst);
-                        *mw |= init_mask(*dst);
                     }
                     LowInsnKind::SetFlags(fop) => match fop {
                         crate::low::LowFlagOp::Sub { lhs, rhs, .. }
                         | crate::low::LowFlagOp::Add { lhs, rhs, .. }
                         | crate::low::LowFlagOp::And { lhs, rhs, .. }
                         | crate::low::LowFlagOp::Ccmp { lhs, rhs, .. } => {
-                            collect_expr_reads(lhs, written_set, read_before_write_args);
-                            collect_expr_reads(rhs, written_set, read_before_write_args);
+                            collect_expr_reads(lhs, written_bits, read_before_write_args);
+                            collect_expr_reads(rhs, written_bits, read_before_write_args);
                         }
                         crate::low::LowFlagOp::Result { val, .. }
                         | crate::low::LowFlagOp::BitTest { val, .. } => {
-                            collect_expr_reads(val, written_set, read_before_write_args);
+                            collect_expr_reads(val, written_bits, read_before_write_args);
                         }
                     },
                     LowInsnKind::Store { addr, val, .. } => {
-                        collect_expr_reads(addr, written_set, read_before_write_args);
-                        collect_expr_reads(val, written_set, read_before_write_args);
+                        collect_expr_reads(addr, written_bits, read_before_write_args);
+                        collect_expr_reads(val, written_bits, read_before_write_args);
                         collect_ptr_base_expr(addr, ptr_reg_ids);
                     }
                     LowInsnKind::BranchCond { cond, .. } => match cond {
                         crate::low::LowCond::Zero { val, .. }
                         | crate::low::LowCond::Bit { val, .. } => {
-                            collect_expr_reads(val, written_set, read_before_write_args);
+                            collect_expr_reads(val, written_bits, read_before_write_args);
                         }
                         crate::low::LowCond::Flag(_) => {}
                     },
                     LowInsnKind::IndirectJump(e) => {
-                        collect_expr_reads(e, written_set, read_before_write_args);
+                        collect_expr_reads(e, written_bits, read_before_write_args);
                     }
                     LowInsnKind::Switch { scrutinee, .. } => {
-                        collect_expr_reads(scrutinee, written_set, read_before_write_args);
+                        collect_expr_reads(scrutinee, written_bits, read_before_write_args);
                     }
                     LowInsnKind::Call { target, .. } => {
                         for &areg in abi.arg_regs {
-                            written_set.insert(areg);
-                            *mw |= init_mask(areg);
+                            if (areg as usize) < 32 {
+                                written_bits[areg as usize] = u64::MAX;
+                            }
                         }
-                        written_set.insert(abi.ret_reg);
-                        *mw |= init_mask(abi.ret_reg);
+                        if (abi.ret_reg as usize) < 32 {
+                            written_bits[abi.ret_reg as usize] = u64::MAX;
+                        }
                         let callee_void = match target {
                             CallTarget::Named(n) => lookup_stdlib_sig(n)
                                 .is_some_and(|s| s.ret_type == StdlibTypeHint::Void),
@@ -442,8 +451,7 @@ pub fn summarize_callee(
             for insn in &blk.insns {
                 visit_insn(
                     &insn.kind,
-                    &mut written_set,
-                    &mut mw,
+                    &mut written_bits,
                     &mut read_before_write_args,
                     &mut ptr_reg_ids,
                     &mut writes_ret_reg,
@@ -453,8 +461,7 @@ pub fn summarize_callee(
             if let Some(term) = &blk.term_insn {
                 visit_insn(
                     &term.kind,
-                    &mut written_set,
-                    &mut mw,
+                    &mut written_bits,
                     &mut read_before_write_args,
                     &mut ptr_reg_ids,
                     &mut writes_ret_reg,
@@ -462,8 +469,8 @@ pub fn summarize_callee(
                 );
             }
 
-            if mw != out_written[bi] {
-                out_written[bi] = mw;
+            if written_bits != out_written_bits[bi] {
+                out_written_bits[bi] = written_bits;
                 changed = true;
             }
         }
@@ -497,20 +504,31 @@ pub fn summarize_callee(
     })
 }
 
-fn collect_expr_reads(expr: &LowExpr, written: &FxHashSet<u16>, reads: &mut FxHashSet<u16>) {
+fn collect_expr_reads(expr: &LowExpr, written_bits: &[u64; 32], reads: &mut FxHashSet<u16>) {
     match expr {
-        LowExpr::Reg(id, _) => {
-            if !written.contains(id) {
+        LowExpr::Reg(id, w) => {
+            if (*id as usize) < 32 && (w.mask() & !written_bits[*id as usize]) != 0 {
                 reads.insert(*id);
             }
         }
-        LowExpr::BitSlice { base, .. }
-        | LowExpr::UnaryOp(_, base, _)
+        LowExpr::BitSlice { base, lsb, width } => {
+            if let LowExpr::Reg(id, _) = base.as_ref()
+                && (*id as usize) < 32
+            {
+                let req = width.mask().wrapping_shl((*lsb as u32).min(63));
+                if (req & !written_bits[*id as usize]) != 0 {
+                    reads.insert(*id);
+                }
+            } else {
+                collect_expr_reads(base, written_bits, reads);
+            }
+        }
+        LowExpr::UnaryOp(_, base, _)
         | LowExpr::Load(base, _)
         | LowExpr::VecSplat { val: base, .. }
         | LowExpr::VecReduceAdd { vec: base, .. }
         | LowExpr::VecExtractLane { vec: base, .. } => {
-            collect_expr_reads(base, written, reads);
+            collect_expr_reads(base, written_bits, reads);
         }
         LowExpr::BitInsert { base, val, .. }
         | LowExpr::BinOp(_, base, val, _)
@@ -525,13 +543,13 @@ fn collect_expr_reads(expr: &LowExpr, written: &FxHashSet<u16>, reads: &mut FxHa
             ..
         }
         | LowExpr::VecInsertLane { vec: base, val, .. } => {
-            collect_expr_reads(base, written, reads);
-            collect_expr_reads(val, written, reads);
+            collect_expr_reads(base, written_bits, reads);
+            collect_expr_reads(val, written_bits, reads);
         }
         LowExpr::VecShuffle { lhs, rhs, .. } => {
-            collect_expr_reads(lhs, written, reads);
+            collect_expr_reads(lhs, written_bits, reads);
             if let Some(r) = rhs {
-                collect_expr_reads(r, written, reads);
+                collect_expr_reads(r, written_bits, reads);
             }
         }
         LowExpr::Select {
@@ -539,12 +557,12 @@ fn collect_expr_reads(expr: &LowExpr, written: &FxHashSet<u16>, reads: &mut FxHa
         } => {
             match cond {
                 crate::low::LowCond::Zero { val, .. } | crate::low::LowCond::Bit { val, .. } => {
-                    collect_expr_reads(val, written, reads);
+                    collect_expr_reads(val, written_bits, reads);
                 }
                 crate::low::LowCond::Flag(_) => {}
             }
-            collect_expr_reads(t_val, written, reads);
-            collect_expr_reads(f_val, written, reads);
+            collect_expr_reads(t_val, written_bits, reads);
+            collect_expr_reads(f_val, written_bits, reads);
         }
         LowExpr::Const(_, _) | LowExpr::GlobalAddr(_) | LowExpr::Intrinsic(_) => {}
     }

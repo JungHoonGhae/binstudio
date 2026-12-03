@@ -1400,3 +1400,68 @@ fn test_x86_64_sse2_and_avx2_horizontal_reduction_scalarization() {
         .count();
     assert_eq!(avx_loads, 8, "AVX2 sum8 must scalarize into 8 B32 loads");
 }
+
+#[test]
+fn test_x86_64_setcc_subregister_does_not_inflate_callee_arity() {
+    // Linux clang -O2 `classify_signed_unsigned`: writes `%cl` and `%dl` via `setae`
+    // and tests them with `testb %dl, %cl`, reading only `%edi` and `%esi`.
+    let code: &[u8] = &[
+        0x85, 0xff, // testl %edi, %edi
+        0x78, 0x19, // js +25
+        0x83, 0xff, 0x0b, // cmpl $11, %edi
+        0x0f, 0x93, 0xc1, // setae %cl
+        0x83, 0xfe, 0x65, // cmpl $101, %esi
+        0x0f, 0x93, 0xc2, // setae %dl
+        0xb8, 0x02, 0x00, 0x00, 0x00, // movl $2, %eax
+        0x84, 0xd1, // testb %dl, %cl
+        0x75, 0x09, // jne +9
+        0x31, 0xc0, // xorl %eax, %eax
+        0x83, 0xfe, 0x33, // cmpl $51, %esi
+        0x0f, 0x93, 0xc0, // setae %al
+        0xc3, // ret
+        0xb8, 0xff, 0xff, 0xff, 0xff, // movl $-1, %eax
+        0xc3, // ret
+    ];
+    let mut index = make_elf64(62, 0, code, &[]);
+    index.functions = vec![hexveil_loader::FunctionRecord {
+        start_va: 0x401000,
+        end_va: 0x401000 + code.len() as u64,
+        name_off: 0,
+        name_len: 0,
+        flags: 0,
+        block_hint: 0,
+    }];
+    let abi = AbiProfile::for_binary(BinaryArch::X86_64, BinaryFormat::Elf);
+    let summary =
+        hexveil_ir::callgraph::summarize_callee(&index, 0x401000, &abi, &Default::default())
+            .expect("summary for classify_subreg");
+    assert_eq!(
+        summary.arg_count, 2,
+        "setae %cl / %dl must NOT mark %rdx / %rcx as read-before-write parameters"
+    );
+
+    // By contrast, reading full 64-bit %rcx after only writing 8-bit %cl leaves bits 8..63
+    // uninitialized locally and MUST still count %rcx as a read-before-write argument (arity 4).
+    let read_wide: &[u8] = &[
+        0x85, 0xff, // testl %edi, %edi
+        0x0f, 0x93, 0xc1, // setae %cl
+        0x48, 0x89, 0xc8, // movq %rcx, %rax
+        0xc3, // ret
+    ];
+    let mut index_wide = make_elf64(62, 0, read_wide, &[]);
+    index_wide.functions = vec![hexveil_loader::FunctionRecord {
+        start_va: 0x401000,
+        end_va: 0x401000 + read_wide.len() as u64,
+        name_off: 0,
+        name_len: 0,
+        flags: 0,
+        block_hint: 0,
+    }];
+    let summary_wide =
+        hexveil_ir::callgraph::summarize_callee(&index_wide, 0x401000, &abi, &Default::default())
+            .expect("summary for read_wide_rcx");
+    assert_eq!(
+        summary_wide.arg_count, 4,
+        "reading 64-bit %rcx after 8-bit setae %cl must still report arg_count == 4"
+    );
+}

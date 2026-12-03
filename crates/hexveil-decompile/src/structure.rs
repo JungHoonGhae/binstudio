@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use hexveil_ir::{
     BinKind, BlockId, CallTarget, CmpPred, SsaFunc, SsaOp, Terminator, UnKind, ValueId, Width,
 };
-use hexveil_loader::{BinaryIndex, FuncId};
+use hexveil_loader::{BinaryFormat, BinaryIndex, FuncId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::c_ast::{
@@ -104,15 +104,19 @@ impl<'a> StructCtx<'a> {
         self.detect_natural_loops();
     }
 
+    fn strip_macho_prefix<'b>(&self, name: &'b str) -> &'b str {
+        if self.index.format == BinaryFormat::MachO {
+            name.strip_prefix('_').unwrap_or(name)
+        } else {
+            name
+        }
+    }
+
     fn clean_func_name(&self) -> String {
         if let Some(ov) = self.overlay.function_name(self.ssa.start_va) {
             return ov.to_string();
         }
-        self.ssa
-            .name
-            .strip_prefix('_')
-            .unwrap_or(&self.ssa.name)
-            .to_string()
+        self.strip_macho_prefix(&self.ssa.name).to_string()
     }
 
     fn effective_var_name(&self, canonical_id: &str) -> String {
@@ -290,7 +294,7 @@ impl<'a> StructCtx<'a> {
             CallTarget::Named(n) => {
                 let tail = n.split('!').next_back().unwrap_or(n);
                 let tail = tail.split('@').next().unwrap_or(tail);
-                tail.strip_prefix('_').unwrap_or(tail).to_string()
+                self.strip_macho_prefix(tail).to_string()
             }
             CallTarget::Direct(va) => {
                 if let Some(ov) = self.overlay.function_name(*va) {
@@ -300,12 +304,12 @@ impl<'a> StructCtx<'a> {
                     .function_by_va(*va)
                     .map(|(fid, _)| {
                         let r = self.index.raw_function_name(fid);
-                        r.strip_prefix('_').unwrap_or(r).to_string()
+                        self.strip_macho_prefix(r).to_string()
                     })
                     .or_else(|| {
                         self.index
                             .resolve_symbol(*va)
-                            .map(|s| s.strip_prefix('_').unwrap_or(&s).to_string())
+                            .map(|s| self.strip_macho_prefix(&s).to_string())
                     })
                     .unwrap_or_else(|| format!("sub_{va:x}"))
             }
@@ -383,7 +387,7 @@ impl<'a> StructCtx<'a> {
                 } else if let Some(ov) = self.overlay.function_name(*va) {
                     CExpr::Var(ov.to_string())
                 } else if let Some(sym) = self.index.resolve_symbol(*va) {
-                    CExpr::Var(sym.strip_prefix('_').unwrap_or(&sym).to_string())
+                    CExpr::Var(self.strip_macho_prefix(&sym).to_string())
                 } else {
                     CExpr::Cast {
                         c_type: "void *".to_string(),
@@ -2858,5 +2862,67 @@ mod tests {
         let emitted = FxHashSet::from_iter([BlockId(1)]);
         let choice = select_virtualized_edge(&ssa_sw, BlockId(0), BlockId(1), BlockId(2), &emitted);
         assert_eq!(choice, SailrChoice::TrueEdge);
+    }
+
+    #[test]
+    fn test_strip_macho_prefix_preserves_elf_fortified_symbols() {
+        let elf_index = dummy_elf();
+        let low_elf = LowFunc {
+            arch: BinaryArch::X86_64,
+            format: BinaryFormat::Elf,
+            name: "caller".to_string(),
+            start_va: 0x401000,
+            end_va: 0x401010,
+            insns: vec![
+                LowInsn {
+                    addr: 0x401000,
+                    kind: LowInsnKind::Call {
+                        target: CallTarget::Named("__printf_chk@PLT".to_string()),
+                        is_noreturn: false,
+                    },
+                },
+                LowInsn {
+                    addr: 0x401005,
+                    kind: LowInsnKind::Ret,
+                },
+            ],
+        };
+        let ssa_elf = lower_to_ssa(low_elf, &elf_index);
+        let dec_elf = decompile_ssa_to_c(0, &ssa_elf, &elf_index, &EmptyOverlay);
+        assert!(
+            dec_elf.c_code.contains("__printf_chk(") && !dec_elf.c_code.contains(" _printf_chk("),
+            "ELF must preserve leading underscores on __printf_chk:\n{}",
+            dec_elf.c_code
+        );
+
+        let mut macho_index = dummy_elf();
+        macho_index.format = BinaryFormat::MachO;
+        let low_macho = LowFunc {
+            arch: BinaryArch::Arm64,
+            format: BinaryFormat::MachO,
+            name: "_caller".to_string(),
+            start_va: 0x401000,
+            end_va: 0x401010,
+            insns: vec![
+                LowInsn {
+                    addr: 0x401000,
+                    kind: LowInsnKind::Call {
+                        target: CallTarget::Named("_printf".to_string()),
+                        is_noreturn: false,
+                    },
+                },
+                LowInsn {
+                    addr: 0x401004,
+                    kind: LowInsnKind::Ret,
+                },
+            ],
+        };
+        let ssa_macho = lower_to_ssa(low_macho, &macho_index);
+        let dec_macho = decompile_ssa_to_c(0, &ssa_macho, &macho_index, &EmptyOverlay);
+        assert!(
+            dec_macho.c_code.contains("caller(") && dec_macho.c_code.contains("printf("),
+            "Mach-O must strip single leading underscore on _caller and _printf:\n{}",
+            dec_macho.c_code
+        );
     }
 }

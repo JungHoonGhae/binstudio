@@ -178,6 +178,7 @@ fn check_clang_syntax(dir: &std::path::Path, tag: &str, c_code: &str, fn_name: &
     let wrapped = format!(
         "#include <stdint.h>\n#include <stddef.h>\n\
          int printf(const char *fmt, ...);\n\
+         int __printf_chk(int flag, const char *fmt, ...);\n\
          void *malloc(size_t s);\n\
          void free(void *p);\n\
          void abort(void);\n\
