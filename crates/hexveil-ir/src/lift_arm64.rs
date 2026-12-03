@@ -1,12 +1,15 @@
-//! ARM64 (`exarmo-aarch64`) to `LowIR` lifter.
+//! ARM64 (`exarmo-aarch64`) to `LowIR` lifter with canonical 64-bit subregisters,
+//! explicit NZCV flags, 128-bit NEON vector lane ops, indirect jump capture,
+//! and frame-invariant tail-call detection.
 
 use exarmo_aarch64::{
-    BranchKind, Cond, Mnemonic, ModifierKind, Offset, Operand, Reg, RegOperand, Writeback,
-    decode_word,
+    BranchKind, Cond, ElementWidth, Mnemonic, ModifierKind, Offset, Operand, Reg, RegOperand,
+    Writeback, decode_word,
 };
 use hexveil_loader::{BinaryArch, BinaryIndex};
 use rustc_hash::FxHashSet;
 
+use crate::abi::is_known_noreturn_symbol;
 use crate::low::{LowCond, LowExpr, LowFlagOp, LowFunc, LowInsn, LowInsnKind};
 use crate::types::{ARM64_SP, BinKind, CallTarget, CmpPred, REG_VEC_BASE, UnKind, Width};
 
@@ -20,6 +23,7 @@ pub fn lift_arm64_function(
 ) -> LowFunc {
     let mut insns = Vec::with_capacity(bytes.len() / 4 + 4);
     let mut adrp_pages = [None::<u64>; 32];
+    let mut frame = Arm64FrameTracker::default();
 
     let mut branch_targets = FxHashSet::default();
     for (idx, w) in bytes.chunks_exact(4).enumerate() {
@@ -52,11 +56,13 @@ pub fn lift_arm64_function(
 
         lift_one_arm64(
             index,
+            name,
             va,
             start_va,
             end_va,
             &insn,
             &mut adrp_pages,
+            &mut frame,
             &mut insns,
         );
     }
@@ -68,6 +74,25 @@ pub fn lift_arm64_function(
         start_va,
         end_va,
         insns,
+    }
+}
+
+#[derive(Default)]
+struct Arm64FrameTracker {
+    sp_delta: i64,
+    saw_alloc: bool,
+}
+
+impl Arm64FrameTracker {
+    fn adjust_sp(&mut self, delta: i64) {
+        self.sp_delta += delta;
+        if delta < 0 {
+            self.saw_alloc = true;
+        }
+    }
+
+    fn at_entry_state(&self) -> bool {
+        self.saw_alloc && self.sp_delta == 0
     }
 }
 
@@ -105,20 +130,63 @@ fn reg_to_id_width(reg: Reg) -> Option<(u16, Width, bool)> {
     }
 }
 
+fn elem_width_to_width(ew: ElementWidth) -> Width {
+    match ew {
+        ElementWidth::B => Width::B8,
+        ElementWidth::H => Width::B16,
+        ElementWidth::S => Width::B32,
+        ElementWidth::D => Width::B64,
+        ElementWidth::Q => Width::B128,
+    }
+}
+
+fn vec_arrangement(rop: &RegOperand) -> Option<(Width, u8)> {
+    let arr = rop.arrangement?;
+    let elem = elem_width_to_width(arr.element_width());
+    let lanes = arr.lanes()?;
+    Some((elem, lanes))
+}
+
+fn read_gp_slice(id: u16, rw: Width, target_w: Width) -> LowExpr {
+    if id >= REG_VEC_BASE {
+        return LowExpr::Reg(id, rw);
+    }
+    let raw = if rw == Width::B64 {
+        LowExpr::Reg(id, Width::B64)
+    } else {
+        LowExpr::BitSlice {
+            base: Box::new(LowExpr::Reg(id, Width::B64)),
+            lsb: 0,
+            width: rw,
+        }
+    };
+    if target_w == rw {
+        raw
+    } else if target_w.bits() < rw.bits() {
+        LowExpr::BitSlice {
+            base: Box::new(raw),
+            lsb: 0,
+            width: target_w,
+        }
+    } else {
+        LowExpr::UnaryOp(UnKind::Zext, Box::new(raw), target_w)
+    }
+}
+
 fn read_reg_expr(rop: &RegOperand, forced_width: Option<Width>) -> LowExpr {
     let Some((id, rw, is_zr)) = reg_to_id_width(rop.reg) else {
         return LowExpr::Intrinsic(format!("reg({:?})", rop.reg));
     };
     let w = forced_width.unwrap_or(rw);
-    let mut base = if is_zr {
-        LowExpr::Const(0, w)
-    } else {
-        LowExpr::Reg(id, w)
-    };
+    if is_zr {
+        return LowExpr::Const(0, w);
+    }
     if let Some(m) = rop.modifier {
         let amt = m.amount.unwrap_or(0) as u64;
-        base = match m.kind {
+        let ext_slice = |src_w: Width| -> LowExpr { read_gp_slice(id, rw, src_w) };
+        return match m.kind {
             ModifierKind::Lsl => {
+                let base = read_gp_slice(id, rw, w);
                 if amt > 0 {
                     LowExpr::BinOp(
                         BinKind::Shl,
@@ -131,6 +199,7 @@ fn read_reg_expr(rop: &RegOperand, forced_width: Option<Width>) -> LowExpr {
                 }
             }
             ModifierKind::Lsr => {
+                let base = read_gp_slice(id, rw, w);
                 if amt > 0 {
                     LowExpr::BinOp(
                         BinKind::Lshr,
@@ -143,6 +212,7 @@ fn read_reg_expr(rop: &RegOperand, forced_width: Option<Width>) -> LowExpr {
                 }
             }
             ModifierKind::Asr => {
+                let base = read_gp_slice(id, rw, w);
                 if amt > 0 {
                     LowExpr::BinOp(
                         BinKind::Ashr,
@@ -154,8 +224,18 @@ fn read_reg_expr(rop: &RegOperand, forced_width: Option<Width>) -> LowExpr {
                     base
                 }
             }
-            ModifierKind::Sxtw | ModifierKind::Sxtb | ModifierKind::Sxth | ModifierKind::Sxtx => {
-                let se = LowExpr::UnaryOp(UnKind::Sext, Box::new(base), w);
+            ModifierKind::Sxtb | ModifierKind::Sxth | ModifierKind::Sxtw | ModifierKind::Sxtx => {
+                let sw = match m.kind {
+                    ModifierKind::Sxtb => Width::B8,
+                    ModifierKind::Sxth => Width::B16,
+                    ModifierKind::Sxtw => Width::B32,
+                    _ => Width::B64,
+                };
+                let se = if sw == w {
+                    ext_slice(sw)
+                } else {
+                    LowExpr::UnaryOp(UnKind::Sext, Box::new(ext_slice(sw)), w)
+                };
                 if amt > 0 {
                     LowExpr::BinOp(
                         BinKind::Shl,
@@ -167,8 +247,18 @@ fn read_reg_expr(rop: &RegOperand, forced_width: Option<Width>) -> LowExpr {
                     se
                 }
             }
-            ModifierKind::Uxtw | ModifierKind::Uxtb | ModifierKind::Uxth | ModifierKind::Uxtx => {
-                let ze = LowExpr::UnaryOp(UnKind::Zext, Box::new(base), w);
+            ModifierKind::Uxtb | ModifierKind::Uxth | ModifierKind::Uxtw | ModifierKind::Uxtx => {
+                let sw = match m.kind {
+                    ModifierKind::Uxtb => Width::B8,
+                    ModifierKind::Uxth => Width::B16,
+                    ModifierKind::Uxtw => Width::B32,
+                    _ => Width::B64,
+                };
+                let ze = if sw == w {
+                    ext_slice(sw)
+                } else {
+                    LowExpr::UnaryOp(UnKind::Zext, Box::new(ext_slice(sw)), w)
+                };
                 if amt > 0 {
                     LowExpr::BinOp(
                         BinKind::Shl,
@@ -180,10 +270,10 @@ fn read_reg_expr(rop: &RegOperand, forced_width: Option<Width>) -> LowExpr {
                     ze
                 }
             }
-            _ => base,
+            _ => read_gp_slice(id, rw, w),
         };
     }
-    base
+    read_gp_slice(id, rw, w)
 }
 
 fn read_op_expr(op: &Operand, width: Width) -> LowExpr {
@@ -191,11 +281,15 @@ fn read_op_expr(op: &Operand, width: Width) -> LowExpr {
         Operand::Reg(r) => read_reg_expr(r, Some(width)),
         Operand::Imm { value, modifier } => {
             let mut v = *value;
-            if let Some(m) = modifier
-                && m.kind == ModifierKind::Lsl
-                && let Some(amt) = m.amount
-            {
-                v = v.wrapping_shl(amt);
+            if let Some(m) = modifier {
+                let amt = m.amount.unwrap_or(0);
+                match m.kind {
+                    ModifierKind::Lsl => v = v.wrapping_shl(amt),
+                    ModifierKind::Msl if amt > 0 => {
+                        v = v.wrapping_shl(amt) | ((1i64 << amt) - 1);
+                    }
+                    _ => {}
+                }
             }
             LowExpr::Const((v as u64) & width.mask(), width)
         }
@@ -222,41 +316,37 @@ fn cond_to_pred(c: Cond) -> CmpPred {
     }
 }
 
-fn is_noreturn_name(name: &str) -> bool {
-    let s = name.strip_prefix('_').unwrap_or(name);
-    matches!(
-        s,
-        "abort"
-            | "_exit"
-            | "exit"
-            | "__stack_chk_fail"
-            | "__assert_rtn"
-            | "__assert_fail"
-            | "longjmp"
-    )
-}
-
 fn emit_assign(
     dst_op: Option<&Operand>,
     expr: LowExpr,
     va: u64,
     adrp_pages: &mut [Option<u64>; 32],
     insns: &mut Vec<LowInsn>,
-) {
+) -> Option<u16> {
     if let Some(Operand::Reg(rd)) = dst_op
-        && let Some((id, _, is_zr)) = reg_to_id_width(rd.reg)
+        && let Some((id, rw, is_zr)) = reg_to_id_width(rd.reg)
     {
         if is_zr {
-            return;
+            return None;
         }
         if id < 31 {
             adrp_pages[id as usize] = None;
         }
+        let final_expr = if id < REG_VEC_BASE && rw == Width::B32 {
+            LowExpr::UnaryOp(UnKind::Zext, Box::new(expr), Width::B64)
+        } else {
+            expr
+        };
         insns.push(LowInsn {
             addr: va,
-            kind: LowInsnKind::Assign { dst: id, expr },
+            kind: LowInsnKind::Assign {
+                dst: id,
+                expr: final_expr,
+            },
         });
+        return Some(id);
     }
+    None
 }
 
 fn lift_mem_addr(
@@ -316,14 +406,108 @@ fn lift_mem_addr(
     }
 }
 
+fn is_cold_split_of(index: &BinaryIndex, parent_name: &str, target: u64) -> bool {
+    if let Some((fid, _)) = index.function_by_va(target) {
+        let tname = index.raw_function_name(fid);
+        let p_clean = parent_name.strip_prefix('_').unwrap_or(parent_name);
+        let t_clean = tname.strip_prefix('_').unwrap_or(tname);
+        return t_clean.contains(".cold")
+            || t_clean.contains(".unlikely")
+            || (t_clean.starts_with(p_clean) && t_clean.len() > p_clean.len());
+    }
+    false
+}
+
+fn arm64_target_looks_like_prologue(index: &BinaryIndex, target: u64) -> bool {
+    let Some(bytes) = index.read_bytes_at_va(target, 8) else {
+        return false;
+    };
+    let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let Ok(insn) = decode_word(word) else {
+        return false;
+    };
+    if matches!(
+        insn.mnemonic(),
+        Mnemonic::Pacibsp | Mnemonic::Bti | Mnemonic::Stp
+    ) {
+        return true;
+    }
+    if insn.mnemonic() == Mnemonic::Sub
+        && let Some(Operand::Reg(rd)) = insn.operands().first()
+        && reg_to_id_width(rd.reg).is_some_and(|(id, _, _)| id == ARM64_SP)
+    {
+        return true;
+    }
+    false
+}
+
+fn classify_arm64_tail_call(
+    index: &BinaryIndex,
+    func_name: &str,
+    start_va: u64,
+    end_va: u64,
+    target: u64,
+    frame: &Arm64FrameTracker,
+) -> bool {
+    if index.import_stubs.contains_key(&target) || index.imports_by_got_va.contains_key(&target) {
+        return true;
+    }
+    if is_cold_split_of(index, func_name, target) {
+        return false;
+    }
+    if target != start_va && index.function_by_va(target).is_some() {
+        return true;
+    }
+    if target == start_va {
+        return frame.at_entry_state();
+    }
+    if target < start_va || target >= end_va {
+        return true;
+    }
+    frame.at_entry_state() && arm64_target_looks_like_prologue(index, target)
+}
+
+fn check_noreturn(index: &BinaryIndex, target: u64) -> bool {
+    index
+        .resolve_symbol(target)
+        .map(|s| is_known_noreturn_symbol(&s))
+        .unwrap_or(false)
+}
+
+fn emit_mem_writeback(
+    va: u64,
+    base_id: u16,
+    off: i64,
+    frame: &mut Arm64FrameTracker,
+    insns: &mut Vec<LowInsn>,
+) {
+    if base_id == ARM64_SP {
+        frame.adjust_sp(off);
+    }
+    insns.push(LowInsn {
+        addr: va,
+        kind: LowInsnKind::Assign {
+            dst: base_id,
+            expr: LowExpr::BinOp(
+                BinKind::Add,
+                Box::new(LowExpr::Reg(base_id, Width::B64)),
+                Box::new(LowExpr::Const(off as u64, Width::B64)),
+                Width::B64,
+            ),
+        },
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lift_one_arm64(
     index: &BinaryIndex,
+    func_name: &str,
     va: u64,
     start_va: u64,
     end_va: u64,
     insn: &exarmo_aarch64::Instruction,
     adrp_pages: &mut [Option<u64>; 32],
+    frame: &mut Arm64FrameTracker,
     insns: &mut Vec<LowInsn>,
 ) {
     let br = insn.at(va).branch();
@@ -333,10 +517,7 @@ fn lift_one_arm64(
     match br.kind {
         BranchKind::DirectCall => {
             let target = br.target.unwrap_or(0);
-            let is_nr = index
-                .resolve_symbol(target)
-                .map(|s| is_noreturn_name(&s))
-                .unwrap_or(false);
+            let is_nr = check_noreturn(index, target);
             insns.push(LowInsn {
                 addr: va,
                 kind: LowInsnKind::Call {
@@ -366,25 +547,29 @@ fn lift_one_arm64(
             *adrp_pages = [None; 32];
             return;
         }
+        BranchKind::Indirect => {
+            let target_expr = ops
+                .first()
+                .map(|o| read_op_expr(o, Width::B64))
+                .unwrap_or(LowExpr::Intrinsic("br".to_string()));
+            insns.push(LowInsn {
+                addr: va,
+                kind: LowInsnKind::IndirectJump(target_expr),
+            });
+            *adrp_pages = [None; 32];
+            return;
+        }
         BranchKind::Direct => {
             let target = br.target.unwrap_or(0);
             if !br.conditional {
-                if index.import_stubs.contains_key(&target) || target < start_va || target >= end_va
-                {
-                    let is_nr = index
-                        .resolve_symbol(target)
-                        .map(|s| is_noreturn_name(&s))
-                        .unwrap_or(false);
+                if classify_arm64_tail_call(index, func_name, start_va, end_va, target, frame) {
+                    let is_nr = check_noreturn(index, target);
                     insns.push(LowInsn {
                         addr: va,
-                        kind: LowInsnKind::Call {
+                        kind: LowInsnKind::TailCall {
                             target: CallTarget::Direct(target),
                             is_noreturn: is_nr,
                         },
-                    });
-                    insns.push(LowInsn {
-                        addr: va,
-                        kind: LowInsnKind::Ret,
                     });
                 } else {
                     insns.push(LowInsn {
@@ -504,7 +689,294 @@ fn lift_one_arm64(
                 );
             }
         }
+        // Core 128-bit NEON vector instructions
+        Mnemonic::Movi => {
+            if let (Some(Operand::Reg(rd)), Some(imm_op)) = (ops.first(), ops.get(1))
+                && let Some((rd_id, rw, _)) = reg_to_id_width(rd.reg)
+            {
+                let (elem, lanes) = vec_arrangement(rd).unwrap_or_else(|| {
+                    if rw == Width::B64 {
+                        (Width::B64, 1)
+                    } else {
+                        (Width::B32, 4)
+                    }
+                });
+                let val_expr = read_op_expr(imm_op, elem);
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::Assign {
+                        dst: rd_id,
+                        expr: LowExpr::VecSplat {
+                            val: Box::new(val_expr),
+                            elem,
+                            lanes,
+                        },
+                    },
+                });
+            }
+        }
+        Mnemonic::Dup => {
+            if let (Some(Operand::Reg(rd)), Some(Operand::Reg(rn))) = (ops.first(), ops.get(1))
+                && let Some((rd_id, _, _)) = reg_to_id_width(rd.reg)
+                && let Some((elem, lanes)) = vec_arrangement(rd)
+            {
+                let src_expr = if let Some(lane) = rn.index {
+                    let rn_id = reg_to_id_width(rn.reg).map(|x| x.0).unwrap_or(REG_VEC_BASE);
+                    let src_elem = rn
+                        .arrangement
+                        .map(|a| elem_width_to_width(a.element_width()))
+                        .unwrap_or(elem);
+                    LowExpr::VecExtractLane {
+                        vec: Box::new(LowExpr::Reg(rn_id, Width::B128)),
+                        lane: lane as u8,
+                        elem: src_elem,
+                    }
+                } else {
+                    read_reg_expr(rn, Some(elem))
+                };
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::Assign {
+                        dst: rd_id,
+                        expr: LowExpr::VecSplat {
+                            val: Box::new(src_expr),
+                            elem,
+                            lanes,
+                        },
+                    },
+                });
+            }
+        }
+        Mnemonic::Addv => {
+            if let (Some(Operand::Reg(rd)), Some(Operand::Reg(rn))) = (ops.first(), ops.get(1))
+                && let Some((rd_id, _, _)) = reg_to_id_width(rd.reg)
+                && let Some((rn_id, _, _)) = reg_to_id_width(rn.reg)
+                && let Some((elem, lanes)) = vec_arrangement(rn)
+            {
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::Assign {
+                        dst: rd_id,
+                        expr: LowExpr::VecReduceAdd {
+                            vec: Box::new(LowExpr::Reg(rn_id, Width::B128)),
+                            elem,
+                            lanes,
+                        },
+                    },
+                });
+            }
+        }
+        Mnemonic::Uzp1 => {
+            if let (Some(Operand::Reg(rd)), Some(Operand::Reg(rn)), Some(Operand::Reg(rm))) =
+                (ops.first(), ops.get(1), ops.get(2))
+                && let Some((rd_id, _, _)) = reg_to_id_width(rd.reg)
+                && let Some((rn_id, _, _)) = reg_to_id_width(rn.reg)
+                && let Some((rm_id, _, _)) = reg_to_id_width(rm.reg)
+                && let Some((elem, lanes)) = vec_arrangement(rd)
+            {
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::Assign {
+                        dst: rd_id,
+                        expr: LowExpr::VecUzp1 {
+                            lhs: Box::new(LowExpr::Reg(rn_id, Width::B128)),
+                            rhs: Box::new(LowExpr::Reg(rm_id, Width::B128)),
+                            elem,
+                            lanes,
+                        },
+                    },
+                });
+            }
+        }
+        Mnemonic::Ins => {
+            if let (Some(Operand::Reg(rd)), Some(src_op)) = (ops.first(), ops.get(1))
+                && let Some((rd_id, _, _)) = reg_to_id_width(rd.reg)
+                && let Some(lane) = rd.index
+            {
+                let elem = rd
+                    .arrangement
+                    .map(|a| elem_width_to_width(a.element_width()))
+                    .unwrap_or(Width::B32);
+                let lanes = (128 / elem.bits()) as u8;
+                let val_expr = match src_op {
+                    Operand::Reg(rn) if rn.index.is_some() => {
+                        let rn_id = reg_to_id_width(rn.reg).map(|x| x.0).unwrap_or(REG_VEC_BASE);
+                        LowExpr::VecExtractLane {
+                            vec: Box::new(LowExpr::Reg(rn_id, Width::B128)),
+                            lane: rn.index.unwrap_or(0) as u8,
+                            elem,
+                        }
+                    }
+                    _ => read_op_expr(src_op, elem),
+                };
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::Assign {
+                        dst: rd_id,
+                        expr: LowExpr::VecInsertLane {
+                            vec: Box::new(LowExpr::Reg(rd_id, Width::B128)),
+                            val: Box::new(val_expr),
+                            lane: lane as u8,
+                            elem,
+                            lanes,
+                        },
+                    },
+                });
+            }
+        }
+        Mnemonic::Umov | Mnemonic::Smov => {
+            if let (Some(Operand::Reg(_)), Some(Operand::Reg(rn))) = (ops.first(), ops.get(1))
+                && let Some((rn_id, _, _)) = reg_to_id_width(rn.reg)
+            {
+                let elem = rn
+                    .arrangement
+                    .map(|a| elem_width_to_width(a.element_width()))
+                    .unwrap_or(Width::B32);
+                let lane = rn.index.unwrap_or(0) as u8;
+                let ext = LowExpr::VecExtractLane {
+                    vec: Box::new(LowExpr::Reg(rn_id, Width::B128)),
+                    lane,
+                    elem,
+                };
+                let expr = if mn == Mnemonic::Smov && elem != dst_w {
+                    LowExpr::UnaryOp(UnKind::Sext, Box::new(ext), dst_w)
+                } else {
+                    ext
+                };
+                emit_assign(ops.first(), expr, va, adrp_pages, insns);
+            }
+        }
+        Mnemonic::Fmov => {
+            if let (Some(Operand::Reg(rd)), Some(Operand::Reg(rn))) = (ops.first(), ops.get(1))
+                && let (Some((rd_id, rw_d, is_zr_d)), Some((rn_id, rw_n, is_zr_n))) =
+                    (reg_to_id_width(rd.reg), reg_to_id_width(rn.reg))
+            {
+                if is_zr_d {
+                    return;
+                }
+                if rd_id < REG_VEC_BASE && rn_id >= REG_VEC_BASE {
+                    // Vector/FP scalar -> GP (`fmov w8, s0`, `fmov x8, d0`)
+                    let ext = LowExpr::VecExtractLane {
+                        vec: Box::new(LowExpr::Reg(rn_id, Width::B128)),
+                        lane: 0,
+                        elem: rw_n,
+                    };
+                    let expr = if rw_d == Width::B64 && rw_n != Width::B64 {
+                        LowExpr::UnaryOp(UnKind::Zext, Box::new(ext), Width::B64)
+                    } else {
+                        ext
+                    };
+                    emit_assign(ops.first(), expr, va, adrp_pages, insns);
+                } else if rd_id >= REG_VEC_BASE && rn_id < REG_VEC_BASE {
+                    // GP -> Vector/FP scalar (`fmov s0, w8`)
+                    let val = if is_zr_n {
+                        LowExpr::Const(0, rw_d)
+                    } else {
+                        read_reg_expr(rn, Some(rw_d))
+                    };
+                    let lanes = (128 / rw_d.bits().max(8)) as u8;
+                    let zero_vec = LowExpr::VecSplat {
+                        val: Box::new(LowExpr::Const(0, rw_d)),
+                        elem: rw_d,
+                        lanes,
+                    };
+                    insns.push(LowInsn {
+                        addr: va,
+                        kind: LowInsnKind::Assign {
+                            dst: rd_id,
+                            expr: LowExpr::VecInsertLane {
+                                vec: Box::new(zero_vec),
+                                val: Box::new(val),
+                                lane: 0,
+                                elem: rw_d,
+                                lanes,
+                            },
+                        },
+                    });
+                } else {
+                    emit_assign(
+                        ops.first(),
+                        LowExpr::Reg(rn_id, rw_d),
+                        va,
+                        adrp_pages,
+                        insns,
+                    );
+                }
+            } else if let Some(src) = ops.get(1) {
+                let expr = read_op_expr(src, dst_w);
+                emit_assign(ops.first(), expr, va, adrp_pages, insns);
+            }
+        }
         Mnemonic::Mov | Mnemonic::Movz => {
+            // Check NEON vector/lane `mov` variants first.
+            if let (Some(Operand::Reg(rd)), Some(src_op)) = (ops.first(), ops.get(1))
+                && let Some((rd_id, _, _)) = reg_to_id_width(rd.reg)
+            {
+                if rd_id >= REG_VEC_BASE && rd.index.is_some() {
+                    // e.g. `mov.s v0[0], w8`
+                    let elem = rd
+                        .arrangement
+                        .map(|a| elem_width_to_width(a.element_width()))
+                        .unwrap_or(Width::B32);
+                    let lanes = (128 / elem.bits()) as u8;
+                    let lane = rd.index.unwrap_or(0) as u8;
+                    let val_expr = match src_op {
+                        Operand::Reg(rn) if rn.index.is_some() => {
+                            let rn_id =
+                                reg_to_id_width(rn.reg).map(|x| x.0).unwrap_or(REG_VEC_BASE);
+                            LowExpr::VecExtractLane {
+                                vec: Box::new(LowExpr::Reg(rn_id, Width::B128)),
+                                lane: rn.index.unwrap_or(0) as u8,
+                                elem,
+                            }
+                        }
+                        _ => read_op_expr(src_op, elem),
+                    };
+                    insns.push(LowInsn {
+                        addr: va,
+                        kind: LowInsnKind::Assign {
+                            dst: rd_id,
+                            expr: LowExpr::VecInsertLane {
+                                vec: Box::new(LowExpr::Reg(rd_id, Width::B128)),
+                                val: Box::new(val_expr),
+                                lane,
+                                elem,
+                                lanes,
+                            },
+                        },
+                    });
+                    return;
+                }
+                if let Operand::Reg(rn) = src_op
+                    && rn.index.is_some()
+                    && let Some((rn_id, _, _)) = reg_to_id_width(rn.reg)
+                {
+                    let elem = rn
+                        .arrangement
+                        .map(|a| elem_width_to_width(a.element_width()))
+                        .unwrap_or(dst_w);
+                    let ext = LowExpr::VecExtractLane {
+                        vec: Box::new(LowExpr::Reg(rn_id, Width::B128)),
+                        lane: rn.index.unwrap_or(0) as u8,
+                        elem,
+                    };
+                    emit_assign(ops.first(), ext, va, adrp_pages, insns);
+                    return;
+                }
+                if rd_id >= REG_VEC_BASE
+                    && let Operand::Reg(rn) = src_op
+                    && let Some((rn_id, _, _)) = reg_to_id_width(rn.reg)
+                {
+                    insns.push(LowInsn {
+                        addr: va,
+                        kind: LowInsnKind::Assign {
+                            dst: rd_id,
+                            expr: LowExpr::Reg(rn_id, Width::B128),
+                        },
+                    });
+                    return;
+                }
+            }
             if let Some(src) = ops.get(1) {
                 let expr = read_op_expr(src, dst_w);
                 emit_assign(ops.first(), expr, va, adrp_pages, insns);
@@ -522,20 +994,47 @@ fn lift_one_arm64(
         Mnemonic::Movk => {
             if let (Some(Operand::Reg(rd)), Some(Operand::Imm { value, modifier })) =
                 (ops.first(), ops.get(1))
+                && let Some((id, _, _)) = reg_to_id_width(rd.reg)
             {
                 let shift = modifier.and_then(|m| m.amount).unwrap_or(0);
                 let mask = !(0xffffu64 << shift);
-                let cur = read_reg_expr(rd, Some(dst_w));
+                let base_64 = LowExpr::Reg(id, Width::B64);
                 let cleared = LowExpr::BinOp(
                     BinKind::And,
-                    Box::new(cur),
-                    Box::new(LowExpr::Const(mask, dst_w)),
-                    dst_w,
+                    Box::new(base_64),
+                    Box::new(LowExpr::Const(mask, Width::B64)),
+                    Width::B64,
                 );
-                let inserted = LowExpr::Const((*value as u64) << shift, dst_w);
-                let comb =
-                    LowExpr::BinOp(BinKind::Or, Box::new(cleared), Box::new(inserted), dst_w);
-                emit_assign(ops.first(), comb, va, adrp_pages, insns);
+                let inserted = LowExpr::Const((*value as u64) << shift, Width::B64);
+                let comb = LowExpr::BinOp(
+                    BinKind::Or,
+                    Box::new(cleared),
+                    Box::new(inserted),
+                    Width::B64,
+                );
+                let final_expr = if dst_w == Width::B32 {
+                    LowExpr::UnaryOp(
+                        UnKind::Zext,
+                        Box::new(LowExpr::BitSlice {
+                            base: Box::new(comb),
+                            lsb: 0,
+                            width: Width::B32,
+                        }),
+                        Width::B64,
+                    )
+                } else {
+                    comb
+                };
+                if id < 31 {
+                    adrp_pages[id as usize] = None;
+                }
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::Assign {
+                        dst: id,
+                        expr: final_expr,
+                    },
+                });
             }
         }
         Mnemonic::Sxtw | Mnemonic::Sxth | Mnemonic::Sxtb => {
@@ -560,50 +1059,147 @@ fn lift_one_arm64(
                 emit_assign(ops.first(), e, va, adrp_pages, insns);
             }
         }
-        Mnemonic::Ubfiz | Mnemonic::Ubfm => {
+        Mnemonic::Ubfiz
+        | Mnemonic::Ubfm
+        | Mnemonic::Ubfx
+        | Mnemonic::Sbfiz
+        | Mnemonic::Sbfm
+        | Mnemonic::Sbfx => {
             if let (
                 Some(src),
-                Some(Operand::Imm { value: lsb, .. }),
-                Some(Operand::Imm {
-                    value: width_bits, ..
-                }),
+                Some(Operand::Imm { value: imm1, .. }),
+                Some(Operand::Imm { value: imm2, .. }),
             ) = (ops.get(1), ops.get(2), ops.get(3))
             {
-                let base =
-                    LowExpr::UnaryOp(UnKind::Zext, Box::new(read_op_expr(src, Width::B32)), dst_w);
-                let expr = if mn == Mnemonic::Ubfiz {
-                    let masked = if *width_bits < 64 {
-                        LowExpr::BinOp(
-                            BinKind::And,
-                            Box::new(base),
-                            Box::new(LowExpr::Const((1u64 << *width_bits) - 1, dst_w)),
-                            dst_w,
-                        )
-                    } else {
-                        base
-                    };
-                    if *lsb > 0 {
-                        LowExpr::BinOp(
-                            BinKind::Shl,
-                            Box::new(masked),
-                            Box::new(LowExpr::Const(*lsb as u64, dst_w)),
-                            dst_w,
-                        )
-                    } else {
-                        masked
+                let is_signed = matches!(mn, Mnemonic::Sbfiz | Mnemonic::Sbfm | Mnemonic::Sbfx);
+                let src_base = read_op_expr(src, dst_w);
+                let w_bits = dst_w.bits() as i64;
+                let expr = match mn {
+                    Mnemonic::Ubfiz | Mnemonic::Sbfiz => {
+                        let lsb = *imm1 as u64;
+                        let width_bits = *imm2;
+                        let mask = if width_bits >= 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << width_bits) - 1
+                        };
+                        let masked = if width_bits < w_bits {
+                            LowExpr::BinOp(
+                                BinKind::And,
+                                Box::new(src_base),
+                                Box::new(LowExpr::Const(mask, dst_w)),
+                                dst_w,
+                            )
+                        } else {
+                            src_base
+                        };
+                        if lsb > 0 {
+                            LowExpr::BinOp(
+                                BinKind::Shl,
+                                Box::new(masked),
+                                Box::new(LowExpr::Const(lsb, dst_w)),
+                                dst_w,
+                            )
+                        } else {
+                            masked
+                        }
                     }
-                } else {
-                    LowExpr::BinOp(
-                        BinKind::Lshr,
-                        Box::new(base),
-                        Box::new(LowExpr::Const(*lsb as u64, dst_w)),
-                        dst_w,
-                    )
+                    Mnemonic::Ubfx | Mnemonic::Sbfx => {
+                        let lsb = *imm1 as u64;
+                        let width_bits = *imm2;
+                        let shifted = if lsb > 0 {
+                            LowExpr::BinOp(
+                                BinKind::Lshr,
+                                Box::new(src_base),
+                                Box::new(LowExpr::Const(lsb, dst_w)),
+                                dst_w,
+                            )
+                        } else {
+                            src_base
+                        };
+                        if width_bits < w_bits {
+                            let mask = (1u64 << width_bits) - 1;
+                            let masked = LowExpr::BinOp(
+                                BinKind::And,
+                                Box::new(shifted),
+                                Box::new(LowExpr::Const(mask, dst_w)),
+                                dst_w,
+                            );
+                            if is_signed {
+                                LowExpr::UnaryOp(UnKind::Sext, Box::new(masked), dst_w)
+                            } else {
+                                masked
+                            }
+                        } else {
+                            shifted
+                        }
+                    }
+                    _ => {
+                        let immr = *imm1;
+                        let imms = *imm2;
+                        if imms >= immr {
+                            let width_bits = imms - immr + 1;
+                            let shifted = if immr > 0 {
+                                LowExpr::BinOp(
+                                    BinKind::Lshr,
+                                    Box::new(src_base),
+                                    Box::new(LowExpr::Const(immr as u64, dst_w)),
+                                    dst_w,
+                                )
+                            } else {
+                                src_base
+                            };
+                            if width_bits < w_bits {
+                                LowExpr::BinOp(
+                                    BinKind::And,
+                                    Box::new(shifted),
+                                    Box::new(LowExpr::Const((1u64 << width_bits) - 1, dst_w)),
+                                    dst_w,
+                                )
+                            } else {
+                                shifted
+                            }
+                        } else {
+                            let shift = (w_bits - immr) as u64;
+                            LowExpr::BinOp(
+                                BinKind::Shl,
+                                Box::new(src_base),
+                                Box::new(LowExpr::Const(shift, dst_w)),
+                                dst_w,
+                            )
+                        }
+                    }
                 };
                 emit_assign(ops.first(), expr, va, adrp_pages, insns);
             }
         }
         Mnemonic::Add | Mnemonic::Adds => {
+            // Vector ADD (`add.4s v0, v4, v0`, `add.2d v0, v0, v6`, `add.2s v0, v0, v1`)
+            if let (Some(Operand::Reg(rd)), Some(Operand::Reg(rn)), Some(Operand::Reg(rm))) =
+                (ops.first(), ops.get(1), ops.get(2))
+                && let Some((elem, lanes)) = vec_arrangement(rd)
+                && let (Some((rd_id, _, _)), Some((rn_id, _, _)), Some((rm_id, _, _))) = (
+                    reg_to_id_width(rd.reg),
+                    reg_to_id_width(rn.reg),
+                    reg_to_id_width(rm.reg),
+                )
+            {
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::Assign {
+                        dst: rd_id,
+                        expr: LowExpr::VecBinOp {
+                            kind: BinKind::Add,
+                            lhs: Box::new(LowExpr::Reg(rn_id, Width::B128)),
+                            rhs: Box::new(LowExpr::Reg(rm_id, Width::B128)),
+                            elem,
+                            lanes,
+                        },
+                    },
+                });
+                return;
+            }
+
             if mn == Mnemonic::Add
                 && let (
                     Some(Operand::Reg(rd)),
@@ -611,6 +1207,12 @@ fn lift_one_arm64(
                     Some(Operand::Imm { value, modifier }),
                 ) = (ops.first(), ops.get(1), ops.get(2))
             {
+                if reg_to_id_width(rd.reg).is_some_and(|(id, _, _)| id == ARM64_SP)
+                    && reg_to_id_width(rn.reg).is_some_and(|(id, _, _)| id == ARM64_SP)
+                {
+                    let shift = modifier.and_then(|m| m.amount).unwrap_or(0);
+                    frame.adjust_sp(value.wrapping_shl(shift));
+                }
                 let rni = rn.reg.num() as usize;
                 if rni < 31
                     && let Some(page) = adrp_pages[rni]
@@ -657,6 +1259,7 @@ fn lift_one_arm64(
                         dst_w,
                     ),
                 };
+                let res_reg = emit_assign(ops.first(), expr, va, adrp_pages, insns);
                 if mn == Mnemonic::Adds {
                     insns.push(LowInsn {
                         addr: va,
@@ -664,53 +1267,121 @@ fn lift_one_arm64(
                             lhs: Box::new(lhs),
                             rhs: Box::new(rhs),
                             width: dst_w,
+                            res_reg,
                         }),
                     });
                 }
-                emit_assign(ops.first(), expr, va, adrp_pages, insns);
             }
         }
         Mnemonic::Sub | Mnemonic::Subs => {
+            if let (Some(Operand::Reg(rd)), Some(Operand::Reg(rn)), Some(Operand::Reg(rm))) =
+                (ops.first(), ops.get(1), ops.get(2))
+                && let Some((elem, lanes)) = vec_arrangement(rd)
+                && let (Some((rd_id, _, _)), Some((rn_id, _, _)), Some((rm_id, _, _))) = (
+                    reg_to_id_width(rd.reg),
+                    reg_to_id_width(rn.reg),
+                    reg_to_id_width(rm.reg),
+                )
+            {
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::Assign {
+                        dst: rd_id,
+                        expr: LowExpr::VecBinOp {
+                            kind: BinKind::Sub,
+                            lhs: Box::new(LowExpr::Reg(rn_id, Width::B128)),
+                            rhs: Box::new(LowExpr::Reg(rm_id, Width::B128)),
+                            elem,
+                            lanes,
+                        },
+                    },
+                });
+                return;
+            }
+            if mn == Mnemonic::Sub
+                && let (
+                    Some(Operand::Reg(rd)),
+                    Some(Operand::Reg(rn)),
+                    Some(Operand::Imm { value, modifier }),
+                ) = (ops.first(), ops.get(1), ops.get(2))
+                && reg_to_id_width(rd.reg).is_some_and(|(id, _, _)| id == ARM64_SP)
+                && reg_to_id_width(rn.reg).is_some_and(|(id, _, _)| id == ARM64_SP)
+            {
+                let shift = modifier.and_then(|m| m.amount).unwrap_or(0);
+                frame.adjust_sp(-value.wrapping_shl(shift));
+            }
+
             if let (Some(a), Some(b)) = (ops.get(1), ops.get(2)) {
                 let lhs = read_op_expr(a, dst_w);
                 let rhs = read_op_expr(b, dst_w);
+                let expr = LowExpr::BinOp(
+                    BinKind::Sub,
+                    Box::new(lhs.clone()),
+                    Box::new(rhs.clone()),
+                    dst_w,
+                );
+                let res_reg = emit_assign(ops.first(), expr, va, adrp_pages, insns);
                 if mn == Mnemonic::Subs {
                     insns.push(LowInsn {
                         addr: va,
                         kind: LowInsnKind::SetFlags(LowFlagOp::Sub {
-                            lhs: Box::new(lhs.clone()),
-                            rhs: Box::new(rhs.clone()),
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(rhs),
                             width: dst_w,
+                            res_reg,
                         }),
                     });
                 }
-                let expr = LowExpr::BinOp(BinKind::Sub, Box::new(lhs), Box::new(rhs), dst_w);
-                emit_assign(ops.first(), expr, va, adrp_pages, insns);
             }
         }
         Mnemonic::Neg | Mnemonic::Negs => {
             if let Some(a) = ops.get(1) {
                 let rhs = read_op_expr(a, dst_w);
+                let res_reg = emit_assign(
+                    ops.first(),
+                    LowExpr::UnaryOp(UnKind::Neg, Box::new(rhs.clone()), dst_w),
+                    va,
+                    adrp_pages,
+                    insns,
+                );
                 if mn == Mnemonic::Negs {
                     insns.push(LowInsn {
                         addr: va,
                         kind: LowInsnKind::SetFlags(LowFlagOp::Sub {
                             lhs: Box::new(LowExpr::Const(0, dst_w)),
-                            rhs: Box::new(rhs.clone()),
+                            rhs: Box::new(rhs),
                             width: dst_w,
+                            res_reg,
                         }),
                     });
                 }
-                emit_assign(
-                    ops.first(),
-                    LowExpr::UnaryOp(UnKind::Neg, Box::new(rhs), dst_w),
-                    va,
-                    adrp_pages,
-                    insns,
-                );
             }
         }
         Mnemonic::Mul => {
+            if let (Some(Operand::Reg(rd)), Some(Operand::Reg(rn)), Some(Operand::Reg(rm))) =
+                (ops.first(), ops.get(1), ops.get(2))
+                && let Some((elem, lanes)) = vec_arrangement(rd)
+                && let (Some((rd_id, _, _)), Some((rn_id, _, _)), Some((rm_id, _, _))) = (
+                    reg_to_id_width(rd.reg),
+                    reg_to_id_width(rn.reg),
+                    reg_to_id_width(rm.reg),
+                )
+            {
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::Assign {
+                        dst: rd_id,
+                        expr: LowExpr::VecBinOp {
+                            kind: BinKind::Mul,
+                            lhs: Box::new(LowExpr::Reg(rn_id, Width::B128)),
+                            rhs: Box::new(LowExpr::Reg(rm_id, Width::B128)),
+                            elem,
+                            lanes,
+                        },
+                    },
+                });
+                return;
+            }
             if let (Some(a), Some(b)) = (ops.get(1), ops.get(2)) {
                 let expr = LowExpr::BinOp(
                     BinKind::Mul,
@@ -718,6 +1389,19 @@ fn lift_one_arm64(
                     Box::new(read_op_expr(b, dst_w)),
                     dst_w,
                 );
+                emit_assign(ops.first(), expr, va, adrp_pages, insns);
+            }
+        }
+        Mnemonic::Smull | Mnemonic::Umull => {
+            if let (Some(a), Some(b)) = (ops.get(1), ops.get(2)) {
+                let uk = if mn == Mnemonic::Smull {
+                    UnKind::Sext
+                } else {
+                    UnKind::Zext
+                };
+                let lhs = LowExpr::UnaryOp(uk, Box::new(read_op_expr(a, Width::B32)), Width::B64);
+                let rhs = LowExpr::UnaryOp(uk, Box::new(read_op_expr(b, Width::B32)), Width::B64);
+                let expr = LowExpr::BinOp(BinKind::Mul, Box::new(lhs), Box::new(rhs), Width::B64);
                 emit_assign(ops.first(), expr, va, adrp_pages, insns);
             }
         }
@@ -775,38 +1459,80 @@ fn lift_one_arm64(
         | Mnemonic::Ands
         | Mnemonic::Orr
         | Mnemonic::Eor
+        | Mnemonic::Bic
+        | Mnemonic::Bics
+        | Mnemonic::Orn
+        | Mnemonic::Eon
         | Mnemonic::Lsl
         | Mnemonic::Lsr
         | Mnemonic::Asr => {
-            if let (Some(a), Some(b)) = (ops.get(1), ops.get(2)) {
+            if let (Some(Operand::Reg(rd)), Some(Operand::Reg(rn)), Some(Operand::Reg(rm))) =
+                (ops.first(), ops.get(1), ops.get(2))
+                && matches!(mn, Mnemonic::And | Mnemonic::Orr | Mnemonic::Eor)
+                && let Some((elem, lanes)) = vec_arrangement(rd)
+                && let (Some((rd_id, _, _)), Some((rn_id, _, _)), Some((rm_id, _, _))) = (
+                    reg_to_id_width(rd.reg),
+                    reg_to_id_width(rn.reg),
+                    reg_to_id_width(rm.reg),
+                )
+            {
                 let kind = match mn {
-                    Mnemonic::And | Mnemonic::Ands => BinKind::And,
+                    Mnemonic::And => BinKind::And,
                     Mnemonic::Orr => BinKind::Or,
                     Mnemonic::Eor => BinKind::Xor,
+                    _ => unreachable!(),
+                };
+                let expr = if mn == Mnemonic::Orr && rn_id == rm_id {
+                    LowExpr::Reg(rn_id, Width::B128)
+                } else {
+                    LowExpr::VecBinOp {
+                        kind,
+                        lhs: Box::new(LowExpr::Reg(rn_id, Width::B128)),
+                        rhs: Box::new(LowExpr::Reg(rm_id, Width::B128)),
+                        elem,
+                        lanes,
+                    }
+                };
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::Assign { dst: rd_id, expr },
+                });
+                return;
+            }
+            if let (Some(a), Some(b)) = (ops.get(1), ops.get(2)) {
+                let kind = match mn {
+                    Mnemonic::And | Mnemonic::Ands | Mnemonic::Bic | Mnemonic::Bics => BinKind::And,
+                    Mnemonic::Orr | Mnemonic::Orn => BinKind::Or,
+                    Mnemonic::Eor | Mnemonic::Eon => BinKind::Xor,
                     Mnemonic::Lsl => BinKind::Shl,
                     Mnemonic::Lsr => BinKind::Lshr,
                     Mnemonic::Asr => BinKind::Ashr,
                     _ => unreachable!(),
                 };
                 let lhs = read_op_expr(a, dst_w);
-                let rhs = read_op_expr(b, dst_w);
-                if mn == Mnemonic::Ands {
+                let raw_rhs = read_op_expr(b, dst_w);
+                let rhs = if matches!(
+                    mn,
+                    Mnemonic::Bic | Mnemonic::Bics | Mnemonic::Orn | Mnemonic::Eon
+                ) {
+                    LowExpr::UnaryOp(UnKind::Not, Box::new(raw_rhs), dst_w)
+                } else {
+                    raw_rhs
+                };
+                let expr =
+                    LowExpr::BinOp(kind, Box::new(lhs.clone()), Box::new(rhs.clone()), dst_w);
+                let res_reg = emit_assign(ops.first(), expr, va, adrp_pages, insns);
+                if matches!(mn, Mnemonic::Ands | Mnemonic::Bics) {
                     insns.push(LowInsn {
                         addr: va,
                         kind: LowInsnKind::SetFlags(LowFlagOp::And {
-                            lhs: Box::new(lhs.clone()),
-                            rhs: Box::new(rhs.clone()),
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(rhs),
                             width: dst_w,
+                            res_reg,
                         }),
                     });
                 }
-                emit_assign(
-                    ops.first(),
-                    LowExpr::BinOp(kind, Box::new(lhs), Box::new(rhs), dst_w),
-                    va,
-                    adrp_pages,
-                    insns,
-                );
             }
         }
         Mnemonic::Mvn => {
@@ -833,22 +1559,52 @@ fn lift_one_arm64(
                         lhs: Box::new(lhs),
                         rhs: Box::new(rhs),
                         width: w,
+                        res_reg: None,
                     },
                     Mnemonic::Cmn => LowFlagOp::Add {
                         lhs: Box::new(lhs),
                         rhs: Box::new(rhs),
                         width: w,
+                        res_reg: None,
                     },
                     Mnemonic::Tst => LowFlagOp::And {
                         lhs: Box::new(lhs),
                         rhs: Box::new(rhs),
                         width: w,
+                        res_reg: None,
                     },
                     _ => unreachable!(),
                 };
                 insns.push(LowInsn {
                     addr: va,
                     kind: LowInsnKind::SetFlags(fop),
+                });
+            }
+        }
+        Mnemonic::Ccmp | Mnemonic::Ccmn => {
+            if let (
+                Some(a),
+                Some(b),
+                Some(Operand::Imm { value: nzcv, .. }),
+                Some(Operand::Cond(c)),
+            ) = (ops.first(), ops.get(1), ops.get(2), ops.get(3))
+            {
+                let w = match a {
+                    Operand::Reg(r) => reg_to_id_width(r.reg).map(|x| x.1).unwrap_or(Width::B64),
+                    _ => Width::B64,
+                };
+                let lhs = read_op_expr(a, w);
+                let rhs = read_op_expr(b, w);
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::SetFlags(LowFlagOp::Ccmp {
+                        cond: cond_to_pred(*c),
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                        nzcv: (*nzcv as u8) & 0xf,
+                        width: w,
+                        is_add: mn == Mnemonic::Ccmn,
+                    }),
                 });
             }
         }
@@ -894,10 +1650,16 @@ fn lift_one_arm64(
                 emit_assign(ops.first(), expr, va, adrp_pages, insns);
             }
         }
-        Mnemonic::Ldr | Mnemonic::Ldrb | Mnemonic::Ldrh | Mnemonic::Ldrsw | Mnemonic::Ldur => {
+        Mnemonic::Ldr
+        | Mnemonic::Ldrb
+        | Mnemonic::Ldrh
+        | Mnemonic::Ldrsb
+        | Mnemonic::Ldrsh
+        | Mnemonic::Ldrsw
+        | Mnemonic::Ldur => {
             let load_w = match mn {
-                Mnemonic::Ldrb => Width::B8,
-                Mnemonic::Ldrh => Width::B16,
+                Mnemonic::Ldrb | Mnemonic::Ldrsb => Width::B8,
+                Mnemonic::Ldrh | Mnemonic::Ldrsh => Width::B16,
                 Mnemonic::Ldrsw => Width::B32,
                 _ => dst_w,
             };
@@ -907,19 +1669,7 @@ fn lift_one_arm64(
                     if m.writeback == Writeback::Pre
                         && let Some((base_id, off)) = wb
                     {
-                        let upd = LowExpr::BinOp(
-                            BinKind::Add,
-                            Box::new(LowExpr::Reg(base_id, Width::B64)),
-                            Box::new(LowExpr::Const(off as u64, Width::B64)),
-                            Width::B64,
-                        );
-                        insns.push(LowInsn {
-                            addr: va,
-                            kind: LowInsnKind::Assign {
-                                dst: base_id,
-                                expr: upd,
-                            },
-                        });
+                        emit_mem_writeback(va, base_id, off, frame, insns);
                     }
                     let access_addr = if m.writeback == Writeback::Post {
                         LowExpr::Reg(
@@ -930,26 +1680,16 @@ fn lift_one_arm64(
                         addr_expr
                     };
                     let mut load_expr = LowExpr::Load(Box::new(access_addr), load_w);
-                    if mn == Mnemonic::Ldrsw && dst_w == Width::B64 {
-                        load_expr = LowExpr::UnaryOp(UnKind::Sext, Box::new(load_expr), Width::B64);
+                    if matches!(mn, Mnemonic::Ldrsw | Mnemonic::Ldrsb | Mnemonic::Ldrsh)
+                        && dst_w != load_w
+                    {
+                        load_expr = LowExpr::UnaryOp(UnKind::Sext, Box::new(load_expr), dst_w);
                     }
                     emit_assign(ops.first(), load_expr, va, adrp_pages, insns);
                     if m.writeback == Writeback::Post
                         && let Some((base_id, off)) = wb
                     {
-                        let upd = LowExpr::BinOp(
-                            BinKind::Add,
-                            Box::new(LowExpr::Reg(base_id, Width::B64)),
-                            Box::new(LowExpr::Const(off as u64, Width::B64)),
-                            Width::B64,
-                        );
-                        insns.push(LowInsn {
-                            addr: va,
-                            kind: LowInsnKind::Assign {
-                                dst: base_id,
-                                expr: upd,
-                            },
-                        });
+                        emit_mem_writeback(va, base_id, off, frame, insns);
                     }
                 }
                 Some(Operand::Label { offset, pc }) => {
@@ -960,27 +1700,21 @@ fn lift_one_arm64(
                 _ => {}
             }
         }
-        Mnemonic::Ldp => {
+        Mnemonic::Ldp | Mnemonic::Ldpsw => {
             if let (Some(r1), Some(r2), Some(Operand::Mem(m))) =
                 (ops.first(), ops.get(1), ops.get(2))
             {
-                let step = dst_w.bits() as i64 / 8;
+                let load_w = if mn == Mnemonic::Ldpsw {
+                    Width::B32
+                } else {
+                    dst_w
+                };
+                let step = load_w.bytes() as i64;
                 let (addr_expr, _, wb) = lift_mem_addr(m, adrp_pages);
                 if m.writeback == Writeback::Pre
                     && let Some((base_id, off)) = wb
                 {
-                    insns.push(LowInsn {
-                        addr: va,
-                        kind: LowInsnKind::Assign {
-                            dst: base_id,
-                            expr: LowExpr::BinOp(
-                                BinKind::Add,
-                                Box::new(LowExpr::Reg(base_id, Width::B64)),
-                                Box::new(LowExpr::Const(off as u64, Width::B64)),
-                                Width::B64,
-                            ),
-                        },
-                    });
+                    emit_mem_writeback(va, base_id, off, frame, insns);
                 }
                 let base1 = if m.writeback == Writeback::Post {
                     LowExpr::Reg(
@@ -996,35 +1730,18 @@ fn lift_one_arm64(
                     Box::new(LowExpr::Const(step as u64, Width::B64)),
                     Width::B64,
                 );
-                emit_assign(
-                    Some(r1),
-                    LowExpr::Load(Box::new(base1), dst_w),
-                    va,
-                    adrp_pages,
-                    insns,
-                );
-                emit_assign(
-                    Some(r2),
-                    LowExpr::Load(Box::new(base2), dst_w),
-                    va,
-                    adrp_pages,
-                    insns,
-                );
+                let mut l1 = LowExpr::Load(Box::new(base1), load_w);
+                let mut l2 = LowExpr::Load(Box::new(base2), load_w);
+                if mn == Mnemonic::Ldpsw {
+                    l1 = LowExpr::UnaryOp(UnKind::Sext, Box::new(l1), Width::B64);
+                    l2 = LowExpr::UnaryOp(UnKind::Sext, Box::new(l2), Width::B64);
+                }
+                emit_assign(Some(r1), l1, va, adrp_pages, insns);
+                emit_assign(Some(r2), l2, va, adrp_pages, insns);
                 if m.writeback == Writeback::Post
                     && let Some((base_id, off)) = wb
                 {
-                    insns.push(LowInsn {
-                        addr: va,
-                        kind: LowInsnKind::Assign {
-                            dst: base_id,
-                            expr: LowExpr::BinOp(
-                                BinKind::Add,
-                                Box::new(LowExpr::Reg(base_id, Width::B64)),
-                                Box::new(LowExpr::Const(off as u64, Width::B64)),
-                                Width::B64,
-                            ),
-                        },
-                    });
+                    emit_mem_writeback(va, base_id, off, frame, insns);
                 }
             }
         }
@@ -1039,18 +1756,7 @@ fn lift_one_arm64(
                 if m.writeback == Writeback::Pre
                     && let Some((base_id, off)) = wb
                 {
-                    insns.push(LowInsn {
-                        addr: va,
-                        kind: LowInsnKind::Assign {
-                            dst: base_id,
-                            expr: LowExpr::BinOp(
-                                BinKind::Add,
-                                Box::new(LowExpr::Reg(base_id, Width::B64)),
-                                Box::new(LowExpr::Const(off as u64, Width::B64)),
-                                Width::B64,
-                            ),
-                        },
-                    });
+                    emit_mem_writeback(va, base_id, off, frame, insns);
                 }
                 let access_addr = if m.writeback == Writeback::Post {
                     LowExpr::Reg(
@@ -1071,18 +1777,7 @@ fn lift_one_arm64(
                 if m.writeback == Writeback::Post
                     && let Some((base_id, off)) = wb
                 {
-                    insns.push(LowInsn {
-                        addr: va,
-                        kind: LowInsnKind::Assign {
-                            dst: base_id,
-                            expr: LowExpr::BinOp(
-                                BinKind::Add,
-                                Box::new(LowExpr::Reg(base_id, Width::B64)),
-                                Box::new(LowExpr::Const(off as u64, Width::B64)),
-                                Width::B64,
-                            ),
-                        },
-                    });
+                    emit_mem_writeback(va, base_id, off, frame, insns);
                 }
             }
         }
@@ -1090,23 +1785,12 @@ fn lift_one_arm64(
             if let (Some(r1), Some(r2), Some(Operand::Mem(m))) =
                 (ops.first(), ops.get(1), ops.get(2))
             {
-                let step = dst_w.bits() as i64 / 8;
+                let step = dst_w.bytes() as i64;
                 let (addr_expr, _, wb) = lift_mem_addr(m, adrp_pages);
                 if m.writeback == Writeback::Pre
                     && let Some((base_id, off)) = wb
                 {
-                    insns.push(LowInsn {
-                        addr: va,
-                        kind: LowInsnKind::Assign {
-                            dst: base_id,
-                            expr: LowExpr::BinOp(
-                                BinKind::Add,
-                                Box::new(LowExpr::Reg(base_id, Width::B64)),
-                                Box::new(LowExpr::Const(off as u64, Width::B64)),
-                                Width::B64,
-                            ),
-                        },
-                    });
+                    emit_mem_writeback(va, base_id, off, frame, insns);
                 }
                 let base1 = if m.writeback == Writeback::Post {
                     LowExpr::Reg(
@@ -1138,6 +1822,11 @@ fn lift_one_arm64(
                         width: dst_w,
                     },
                 });
+                if m.writeback == Writeback::Post
+                    && let Some((base_id, off)) = wb
+                {
+                    emit_mem_writeback(va, base_id, off, frame, insns);
+                }
             }
         }
         _ => {

@@ -24,7 +24,7 @@ pub fn build_function_cfg(func_id: FuncId, ssa: &SsaFunc, index: &BinaryIndex) -
             insns,
         });
 
-        match bb.term {
+        match &bb.term {
             Terminator::Jump(t) => {
                 edges.push(CfgEdge {
                     from: bb.id.0,
@@ -43,6 +43,27 @@ pub fn build_function_cfg(func_id: FuncId, ssa: &SsaFunc, index: &BinaryIndex) -
                     to: f_bb.0,
                     kind: CfgBranchKind::False,
                 });
+            }
+            Terminator::Switch { cases, default, .. } => {
+                let mut seen = FxHashSet::default();
+                for &(_, t) in cases {
+                    if seen.insert(t.0) {
+                        edges.push(CfgEdge {
+                            from: bb.id.0,
+                            to: t.0,
+                            kind: CfgBranchKind::Unconditional,
+                        });
+                    }
+                }
+                if let Some(d) = default
+                    && seen.insert(d.0)
+                {
+                    edges.push(CfgEdge {
+                        from: bb.id.0,
+                        to: d.0,
+                        kind: CfgBranchKind::Unconditional,
+                    });
+                }
             }
             Terminator::Ret(_) | Terminator::Trap => {}
         }

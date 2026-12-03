@@ -4,84 +4,60 @@ use std::process::Command;
 use hexveil_decompile::{
     SymbolOverlay, decompile_function, decompile_function_with_overlay, recover_function_cfg,
 };
-use hexveil_loader::{BinaryIndex, LoadOptions};
+use hexveil_ir::build_ssa_function;
+use hexveil_loader::{BinaryArch, BinaryIndex, LoadOptions};
 
-const FIXTURE_C: &str = r#"
+const SAMPLE_C: &str = include_str!("../../../spikes/decompiler-spike/fixtures/sample.c");
+
+const EXTRA_PARITY_C: &str = r#"
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
 
 #define NOINLINE __attribute__((noinline))
 
+struct Pair {
+    int32_t a;
+    int64_t b;
+};
+
 NOINLINE
-int32_t classify_signed_unsigned(int32_t a, uint32_t b) {
-    if (a < 0) {
-        return -1;
-    } else if (a > 10 && b > 100u) {
-        return 2;
-    } else if (b > 50u) {
-        return 1;
-    } else {
-        return 0;
+int32_t dispatch_10(int32_t x, int32_t y, volatile int32_t *sink) {
+    switch (x) {
+        case 0: *sink += 1; return y + 101;
+        case 1: *sink ^= y; return (y * 3) + 47;
+        case 2: *sink -= 2; return (y >> 1) + 809;
+        case 3: *sink += y * 5; return (y << 2) ^ 13;
+        case 4: *sink |= 7; return (y - 9) * 3;
+        case 5: *sink &= 0xff; return (y ^ 0x55) + 997;
+        case 6: *sink += 11; return (y * 7) - 37;
+        case 7: *sink ^= 0x33; return (y + 19) << 1;
+        case 8: *sink -= y; return (y & 0x7f) + 19;
+        case 9: *sink += 23; return (y * 11) + 431;
+        default: return -7;
     }
 }
 
 NOINLINE
-int32_t sum_array(const int32_t *arr, int32_t n) {
-    int32_t acc = 0;
-    for (int32_t i = 0; i < n; i++) {
-        acc += arr[i];
-    }
-    return acc;
+int32_t div_mod_magic(int32_t a, uint32_t b) {
+    int32_t q = a / 3;
+    int32_t r = a % 5;
+    uint32_t u = b / 7u;
+    return q + r + (int32_t)u;
 }
 
 NOINLINE
-uint32_t count_steps(uint32_t x) {
-    uint32_t steps = 0;
-    while (x > 1u) {
-        if ((x & 1u) == 0u) {
-            x = x >> 1;
-        } else {
-            x = x * 3u + 1u;
-        }
-        steps++;
-    }
-    return steps;
+int64_t sum_struct_pair(const struct Pair *p) {
+    return (int64_t)p->a + p->b;
 }
 
-NOINLINE
-int32_t local_array_and_call(int32_t seed) {
-    int32_t buf[4];
-    buf[0] = seed;
-    buf[1] = seed + 1;
-    buf[2] = seed + 2;
-    buf[3] = seed + 3;
-    int32_t total = sum_array(buf, 4);
-    printf("total=%d\n", total);
-    return total;
-}
-
-NOINLINE
-int32_t alloc_helper(uint32_t n) {
-    int32_t *p = (int32_t *)malloc((size_t)n * sizeof(int32_t));
-    if (!p) {
-        return -1;
-    }
-    for (uint32_t i = 0; i < n; i++) {
-        p[i] = (int32_t)(i + 1u);
-    }
-    int32_t s = sum_array(p, (int32_t)n);
-    free(p);
-    return s;
-}
-
-int main(void) {
-    int32_t c = classify_signed_unsigned(12, 200u);
-    uint32_t steps = count_steps(7u);
-    int32_t t = local_array_and_call(c + (int32_t)steps);
-    int32_t h = alloc_helper(4u);
-    printf("done=%d\n", t + h);
-    return 0;
+int main(int argc, char **argv) {
+    struct Pair pr;
+    volatile int32_t sink = argc;
+    pr.a = argc;
+    pr.b = (int64_t)argc * 100;
+    volatile int32_t s = dispatch_10(argc, argc + 3, &sink);
+    volatile int32_t d = div_mod_magic(argc + 17, (uint32_t)(argc + 29));
+    volatile int64_t p = sum_struct_pair(&pr);
+    return (s + d + (int32_t)p + sink) == 0 ? 1 : 0;
 }
 "#;
 
@@ -114,18 +90,130 @@ impl SymbolOverlay for TestOverlay {
     }
 }
 
+fn find_func(idx: &BinaryIndex, target: &str) -> u32 {
+    (0..idx.functions.len() as u32)
+        .find(|&id| {
+            let n = idx.raw_function_name(id);
+            n.strip_prefix('_').unwrap_or(n) == target
+        })
+        .unwrap_or_else(|| panic!("missing function {target}"))
+}
+
+fn execute_decompiled_fn(dir: &std::path::Path, tag: &str, c_code: &str, main_body: &str) {
+    let harness = format!(
+        "#include <stdint.h>\n#include <assert.h>\n{c_code}\nint main(void) {{\n{main_body}\nreturn 0;\n}}\n"
+    );
+    let h_c = dir.join(format!("exec_{tag}.c"));
+    let h_bin = dir.join(format!("exec_{tag}"));
+    std::fs::write(&h_c, &harness).unwrap();
+    let cst = Command::new("clang")
+        .args(["-O0"])
+        .arg(&h_c)
+        .arg("-o")
+        .arg(&h_bin)
+        .output()
+        .expect("compile decompiled test harness");
+    assert!(
+        cst.status.success(),
+        "failed to compile harness {tag}:\n{}\n{}",
+        String::from_utf8_lossy(&cst.stderr),
+        harness
+    );
+    let rst = Command::new(&h_bin).status().expect("execute harness");
+    assert!(
+        rst.success(),
+        "runtime assertion failed in {tag} harness!\n{harness}"
+    );
+}
+
+fn find_x86_64_compiler() -> Option<String> {
+    for cand in [
+        "/opt/homebrew/bin/x86_64-linux-gnu-gcc",
+        "x86_64-linux-gnu-gcc",
+        "gcc",
+    ] {
+        let out = Command::new(cand).arg("-dumpmachine").output();
+        if let Ok(o) = out
+            && o.status.success()
+        {
+            let triple = String::from_utf8_lossy(&o.stdout);
+            if triple.trim().starts_with("x86_64") {
+                return Some(cand.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn check_clang_syntax(dir: &std::path::Path, tag: &str, c_code: &str, fn_name: &str) {
+    let helper_protos = [
+        (
+            "classify_signed_unsigned",
+            "int32_t classify_signed_unsigned(int32_t a, uint32_t b);",
+        ),
+        ("sum_array", "int32_t sum_array(int32_t *arr, int32_t n);"),
+        ("count_steps", "int32_t count_steps(uint32_t n);"),
+        (
+            "local_array_and_call",
+            "int32_t local_array_and_call(int32_t x);",
+        ),
+        ("alloc_helper", "int32_t alloc_helper(int32_t n);"),
+        (
+            "dispatch_10",
+            "int32_t dispatch_10(int32_t x, int32_t y, int32_t *sink);",
+        ),
+        (
+            "div_mod_magic",
+            "int32_t div_mod_magic(int32_t a, uint32_t b);",
+        ),
+        ("sum_struct_pair", "int64_t sum_struct_pair(const void *p);"),
+    ];
+    let mut decls = String::new();
+    for (name, proto) in helper_protos {
+        if name != fn_name {
+            decls.push_str(proto);
+            decls.push('\n');
+        }
+    }
+    let wrapped = format!(
+        "#include <stdint.h>\n#include <stddef.h>\n\
+         int printf(const char *fmt, ...);\n\
+         int __printf_chk(int flag, const char *fmt, ...);\n\
+         void *malloc(size_t s);\n\
+         void free(void *p);\n\
+         void abort(void);\n\
+         void __stack_chk_fail(void);\n\
+         {decls}\n\
+         {c_code}\n"
+    );
+    let path = dir.join(format!("{tag}_{fn_name}.c"));
+    std::fs::write(&path, &wrapped).unwrap();
+    let out = Command::new("clang")
+        .args(["-x", "c", "-fsyntax-only"])
+        .arg(&path)
+        .output()
+        .expect("run clang -fsyntax-only");
+    assert!(
+        out.status.success(),
+        "clang -fsyntax-only FAILED on {tag} {fn_name}:\nstderr:\n{}\nC code:\n{c_code}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn test_decompile_clang_o0_o2_syntax_provenance_cfg_and_overlay() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("sample.c");
-    std::fs::write(&src, FIXTURE_C).unwrap();
+    std::fs::write(&src, SAMPLE_C).unwrap();
+    let print_c = std::env::var("HEXVEIL_PRINT_DEC").is_ok();
 
-    let targets = [
+    let all_six = [
         "classify_signed_unsigned",
         "sum_array",
         "count_steps",
         "local_array_and_call",
         "alloc_helper",
+        "main",
     ];
 
     for (opt_idx, opt) in ["-O0", "-O2"].iter().enumerate() {
@@ -140,25 +228,16 @@ fn test_decompile_clang_o0_o2_syntax_provenance_cfg_and_overlay() {
         assert!(st.success(), "clang {opt} failed");
 
         let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
-        let mut combined_c = String::from(
-            "#include <stdint.h>\n#include <stddef.h>\n\
-             int printf(const char *fmt, ...);\n\
-             void *malloc(size_t s);\n\
-             void free(void *p);\n\
-             void abort(void);\n\
-             void __stack_chk_fail(void);\n\
-             int32_t sum_array();\n",
-        );
 
-        for t in targets {
-            let func_id = (0..idx.functions.len() as u32)
-                .find(|&id| {
-                    let n = idx.raw_function_name(id);
-                    n.strip_prefix('_').unwrap_or(n) == t
-                })
-                .unwrap_or_else(|| panic!("missing function {t} ({opt})"));
-
+        for t in all_six {
+            let func_id = find_func(&idx, t);
             let dec = decompile_function(&idx, func_id).unwrap();
+            let ssa = build_ssa_function(&idx, func_id).unwrap();
+
+            if print_c {
+                eprintln!("=== NATIVE {opt} {t} ===\n{}\n", dec.c_code);
+            }
+
             assert_eq!(dec.lines.len(), dec.line_to_rva.len());
             assert!(
                 dec.line_to_rva.iter().any(Option::is_some),
@@ -167,10 +246,15 @@ fn test_decompile_clang_o0_o2_syntax_provenance_cfg_and_overlay() {
             assert!(
                 !dec.c_code.contains("TODO")
                     && !dec.c_code.contains("UNIMPL")
-                    && !dec.c_code.contains("???"),
-                "placeholder found in {t} ({opt}):\n{}",
+                    && !dec.c_code.contains("???")
+                    && !dec.c_code.contains("/* intrinsic:")
+                    && !dec.c_code.contains("stack_36")
+                    && !dec.c_code.contains("(v2 + 4)[-1]"),
+                "broken artifact/placeholder found in native {opt} {t}:\n{}",
                 dec.c_code
             );
+
+            check_clang_syntax(dir.path(), &format!("native_{opt_idx}"), &dec.c_code, t);
 
             let cfg = recover_function_cfg(&idx, func_id).unwrap();
             assert!(!cfg.blocks.is_empty(), "empty CFG for {t} ({opt})");
@@ -181,50 +265,54 @@ fn test_decompile_clang_o0_o2_syntax_provenance_cfg_and_overlay() {
                 );
             }
 
-            if t != "sum_array" {
-                combined_c.push_str(&dec.c_code);
-                combined_c.push('\n');
-            } else {
-                let sa_c = format!("#include <stdint.h>\n#include <stddef.h>\n{}\n", dec.c_code);
-                let sa_path = dir.path().join(format!("sum_{opt_idx}.c"));
-                std::fs::write(&sa_path, sa_c).unwrap();
-                let st = Command::new("clang")
-                    .args(["-fsyntax-only", "-Wno-everything"])
-                    .arg(&sa_path)
-                    .status()
-                    .unwrap();
+            if t == "sum_array" {
                 assert!(
-                    st.success(),
-                    "clang -fsyntax-only failed on sum_array ({opt})"
+                    dec.signature.contains("int32_t *"),
+                    "expected int32_t * first parameter in native {opt} sum_array, got: {}",
+                    dec.signature
+                );
+            }
+            if t == "alloc_helper" {
+                assert_eq!(
+                    dec.c_code.matches("sum_array(").count(),
+                    1,
+                    "expected single sum_array() call before free() in native {opt} alloc_helper:\n{}",
+                    dec.c_code
+                );
+                if idx.arch == BinaryArch::Arm64 && *opt == "-O2" {
+                    assert_eq!(
+                        ssa.adrp_resolved, ssa.adrp_total,
+                        "expected all hoisted ADRP resolved in ARM64 -O2 alloc_helper"
+                    );
+                }
+            }
+            if t == "classify_signed_unsigned" {
+                execute_decompiled_fn(
+                    dir.path(),
+                    &format!("native_{opt_idx}_cls"),
+                    &dec.c_code,
+                    "assert(classify_signed_unsigned(-5, 10) == -1);\n\
+                     assert(classify_signed_unsigned(5, 20) == 0);\n\
+                     assert(classify_signed_unsigned(5, 60) == 1);\n\
+                     assert(classify_signed_unsigned(12, 80) == 1);\n\
+                     assert(classify_signed_unsigned(12, 200) == 2);",
+                );
+            }
+            if t == "count_steps" {
+                execute_decompiled_fn(
+                    dir.path(),
+                    &format!("native_{opt_idx}_collatz"),
+                    &dec.c_code,
+                    "assert(count_steps(1) == 0);\n\
+                     assert(count_steps(6) == 8);\n\
+                     assert(count_steps(7) == 16);",
                 );
             }
         }
 
-        let out_c = dir.path().join(format!("combined_{opt_idx}.c"));
-        std::fs::write(&out_c, &combined_c).unwrap();
-        let st = Command::new("clang")
-            .args(["-fsyntax-only", "-Wno-everything"])
-            .arg(&out_c)
-            .status()
-            .unwrap();
-        assert!(
-            st.success(),
-            "clang -fsyntax-only failed ({opt}):\n{combined_c}"
-        );
-
         // Verify SymbolOverlay updates callee name, parameter name/type, and plate comment.
-        let sum_id = (0..idx.functions.len() as u32)
-            .find(|&id| {
-                let n = idx.raw_function_name(id);
-                n.strip_prefix('_').unwrap_or(n) == "sum_array"
-            })
-            .unwrap();
-        let caller_id = (0..idx.functions.len() as u32)
-            .find(|&id| {
-                let n = idx.raw_function_name(id);
-                n.strip_prefix('_').unwrap_or(n) == "local_array_and_call"
-            })
-            .unwrap();
+        let sum_id = find_func(&idx, "sum_array");
+        let caller_id = find_func(&idx, "local_array_and_call");
         let sum_rva = idx.functions[sum_id as usize].start_va;
         let caller_rva = idx.functions[caller_id as usize].start_va;
 
@@ -248,20 +336,226 @@ fn test_decompile_clang_o0_o2_syntax_provenance_cfg_and_overlay() {
             .insert(caller_rva, "한국어 주석 테스트".to_string());
 
         let patched = decompile_function_with_overlay(&idx, caller_id, &overlay).unwrap();
+        assert!(patched.c_code.contains("accumulate_ints("));
+        assert!(patched.c_code.contains("uint32_t initial_seed"));
+        assert!(patched.c_code.contains("// 한국어 주석 테스트"));
+    }
+}
+
+#[test]
+fn test_decompile_x86_64_elf_o0_o2_and_execute_collatz() {
+    let Some(cc) = find_x86_64_compiler() else {
+        eprintln!("skipping x86_64 ELF compiler test: no x86_64 GCC found");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("sample.c");
+    std::fs::write(&src, SAMPLE_C).unwrap();
+    let print_c = std::env::var("HEXVEIL_PRINT_DEC").is_ok();
+
+    let all_six = [
+        "classify_signed_unsigned",
+        "sum_array",
+        "count_steps",
+        "local_array_and_call",
+        "alloc_helper",
+        "main",
+    ];
+
+    for (opt_idx, (opt_tag, opt_flags)) in [
+        ("-O0", vec!["-O0", "-g"]),
+        ("-O2", vec!["-O2", "-g"]),
+        ("-O2-sse2", vec!["-O2", "-msse2", "-ftree-vectorize", "-g"]),
+        ("-O2-avx2", vec!["-O2", "-mavx2", "-ftree-vectorize", "-g"]),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let bin = dir.path().join(format!("sample_x64_{opt_idx}"));
+        let st = Command::new(&cc)
+            .args(opt_flags)
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .status()
+            .expect("run x86_64 compiler");
+        assert!(st.success(), "{cc} {opt_tag} failed");
+
+        let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+        assert_eq!(idx.arch, BinaryArch::X86_64);
+
+        for t in all_six {
+            let func_id = find_func(&idx, t);
+            let dec = decompile_function(&idx, func_id).unwrap();
+
+            if print_c {
+                eprintln!("=== X86_64 ELF {opt_tag} {t} ===\n{}\n", dec.c_code);
+            }
+
+            assert!(
+                !dec.c_code.contains("TODO")
+                    && !dec.c_code.contains("UNIMPL")
+                    && !dec.c_code.contains("???")
+                    && !dec.c_code.contains("/* intrinsic:")
+                    && !dec.c_code.contains("stack_36")
+                    && !dec.c_code.contains("(v2 + 4)[-1]"),
+                "broken artifact/placeholder in x86_64 {opt_tag} {t}:\n{}",
+                dec.c_code
+            );
+
+            check_clang_syntax(dir.path(), &format!("x64_{opt_idx}"), &dec.c_code, t);
+
+            if t == "sum_array" {
+                assert!(
+                    dec.signature.contains("int32_t *"),
+                    "expected int32_t * in x86_64 {opt_tag} sum_array, got: {}",
+                    dec.signature
+                );
+                execute_decompiled_fn(
+                    dir.path(),
+                    &format!("x64_{opt_idx}_sum"),
+                    &dec.c_code,
+                    "int32_t arr[5] = {3, 5, 7, 11, 13};\n\
+                     assert(sum_array(arr, 0) == 0);\n\
+                     assert(sum_array(arr, 5) == 39);\n\
+                     int32_t arr19[19];\n\
+                     for (int i = 0; i < 19; ++i) arr19[i] = i + 1;\n\
+                     assert(sum_array(arr19, 19) == 190);",
+                );
+            }
+            if t == "alloc_helper" {
+                assert_eq!(
+                    dec.c_code.matches("sum_array(").count(),
+                    1,
+                    "expected single sum_array() call before free() in x86_64 {opt_tag} alloc_helper:\n{}",
+                    dec.c_code
+                );
+            }
+            if t == "classify_signed_unsigned" {
+                execute_decompiled_fn(
+                    dir.path(),
+                    &format!("x64_{opt_idx}_cls"),
+                    &dec.c_code,
+                    "assert(classify_signed_unsigned(-5, 10) == -1);\n\
+                     assert(classify_signed_unsigned(5, 20) == 0);\n\
+                     assert(classify_signed_unsigned(5, 60) == 1);\n\
+                     assert(classify_signed_unsigned(12, 80) == 1);\n\
+                     assert(classify_signed_unsigned(12, 200) == 2);",
+                );
+            }
+        }
+
+        if *opt_tag == "-O2" {
+            // Compile and actually EXECUTE decompiled x86_64 -O2 count_steps to prove
+            // Collatz loop recovery + SAILR irreducible loop node splitting!
+            let cs_id = find_func(&idx, "count_steps");
+            let dec_cs = decompile_function(&idx, cs_id).unwrap();
+            let harness = format!(
+                "#include <stdint.h>\n#include <assert.h>\n{}\n\
+                 int main(void) {{\n\
+                     assert(count_steps(1) == 0);\n\
+                     assert(count_steps(6) == 8);\n\
+                     assert(count_steps(7) == 16);\n\
+                     return 0;\n\
+                 }}\n",
+                dec_cs.c_code
+            );
+            let h_c = dir.path().join("collatz_exec.c");
+            let h_bin = dir.path().join("collatz_exec");
+            std::fs::write(&h_c, &harness).unwrap();
+            let cst = Command::new("clang")
+                .args(["-O0"])
+                .arg(&h_c)
+                .arg("-o")
+                .arg(&h_bin)
+                .output()
+                .unwrap();
+            assert!(
+                cst.status.success(),
+                "failed to compile decompiled x86_64 -O2 count_steps:\nstderr:\n{}\nC:\n{harness}",
+                String::from_utf8_lossy(&cst.stderr)
+            );
+            let rst = Command::new(&h_bin).status().unwrap();
+            assert!(
+                rst.success(),
+                "compiled decompiled x86_64 -O2 count_steps returned wrong result!\nC:\n{}",
+                dec_cs.c_code
+            );
+        }
+    }
+}
+
+#[test]
+fn test_decompile_switch10_magic_div_and_struct_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("extra_parity.c");
+    std::fs::write(&src, EXTRA_PARITY_C).unwrap();
+    let print_c = std::env::var("HEXVEIL_PRINT_DEC").is_ok();
+
+    let mut configs: Vec<(&str, String, Vec<&str>)> =
+        vec![("native_o2", "clang".to_string(), vec!["-O2", "-g"])];
+    if let Some(cc) = find_x86_64_compiler() {
+        configs.push(("x64_o2_pic", cc.clone(), vec!["-O2", "-fPIC", "-g"]));
+        configs.push(("x64_o2_nopie", cc, vec!["-O2", "-fno-pie", "-no-pie", "-g"]));
+    }
+
+    for (tag, cc, flags) in configs {
+        let bin = dir.path().join(format!("extra_{tag}"));
+        let st = Command::new(&cc)
+            .args(&flags)
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .status()
+            .expect("compile extra parity fixture");
+        assert!(st.success(), "{cc} {tag} failed");
+
+        let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+
+        // 1. 10-case `-O2` switch jump table
+        let sw_id = find_func(&idx, "dispatch_10");
+        let dec_sw = decompile_function(&idx, sw_id).unwrap();
+        if print_c {
+            eprintln!("=== {tag} dispatch_10 ===\n{}\n", dec_sw.c_code);
+        }
         assert!(
-            patched.c_code.contains("accumulate_ints("),
-            "expected renamed callee in:\n{}",
-            patched.c_code
+            dec_sw.c_code.contains("switch ("),
+            "expected switch statement in {tag} dispatch_10:\n{}",
+            dec_sw.c_code
         );
+        for k in 0..=9 {
+            assert!(
+                dec_sw.c_code.contains(&format!("case {k}:")),
+                "missing case {k}: in {tag} dispatch_10:\n{}",
+                dec_sw.c_code
+            );
+        }
+        check_clang_syntax(dir.path(), tag, &dec_sw.c_code, "dispatch_10");
+
+        // 2. Magic division & modulo recovery
+        let dm_id = find_func(&idx, "div_mod_magic");
+        let dec_dm = decompile_function(&idx, dm_id).unwrap();
+        if print_c {
+            eprintln!("=== {tag} div_mod_magic ===\n{}\n", dec_dm.c_code);
+        }
         assert!(
-            patched.c_code.contains("uint32_t initial_seed"),
-            "expected renamed/retyped param in:\n{}",
-            patched.c_code
+            dec_dm.c_code.contains("/ 3") && dec_dm.c_code.contains("% 5"),
+            "expected magic division '/ 3' and '% 5' in {tag} div_mod_magic:\n{}",
+            dec_dm.c_code
         );
+        check_clang_syntax(dir.path(), tag, &dec_dm.c_code, "div_mod_magic");
+
+        // 3. Struct field recovery (`p->field_0` + `p->field_8`)
+        let sp_id = find_func(&idx, "sum_struct_pair");
+        let dec_sp = decompile_function(&idx, sp_id).unwrap();
+        if print_c {
+            eprintln!("=== {tag} sum_struct_pair ===\n{}\n", dec_sp.c_code);
+        }
         assert!(
-            patched.c_code.contains("한국어 주석 테스트"),
-            "expected UTF-8 plate comment in:\n{}",
-            patched.c_code
+            dec_sp.c_code.contains("->field_"),
+            "expected synthetic struct field access '->field_' in {tag} sum_struct_pair:\n{}",
+            dec_sp.c_code
         );
+        check_clang_syntax(dir.path(), tag, &dec_sp.c_code, "sum_struct_pair");
     }
 }

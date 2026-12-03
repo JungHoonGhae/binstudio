@@ -1,7 +1,9 @@
 //! Clean-room 6-stage C pseudocode decompiler and CFG recovery crate.
 
+mod c_ast;
 pub mod cfg;
 pub mod structure;
+mod types_infer;
 
 use hexveil_ir::build_ssa_function;
 use hexveil_loader::{BinaryIndex, DecodedInsn, FuncId};
