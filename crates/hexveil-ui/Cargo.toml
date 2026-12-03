@@ -1,0 +1,30 @@
+[package]
+name = "hexveil-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "hexveil-studio"
+path = "src/main.rs"
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui_system_font_provider.workspace = true
+egui_tiles.workspace = true
+hexveil-cfg-layout.workspace = true
+hexveil-db.workspace = true
+hexveil-decompile.workspace = true
+hexveil-loader.workspace = true
+hexveil-mcp.workspace = true
+parlance.workspace = true
+pollster.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+wgpu.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

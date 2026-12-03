@@ -1,0 +1,51 @@
+# cargo-deny v2 policy for hexveil (MIT OR Apache-2.0)
+# Enforces zero mandatory copyleft (GPL/AGPL/LGPL/MPL-2.0) and zero bundled
+# default fonts (epaint_default_fonts / Ubuntu-font-1.0 / OFL-1.1).
+
+[graph]
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+]
+all-features = false
+
+[licenses]
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "Unlicense",
+    "0BSD",
+    "NCSA",
+]
+# Disjunctive `OR` licenses explicitly audited in THIRD_PARTY_NOTICES.md:
+# - `self_cell 1.3.0`: `Apache-2.0 OR GPL-2.0-only` (Apache-2.0 elected)
+# - `r-efi 6.0.0` (UEFI target-gated): `MIT OR Apache-2.0 OR LGPL-2.1-or-later` (MIT OR Apache-2.0 elected)
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+deny = [
+    { crate = "epaint_default_fonts", reason = "Disable default_fonts to avoid Ubuntu-font-1.0; use egui_system_font_provider instead" },
+    { crate = "farm64", reason = "Standardize ARM64 decoding on exarmo-aarch64 (Apache-2.0 OR MIT)" },
+]
+
+[advisories]
+yanked = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

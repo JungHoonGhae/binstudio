@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Format, Clippy, Tests & Headless Gate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            clang \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-render0-dev \
+            libfontconfig1-dev \
+            fonts-dejavu-core
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Check parlance = 0.1.1 lock
+        shell: bash
+        run: |
+          parlance_versions=$(grep -A1 'name = "parlance"' Cargo.lock | grep 'version =' | sort -u)
+          echo "$parlance_versions"
+          test "$parlance_versions" = 'version = "0.1.1"'
+
+      - name: Check zero epaint_default_fonts
+        shell: bash
+        run: |
+          if cargo tree --locked -i epaint_default_fonts 2>/dev/null; then
+            echo "error: epaint_default_fonts must not appear in workspace dependency graph"
+            exit 1
+          fi
+
+      - name: Check zero GPU/GUI edges in headless crates
+        shell: bash
+        run: |
+          for pkg in hexveil-loader hexveil-ir hexveil-decompile hexveil-db hexveil-cfg-layout hexveil-mcp hexveil-cli hexveil-oracle; do
+            for gui_dep in wgpu eframe egui winit; do
+              if cargo tree --locked -p "$pkg" -i "$gui_dep" 2>/dev/null; then
+                echo "error: headless crate $pkg unexpectedly depends on $gui_dep"
+                exit 1
+              fi
+            done
+          done
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+  licenses:
+    name: License & Advisory Gate (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --locked
+          command-arguments: licenses bans sources
