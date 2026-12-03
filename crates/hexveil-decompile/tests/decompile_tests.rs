@@ -131,7 +131,7 @@ fn test_decompile_clang_o0_o2_syntax_provenance_cfg_and_overlay() {
     for (opt_idx, opt) in ["-O0", "-O2"].iter().enumerate() {
         let bin = dir.path().join(format!("sample_{opt_idx}"));
         let st = Command::new("clang")
-            .args(["-target", "arm64-apple-darwin", opt, "-g"])
+            .args([opt, "-g"])
             .arg(&src)
             .arg("-o")
             .arg(&bin)
@@ -214,11 +214,15 @@ fn test_decompile_clang_o0_o2_syntax_provenance_cfg_and_overlay() {
 
         // Verify SymbolOverlay updates callee name, parameter name/type, and plate comment.
         let sum_id = (0..idx.functions.len() as u32)
-            .find(|&id| idx.raw_function_name(id).strip_prefix('_').unwrap_or("") == "sum_array")
+            .find(|&id| {
+                let n = idx.raw_function_name(id);
+                n.strip_prefix('_').unwrap_or(n) == "sum_array"
+            })
             .unwrap();
         let caller_id = (0..idx.functions.len() as u32)
             .find(|&id| {
-                idx.raw_function_name(id).strip_prefix('_').unwrap_or("") == "local_array_and_call"
+                let n = idx.raw_function_name(id);
+                n.strip_prefix('_').unwrap_or(n) == "local_array_and_call"
             })
             .unwrap();
         let sum_rva = idx.functions[sum_id as usize].start_va;

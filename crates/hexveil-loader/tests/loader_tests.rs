@@ -1,8 +1,7 @@
-use std::path::Path;
 use std::process::Command;
 
 use hexveil_loader::{
-    BinaryArch, BinaryFormat, LoadOptions, SymbolLang, XrefKind, demangle_symbol_detailed,
+    BinaryArch, BinaryFormat, LoadOptions, SymbolLang, demangle_symbol_detailed,
     detect_symbol_lang, disassemble_slice, index::BinaryIndex,
 };
 
@@ -40,8 +39,10 @@ int main(void) {
 }
 "#;
 
+#[cfg(target_os = "macos")]
 #[test]
 fn test_macho_arm64_loader_stubs_csr_and_disasm() {
+    use hexveil_loader::XrefKind;
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("sample.c");
     let bin = dir.path().join("sample_arm64_O2");
@@ -132,9 +133,10 @@ fn test_macho_arm64_loader_stubs_csr_and_disasm() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn test_macho_fat_universal_and_arm64e_pac_fixups() {
-    let ls_path = Path::new("/bin/ls");
+    let ls_path = std::path::Path::new("/bin/ls");
     if !ls_path.exists() {
         return;
     }
@@ -155,10 +157,19 @@ fn test_macho_fat_universal_and_arm64e_pac_fixups() {
 
 #[test]
 fn test_elf_x86_64_loader_and_plt_resolution() {
-    let gcc = Path::new("/opt/homebrew/bin/x86_64-linux-gnu-gcc");
-    if !gcc.exists() {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let compiler_path: Option<std::path::PathBuf> = ["gcc", "cc", "clang"]
+        .into_iter()
+        .find(|c| Command::new(c).arg("--version").output().is_ok())
+        .map(std::path::PathBuf::from);
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let compiler_path: Option<std::path::PathBuf> = {
+        let cross = std::path::Path::new("/opt/homebrew/bin/x86_64-linux-gnu-gcc");
+        cross.exists().then(|| cross.to_path_buf())
+    };
+    let Some(gcc) = compiler_path else {
         return;
-    }
+    };
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("sample.c");
     let bin = dir.path().join("sample_x64_O2");
@@ -184,7 +195,9 @@ fn test_elf_x86_64_loader_and_plt_resolution() {
         .map(|s| s.symbol_name.as_str())
         .collect();
     assert!(
-        stub_names.contains(&"malloc") || stub_names.contains(&"printf"),
+        stub_names
+            .iter()
+            .any(|n| n.contains("malloc") || n.contains("printf")),
         "missing PLT stub: {stub_names:?}"
     );
     let alloc_id = (0..idx.functions.len() as u32)

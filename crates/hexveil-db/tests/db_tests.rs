@@ -29,7 +29,7 @@ fn compile_fixture_index() -> Arc<BinaryIndex> {
     let bin = dir.path().join("db_fixture");
     std::fs::write(&src, SAMPLE_C).unwrap();
     let st = Command::new("clang")
-        .args(["-target", "arm64-apple-darwin", "-O2", "-g"])
+        .args(["-O2", "-g"])
         .arg(&src)
         .arg("-o")
         .arg(&bin)
@@ -256,7 +256,7 @@ fn test_wal_roundtrip_undo_redo_compaction_and_sha256_guard() {
     let bin2 = dir2.path().join("other");
     std::fs::write(&src2, "int main(void) { return 42; }\n").unwrap();
     let st = Command::new("clang")
-        .args(["-target", "arm64-apple-darwin", "-O0"])
+        .args(["-O0"])
         .arg(&src2)
         .arg("-o")
         .arg(&bin2)
