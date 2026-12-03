@@ -5,13 +5,107 @@ use std::sync::Arc;
 
 use hexveil_db::HexDb;
 use hexveil_loader::LoadOptions;
-use hexveil_ui::{HexveilStudioApp, fonts};
+use hexveil_ui::{EmbeddedMcpSession, HexveilStudioApp, fonts};
+
+struct CliArgs {
+    binary: Option<PathBuf>,
+    wal: Option<PathBuf>,
+    force_rebase: bool,
+    no_mmap: bool,
+    no_mcp: bool,
+}
+
+fn parse_args() -> Result<CliArgs, String> {
+    let mut args = std::env::args_os().skip(1);
+    let mut out = CliArgs {
+        binary: None,
+        wal: None,
+        force_rebase: false,
+        no_mmap: false,
+        no_mcp: false,
+    };
+
+    while let Some(arg) = args.next() {
+        let s = arg.to_string_lossy();
+        match s.as_ref() {
+            "--wal" => {
+                let path = args
+                    .next()
+                    .ok_or_else(|| "--wal requires a file path".to_string())?;
+                out.wal = Some(PathBuf::from(path));
+            }
+            "--force-rebase" => out.force_rebase = true,
+            "--no-mmap" => out.no_mmap = true,
+            "--no-mcp" => out.no_mcp = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option `{flag}`"));
+            }
+            _ => {
+                if out.binary.is_some() {
+                    return Err(format!("unexpected positional argument `{s}`"));
+                }
+                out.binary = Some(PathBuf::from(arg));
+            }
+        }
+    }
+    Ok(out)
+}
 
 fn main() -> eframe::Result {
-    let maybe_bin = std::env::args_os().nth(1).map(PathBuf::from);
-    let db = maybe_bin.and_then(|path| {
-        match HexDb::open_binary(&path, &LoadOptions::default(), None, false) {
-            Ok(db) => Some(Arc::new(db)),
+    // Spawn OS font enumeration on a background thread immediately so frame 1 paints without stutter.
+    let _font_discovery = fonts::eager_start_font_discovery();
+
+    let cli = match parse_args() {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!(
+                "Usage: hexveil-studio [<binary>] [--wal <path>] [--force-rebase] [--no-mmap] [--no-mcp]"
+            );
+            eprintln!("error: {msg}");
+            std::process::exit(2);
+        }
+    };
+
+    let mut rt: Option<tokio::runtime::Runtime> = None;
+    let mut mcp_session: Option<EmbeddedMcpSession> = None;
+
+    let db = cli.binary.as_ref().and_then(|path| {
+        let load_opts = LoadOptions {
+            no_mmap: cli.no_mmap,
+            pdb_path: None,
+        };
+        match HexDb::open_binary(path, &load_opts, cli.wal.as_deref(), cli.force_rebase) {
+            Ok(db) => {
+                let db = Arc::new(db);
+                if !cli.no_mcp {
+                    match tokio::runtime::Runtime::new() {
+                        Ok(runtime) => {
+                            match runtime.block_on(EmbeddedMcpSession::start(
+                                db.clone(),
+                                path,
+                                None,
+                            )) {
+                                Ok(session) => {
+                                    eprintln!(
+                                        "hexveil-studio MCP listening at {} (session: {})",
+                                        session.endpoint_url(),
+                                        session.session_file_path().display()
+                                    );
+                                    mcp_session = Some(session);
+                                    rt = Some(runtime);
+                                }
+                                Err(err) => {
+                                    eprintln!("warning: failed to start embedded MCP: {err}");
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("warning: failed to start Tokio runtime for MCP: {err}");
+                        }
+                    }
+                }
+                Some(db)
+            }
             Err(err) => {
                 eprintln!("failed to open {}: {err}", path.display());
                 None
@@ -19,22 +113,32 @@ fn main() -> eframe::Result {
         }
     });
 
+    let endpoint_label = mcp_session.as_ref().map(|s| s.endpoint_url().to_string());
+
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_title("hexveil studio")
-            .with_inner_size([1280.0, 800.0]),
+            .with_inner_size([1440.0, 900.0]),
         ..Default::default()
     };
 
-    eframe::run_native(
+    let gui_res = eframe::run_native(
         "hexveil-studio",
         options,
         Box::new(move |cc| {
             fonts::install_system_fonts(&cc.egui_ctx);
-            let mut app = HexveilStudioApp::new(db);
-            app.install_repaint_hook(&cc.egui_ctx);
+            let mut app = HexveilStudioApp::with_context(db, &cc.egui_ctx);
+            if let Some(ep) = endpoint_label {
+                app.set_mcp_endpoint(ep);
+            }
             Ok(Box::new(app))
         }),
-    )
+    );
+
+    if let (Some(runtime), Some(session)) = (rt, mcp_session) {
+        let _ = runtime.block_on(session.shutdown());
+    }
+
+    gui_res
 }

@@ -1,17 +1,43 @@
 //! System font fallback installation (`fontique` via `egui_system_font_provider`)
 //! with `epaint_default_fonts` completely disabled.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use egui::epaint::text::{FallbackRequest, FontFamily, FontProvider};
 use egui_system_font_provider::SystemFontProvider;
 
-/// Installs `SystemFontProvider` once on `ctx` (if not already installed).
+static SHARED_FONT_PROVIDER: OnceLock<Arc<SystemFontProvider>> = OnceLock::new();
+
+/// Returns the process-wide `SystemFontProvider` singleton, spawning background
+/// OS font discovery (`fontique`) on first access.
+pub fn shared_font_provider() -> &'static Arc<SystemFontProvider> {
+    SHARED_FONT_PROVIDER.get_or_init(|| Arc::new(SystemFontProvider::new()))
+}
+
+/// Eagerly starts background OS font discovery before window creation so frame 1
+/// does not stall waiting on CoreText / DirectWrite / fontconfig enumeration.
+pub fn eager_start_font_discovery() -> Arc<SystemFontProvider> {
+    Arc::clone(shared_font_provider())
+}
+
+/// Installs `SystemFontProvider` once on `ctx` and pre-warms Latin `Monospace`
+/// and `Proportional` system fonts during startup (`CreationContext`) to prevent
+/// frame-1 enumeration stutter.
 pub fn install_system_fonts(ctx: &egui::Context) {
     let id = egui::Id::unique("hexveil_system_fonts_installed");
     let already = ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
     if !already {
-        ctx.add_font_provider(Arc::new(SystemFontProvider::new()));
+        let provider = eager_start_font_discovery();
+        for family in [FontFamily::Monospace, FontFamily::Proportional] {
+            let req = FallbackRequest {
+                cluster: "a",
+                family: &family,
+            };
+            if let Some(insert) = provider.font_for(&req) {
+                ctx.add_font(insert);
+            }
+        }
+        ctx.add_font_provider(provider);
         ctx.data_mut(|d| d.insert_temp(id, true));
     }
 }
@@ -29,7 +55,7 @@ pub struct DiscoveredFontSample {
 /// Queries `SystemFontProvider` directly for Latin and CJK glyphs
 /// to verify OS font fallback resolution without bundled default fonts.
 pub fn probe_system_fonts() -> Vec<DiscoveredFontSample> {
-    let provider = SystemFontProvider::new();
+    let provider = shared_font_provider();
     let checks = [
         ("Latin Monospace", 'a', FontFamily::Monospace, "Monospace"),
         ("Korean Hangul", '키', FontFamily::Monospace, "Monospace"),
