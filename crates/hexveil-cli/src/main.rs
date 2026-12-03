@@ -1,18 +1,28 @@
-//! Headless vertical CLI (`hexveil`) for parallel binary indexing, inspection,
-//! disassembly, C decompilation, and cold-load benchmarking.
+//! Headless CLI (`hexveil`) with 1:1 parity against all 14 MCP tools,
+//! parallel binary indexing, `.hxv` WAL overlay commands, C export, and MCP/bridge modes.
 
+mod mcp_cmd;
+mod overlay_cmd;
+
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use hexveil_db::{DbError, HexDb, parse_rva};
+use hexveil_db::{DbError, HexDb};
 use hexveil_loader::{BinaryIndex, FuncId, LoadOptions, LoaderError, Xref};
+use hexveil_mcp::bounds;
+use hexveil_mcp::ops;
+use regex::Regex;
 use serde::Serialize;
 use thiserror::Error;
 
+use mcp_cmd::{run_attach_command, run_mcp_bridge_command, run_mcp_command};
+use overlay_cmd::{DbOpenArgs, OverlayCommand, run_compact, run_overlay_command};
+
 #[derive(Debug, Error)]
-enum CliError {
+pub(crate) enum CliError {
     #[error(transparent)]
     Loader(#[from] LoaderError),
     #[error(transparent)]
@@ -21,8 +31,12 @@ enum CliError {
     ThreadPool(#[from] rayon::ThreadPoolBuildError),
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("invalid regular expression: {0}")]
+    Regex(#[from] regex::Error),
     #[error("{0}")]
     InvalidArgs(String),
+    #[error("{0}")]
+    Runtime(String),
     #[error("target `{0}` could not be resolved to an address or function")]
     TargetNotFound(String),
 }
@@ -31,7 +45,7 @@ enum CliError {
 #[command(
     name = "hexveil",
     version,
-    about = "Pure-Rust binary indexer, disassembler, and C decompiler"
+    about = "Pure-Rust binary indexer, disassembler, C decompiler, and AI-first MCP CLI"
 )]
 struct Cli {
     /// Emit machine-readable JSON output.
@@ -42,6 +56,14 @@ struct Cli {
     #[arg(long, global = true)]
     no_mmap: bool,
 
+    /// Attach or create a persistent `.hxv` JSONL WAL overlay file.
+    #[arg(long = "project", global = true, value_name = "HXV_FILE")]
+    project: Option<PathBuf>,
+
+    /// Allow opening an `.hxv` WAL file even if its binary SHA-256 differs.
+    #[arg(long, global = true)]
+    force_rebase: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -49,8 +71,10 @@ struct Cli {
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum FuncSort {
     Va,
+    Rva,
     Size,
     Name,
+    Xrefs,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -60,9 +84,16 @@ enum XrefDirection {
     Both,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CallgraphDirArg {
+    Callees,
+    Callers,
+    Both,
+}
+
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Print container format, sections, counts, and index timings.
+    /// Print container format, sections, counts, and index timings (`open_binary` parity).
     Info {
         binary: PathBuf,
         #[arg(long)]
@@ -76,7 +107,7 @@ enum Command {
         #[arg(long)]
         pdb: Option<PathBuf>,
     },
-    /// List discovered functions with optional substring filtering and sorting.
+    /// List discovered functions (`list_functions` parity).
     Funcs {
         binary: PathBuf,
         #[arg(long)]
@@ -88,19 +119,27 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         offset: usize,
         #[arg(long)]
+        cursor: Option<String>,
+        #[arg(long)]
         pdb: Option<PathBuf>,
     },
-    /// List or filter ASCII/UTF-16 strings indexed from the binary.
+    /// List or search indexed strings (`search_strings` parity).
     Strings {
         binary: PathBuf,
-        #[arg(short = 'q', long)]
+        #[arg(short = 'q', long = "query", alias = "pattern")]
         query: Option<String>,
+        #[arg(long)]
+        regex: bool,
+        #[arg(long)]
+        section: Option<String>,
         #[arg(long, default_value_t = 100)]
         limit: usize,
         #[arg(long, default_value_t = 0)]
         offset: usize,
+        #[arg(long)]
+        cursor: Option<String>,
     },
-    /// Query incoming and outgoing cross-references for a VA or function name.
+    /// Query incoming and outgoing cross-references (`get_xrefs` parity).
     Xrefs {
         binary: PathBuf,
         target: String,
@@ -108,15 +147,21 @@ enum Command {
         direction: XrefDirection,
         #[arg(long, default_value_t = 100)]
         limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long)]
+        cursor: Option<String>,
     },
-    /// Disassemble instructions starting at a function name or virtual address.
+    /// Disassemble instructions for a function or virtual address (`get_disasm` parity).
     Disasm {
         binary: PathBuf,
         target: String,
-        #[arg(short = 'n', long, default_value_t = 64)]
+        #[arg(short = 'n', long, default_value_t = 120)]
         max_insns: usize,
+        #[arg(long)]
+        cursor_rva: Option<String>,
     },
-    /// Decompile a function to structured C pseudocode (optionally using a .hxv WAL).
+    /// Decompile a function to structured C pseudocode (`decompile_function` parity).
     Decompile {
         binary: PathBuf,
         #[arg(value_name = "TARGET")]
@@ -125,10 +170,96 @@ enum Command {
         func_flag: Option<String>,
         #[arg(long)]
         wal: Option<PathBuf>,
+        #[arg(long, default_value_t = 0)]
+        line_start: usize,
         #[arg(long)]
-        force_rebase: bool,
+        cursor: Option<String>,
+        #[arg(long, default_value_t = 200)]
+        max_lines: usize,
+        #[arg(long)]
+        no_line_map: bool,
         #[arg(long)]
         pdb: Option<PathBuf>,
+    },
+    /// Inspect local caller/callee callgraph subgraph (`get_callgraph` parity).
+    Callgraph {
+        binary: PathBuf,
+        root: String,
+        #[arg(long, default_value_t = 2)]
+        depth: usize,
+        #[arg(long, value_enum, default_value_t = CallgraphDirArg::Both)]
+        direction: CallgraphDirArg,
+        #[arg(long, default_value_t = 100)]
+        max_nodes: usize,
+        #[arg(long)]
+        pdb: Option<PathBuf>,
+    },
+    /// Inspect and mutate `.hxv` overlay annotations (`status`, `rename-fn`, `rename-var`, `retype-var`, `comment`, `apply`).
+    Overlay {
+        #[command(subcommand)]
+        subcommand: OverlayCommand,
+    },
+    /// Export decompiled functions into `.c`, `hexveil_types.h`, and `manifest.json` (`export_c_project` parity).
+    ExportC {
+        binary: PathBuf,
+        #[arg(short = 'o', long = "out-dir")]
+        out_dir: PathBuf,
+        #[arg(long = "filter-rva")]
+        filter_rvas: Vec<String>,
+        #[arg(long, default_value_t = 200)]
+        max_functions: usize,
+        #[arg(long)]
+        workspace_root: Option<PathBuf>,
+        #[arg(long)]
+        pdb: Option<PathBuf>,
+    },
+    /// Compact an `.hxv` WAL file down to header + single materialized snapshot.
+    Compact {
+        binary: PathBuf,
+        #[arg(long)]
+        pdb: Option<PathBuf>,
+    },
+    /// Start the headless `hexveil-mcp` server over `--stdio` (default) or loopback `--http`.
+    Mcp {
+        binary: Option<PathBuf>,
+        #[arg(long)]
+        stdio: bool,
+        #[arg(long)]
+        http: bool,
+        #[arg(long)]
+        workspace_root: Option<PathBuf>,
+        #[arg(long)]
+        bearer_token: Option<String>,
+        #[arg(long)]
+        sessions_dir: Option<PathBuf>,
+        #[arg(long)]
+        pdb: Option<PathBuf>,
+    },
+    /// Bridge stdio JSON-RPC messages to a live Streamable HTTP studio session.
+    McpBridge {
+        #[arg(long)]
+        latest: bool,
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
+        sessions_dir: Option<PathBuf>,
+    },
+    /// Attach to a live studio session (`~/.hexveil/sessions/<pid>.json`) and query/invoke tools.
+    Attach {
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long)]
+        latest: bool,
+        #[arg(long)]
+        sessions_dir: Option<PathBuf>,
+        #[arg(long)]
+        tool: Option<String>,
+        #[arg(long)]
+        args: Option<String>,
+        #[arg(long)]
+        list_tools: bool,
+        #[arg(long)]
+        status: bool,
     },
     /// Benchmark repeated cold binary loads and report min/median/max timings.
     BenchLoad {
@@ -156,9 +287,14 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<(), CliError> {
     let json = cli.json;
     let no_mmap = cli.no_mmap;
+    let open_args = DbOpenArgs {
+        no_mmap,
+        project: cli.project.as_deref(),
+        force_rebase: cli.force_rebase,
+    };
 
     match cli.command {
-        Command::Info { binary, pdb } => cmd_info(&binary, no_mmap, pdb, json),
+        Command::Info { binary, pdb } => cmd_info(&binary, &open_args, pdb, json),
         Command::Index {
             binary,
             threads,
@@ -170,45 +306,86 @@ fn run(cli: Cli) -> Result<(), CliError> {
             sort,
             limit,
             offset,
+            cursor,
             pdb,
         } => {
-            let load_opts = LoadOptions {
-                no_mmap,
-                pdb_path: pdb,
+            let eff_offset = match cursor.as_deref() {
+                Some(c) => bounds::parse_offset_cursor(Some(c)).map_err(CliError::InvalidArgs)?,
+                None => offset,
             };
             cmd_funcs(
                 &binary,
-                &load_opts,
+                &open_args,
+                pdb,
                 filter.as_deref(),
                 sort,
                 limit,
-                offset,
+                eff_offset,
                 json,
             )
         }
         Command::Strings {
             binary,
             query,
+            regex,
+            section,
             limit,
             offset,
-        } => cmd_strings(&binary, no_mmap, query.as_deref(), limit, offset, json),
+            cursor,
+        } => {
+            let eff_offset = match cursor.as_deref() {
+                Some(c) => bounds::parse_offset_cursor(Some(c)).map_err(CliError::InvalidArgs)?,
+                None => offset,
+            };
+            cmd_strings(
+                &binary,
+                no_mmap,
+                query.as_deref(),
+                regex,
+                section.as_deref(),
+                limit,
+                eff_offset,
+                json,
+            )
+        }
         Command::Xrefs {
             binary,
             target,
             direction,
             limit,
-        } => cmd_xrefs(&binary, no_mmap, &target, direction, limit, json),
+            offset,
+            cursor,
+        } => {
+            let eff_offset = match cursor.as_deref() {
+                Some(c) => bounds::parse_offset_cursor(Some(c)).map_err(CliError::InvalidArgs)?,
+                None => offset,
+            };
+            cmd_xrefs(
+                &binary, &open_args, &target, direction, limit, eff_offset, json,
+            )
+        }
         Command::Disasm {
             binary,
             target,
             max_insns,
-        } => cmd_disasm(&binary, no_mmap, &target, max_insns, json),
+            cursor_rva,
+        } => cmd_disasm(
+            &binary,
+            &open_args,
+            &target,
+            max_insns,
+            cursor_rva.as_deref(),
+            json,
+        ),
         Command::Decompile {
             binary,
             target,
             func_flag,
             wal,
-            force_rebase,
+            line_start,
+            cursor,
+            max_lines,
+            no_line_map,
             pdb,
         } => {
             let resolved = target.or(func_flag).ok_or_else(|| {
@@ -217,16 +394,88 @@ fn run(cli: Cli) -> Result<(), CliError> {
                         .to_string(),
                 )
             })?;
+            let eff_start = match cursor.as_deref() {
+                Some(c) if line_start == 0 => {
+                    bounds::parse_line_cursor(Some(c)).map_err(CliError::InvalidArgs)?
+                }
+                _ => line_start,
+            };
+            let eff_wal = wal.as_deref().or(open_args.project);
             cmd_decompile(
                 &binary,
                 no_mmap,
                 pdb,
-                wal.as_deref(),
-                force_rebase,
+                eff_wal,
+                open_args.force_rebase,
                 &resolved,
+                eff_start,
+                max_lines,
+                !no_line_map,
                 json,
             )
         }
+        Command::Callgraph {
+            binary,
+            root,
+            depth,
+            direction,
+            max_nodes,
+            pdb,
+        } => cmd_callgraph(
+            &binary, &open_args, pdb, &root, depth, direction, max_nodes, json,
+        ),
+        Command::Overlay { subcommand } => run_overlay_command(subcommand, &open_args, json),
+        Command::ExportC {
+            binary,
+            out_dir,
+            filter_rvas,
+            max_functions,
+            workspace_root,
+            pdb,
+        } => cmd_export_c(
+            &binary,
+            &open_args,
+            pdb,
+            &out_dir,
+            &filter_rvas,
+            max_functions,
+            workspace_root.as_deref(),
+            json,
+        ),
+        Command::Compact { binary, pdb } => run_compact(&binary, &open_args, pdb, json),
+        Command::Mcp {
+            binary,
+            stdio,
+            http,
+            workspace_root,
+            bearer_token,
+            sessions_dir,
+            pdb,
+        } => run_mcp_command(
+            binary,
+            stdio,
+            http,
+            workspace_root,
+            bearer_token,
+            sessions_dir,
+            pdb,
+            &open_args,
+            json,
+        ),
+        Command::McpBridge {
+            latest,
+            pid,
+            sessions_dir,
+        } => run_mcp_bridge_command(latest, pid, sessions_dir),
+        Command::Attach {
+            pid,
+            latest,
+            sessions_dir,
+            tool,
+            args,
+            list_tools,
+            status: _,
+        } => run_attach_command(pid, latest, sessions_dir, tool, args, list_tools, json),
         Command::BenchLoad {
             binary,
             runs,
@@ -236,7 +485,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
     }
 }
 
-fn open_index(
+pub(crate) fn open_index(
     binary: &Path,
     no_mmap: bool,
     pdb_path: Option<PathBuf>,
@@ -252,54 +501,44 @@ fn open_index(
     }
 }
 
-fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {
+pub(crate) fn open_db(
+    binary: &Path,
+    load_opts: LoadOptions,
+    project: Option<&Path>,
+    force_rebase: bool,
+) -> Result<HexDb, CliError> {
+    Ok(HexDb::open_binary(
+        binary,
+        &load_opts,
+        project,
+        force_rebase,
+    )?)
+}
+
+pub(crate) fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }
 
-fn resolve_target_va_and_func(
-    index: &BinaryIndex,
-    target: &str,
-) -> Result<(u64, Option<FuncId>), CliError> {
-    let trimmed = target.trim();
-    if let Ok(va) = parse_rva(trimmed) {
-        if let Some((id, _)) = index.function_by_va(va) {
-            return Ok((va, Some(id)));
-        }
-        if let Some(id) = index.find_function(va) {
-            return Ok((va, Some(id)));
-        }
-        if index.is_valid_va(va) {
-            return Ok((va, None));
-        }
-        return Err(CliError::TargetNotFound(target.to_string()));
-    }
-
-    for (idx, func) in index.functions.iter().enumerate() {
-        let id = idx as FuncId;
-        let raw = index.raw_function_name(id);
-        if raw == trimmed || raw.strip_prefix('_') == Some(trimmed) {
-            return Ok((func.start_va, Some(id)));
-        }
-    }
-
-    for (idx, func) in index.functions.iter().enumerate() {
-        let id = idx as FuncId;
-        if index.display_function_name(id) == trimmed {
-            return Ok((func.start_va, Some(id)));
-        }
-    }
-
-    Err(CliError::TargetNotFound(target.to_string()))
-}
-
 fn cmd_info(
     binary: &Path,
-    no_mmap: bool,
+    open_args: &DbOpenArgs<'_>,
     pdb: Option<PathBuf>,
     json: bool,
 ) -> Result<(), CliError> {
-    let idx = open_index(binary, no_mmap, pdb, None)?;
+    let db = open_db(
+        binary,
+        LoadOptions {
+            no_mmap: open_args.no_mmap,
+            pdb_path: pdb,
+        },
+        open_args.project,
+        open_args.force_rebase,
+    )?;
+    let idx = &db.base;
+    let overlay_rev = db.overlay().revision;
+    let project_hxv = db.wal_path().map(|p| p.to_string_lossy().into_owned());
+
     if json {
         #[derive(Serialize)]
         struct InfoOut<'a> {
@@ -309,27 +548,42 @@ fn cmd_info(
             arch_label: String,
             is_arm64e: bool,
             sha256: String,
+            binary_sha256: String,
             image_base: String,
             entry_va: String,
             pdb_path: &'a Option<String>,
             fat_slices: &'a [hexveil_loader::FatSliceInfo],
             sections: &'a [hexveil_loader::SectionRecord],
+            section_count: usize,
+            func_count: usize,
+            string_count: usize,
+            xref_count: usize,
+            project_hxv: Option<String>,
+            overlay_revision: u64,
             metrics: &'a hexveil_loader::LoaderMetrics,
             stats: &'a hexveil_loader::IndexStats,
             timings: &'a hexveil_loader::IndexTimings,
         }
+        let sha = idx.sha256_hex();
         return print_json(&InfoOut {
             binary: binary.display().to_string(),
             format: idx.format,
             arch: idx.arch,
             arch_label: idx.arch_label(),
             is_arm64e: idx.is_arm64e,
-            sha256: idx.sha256_hex(),
+            sha256: sha.clone(),
+            binary_sha256: sha,
             image_base: format!("{:#x}", idx.image_base),
             entry_va: format!("{:#x}", idx.entry_va),
             pdb_path: &idx.pdb_path,
             fat_slices: &idx.fat_slices,
             sections: &idx.sections,
+            section_count: idx.sections.len(),
+            func_count: idx.stats.function_count,
+            string_count: idx.stats.string_count,
+            xref_count: idx.stats.xref_count,
+            project_hxv,
+            overlay_revision: overlay_rev,
             metrics: &idx.metrics,
             stats: &idx.stats,
             timings: &idx.timings,
@@ -345,6 +599,9 @@ fn cmd_info(
     println!("SHA-256:     {}", idx.sha256_hex());
     println!("Image base:  {:#x}", idx.image_base);
     println!("Entry VA:    {:#x}", idx.entry_va);
+    if let Some(ref hxv) = project_hxv {
+        println!("Project WAL: {hxv} (overlay rev {overlay_rev})");
+    }
     println!(
         "Counts:      {} functions, {} strings, {} xrefs ({} calls)",
         idx.stats.function_count,
@@ -415,16 +672,28 @@ fn cmd_index(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_funcs(
     binary: &Path,
-    load_opts: &LoadOptions,
+    open_args: &DbOpenArgs<'_>,
+    pdb: Option<PathBuf>,
     filter: Option<&str>,
     sort: FuncSort,
     limit: usize,
     offset: usize,
     json: bool,
 ) -> Result<(), CliError> {
-    let idx = open_index(binary, load_opts.no_mmap, load_opts.pdb_path.clone(), None)?;
+    let db = open_db(
+        binary,
+        LoadOptions {
+            no_mmap: open_args.no_mmap,
+            pdb_path: pdb,
+        },
+        open_args.project,
+        open_args.force_rebase,
+    )?;
+    let idx = &db.base;
+    let overlay = db.overlay();
     let filter_lower = filter.map(str::to_ascii_lowercase);
 
     #[derive(Serialize)]
@@ -437,7 +706,10 @@ fn cmd_funcs(
         name: String,
         callers: usize,
         callees: usize,
+        caller_count: usize,
+        callee_count: usize,
         has_strings: bool,
+        overlay_rev: u64,
         seed_source: Option<hexveil_loader::SeedSource>,
     }
 
@@ -447,53 +719,73 @@ fn cmd_funcs(
         .enumerate()
         .filter_map(|(i, rec)| {
             let id = i as FuncId;
-            let name = idx.display_function_name(id).into_owned();
+            let name = overlay.func_name(idx, id).into_owned();
+            let rva_str = format!("{:#x}", rec.start_va);
             if let Some(ref f) = filter_lower
                 && !name.to_ascii_lowercase().contains(f)
+                && !rva_str.contains(f)
             {
                 return None;
             }
+            let callers = idx.callers_of(id).len();
+            let callees = idx.callees_of(id).len();
             Some(FuncRow {
                 func_id: id,
-                rva: format!("{:#x}", rec.start_va),
+                rva: rva_str,
                 rva_num: rec.start_va,
                 size: rec.size(),
                 name,
-                callers: idx.callers_of(id).len(),
-                callees: idx.callees_of(id).len(),
+                callers,
+                callees,
+                caller_count: callers,
+                callee_count: callees,
                 has_strings: rec.has_strings(),
+                overlay_rev: overlay.func_rev(id),
                 seed_source: rec.seed_source(),
             })
         })
         .collect();
 
     match sort {
-        FuncSort::Va => rows.sort_by_key(|r| r.rva_num),
+        FuncSort::Va | FuncSort::Rva => rows.sort_by_key(|r| r.rva_num),
         FuncSort::Size => {
             rows.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.rva_num.cmp(&b.rva_num)))
         }
         FuncSort::Name => {
             rows.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.rva_num.cmp(&b.rva_num)))
         }
+        FuncSort::Xrefs => rows.sort_by(|a, b| {
+            (b.caller_count + b.callee_count)
+                .cmp(&(a.caller_count + a.callee_count))
+                .then_with(|| a.rva_num.cmp(&b.rva_num))
+        }),
     }
 
     let total_count = rows.len();
     let start = offset.min(total_count);
     let end = start.saturating_add(limit).min(total_count);
     let page = &rows[start..end];
+    let truncated = end < total_count;
+    let next_cursor = truncated.then(|| format!("offset:{end}"));
 
     if json {
         #[derive(Serialize)]
         struct FuncsOut<'a> {
+            revision: u64,
             total_count: usize,
             offset: usize,
             returned_count: usize,
+            truncated: bool,
+            next_cursor: Option<String>,
             functions: &'a [FuncRow],
         }
         return print_json(&FuncsOut {
+            revision: overlay.revision,
             total_count,
             offset: start,
             returned_count: page.len(),
+            truncated,
+            next_cursor,
             functions: page,
         });
     }
@@ -511,23 +803,46 @@ fn cmd_funcs(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_strings(
     binary: &Path,
     no_mmap: bool,
     query: Option<&str>,
+    use_regex: bool,
+    section: Option<&str>,
     limit: usize,
     offset: usize,
     json: bool,
 ) -> Result<(), CliError> {
     let idx = open_index(binary, no_mmap, None, None)?;
-    let query_lower = query.map(str::to_ascii_lowercase);
+    let compiled_re = if use_regex {
+        query
+            .filter(|q| !q.is_empty())
+            .map(Regex::new)
+            .transpose()?
+    } else {
+        None
+    };
+    let query_lower = if !use_regex {
+        query.filter(|q| !q.is_empty()).map(str::to_ascii_lowercase)
+    } else {
+        None
+    };
+    let section_lower = section
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
 
     #[derive(Serialize)]
     struct StringRow {
         rva: String,
+        section: String,
+        encoding: String,
         file_off: u32,
         len: usize,
         value: String,
+        value_preview: String,
+        xref_count: usize,
     }
 
     let rows: Vec<StringRow> = idx
@@ -535,16 +850,30 @@ fn cmd_strings(
         .iter()
         .filter_map(|s| {
             let val = idx.string_value(s)?;
-            if let Some(ref q) = query_lower
+            let sec = ops::find_section_name(&idx, s.va).unwrap_or("");
+            if let Some(ref sec_f) = section_lower
+                && !sec.to_ascii_lowercase().contains(sec_f)
+            {
+                return None;
+            }
+            if let Some(ref re) = compiled_re {
+                if !re.is_match(val) {
+                    return None;
+                }
+            } else if let Some(ref q) = query_lower
                 && !val.to_ascii_lowercase().contains(q)
             {
                 return None;
             }
             Some(StringRow {
                 rva: format!("{:#x}", s.va),
+                section: sec.to_string(),
+                encoding: ops::string_encoding_label(s.len_and_enc).to_string(),
                 file_off: s.file_off,
                 len: s.len(),
                 value: val.to_string(),
+                value_preview: bounds::safe_utf8_preview(val, 240),
+                xref_count: idx.xrefs_to(s.va).len(),
             })
         })
         .collect();
@@ -553,6 +882,8 @@ fn cmd_strings(
     let start = offset.min(total_count);
     let end = start.saturating_add(limit).min(total_count);
     let page = &rows[start..end];
+    let truncated = end < total_count;
+    let next_cursor = truncated.then(|| format!("offset:{end}"));
 
     if json {
         #[derive(Serialize)]
@@ -560,80 +891,157 @@ fn cmd_strings(
             total_count: usize,
             offset: usize,
             returned_count: usize,
+            truncated: bool,
+            next_cursor: Option<String>,
             strings: &'a [StringRow],
         }
         return print_json(&StringsOut {
             total_count,
             offset: start,
             returned_count: page.len(),
+            truncated,
+            next_cursor,
             strings: page,
         });
     }
 
     println!("Strings ({}..{} of {} matching):", start, end, total_count);
     for row in page {
-        println!("  {:<14} [{}] {:?}", row.rva, row.len, row.value);
+        println!(
+            "  {:<14} [{} {} xrefs={}] {:?}",
+            row.rva, row.section, row.len, row.xref_count, row.value_preview
+        );
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_xrefs(
     binary: &Path,
-    no_mmap: bool,
+    open_args: &DbOpenArgs<'_>,
     target: &str,
     direction: XrefDirection,
     limit: usize,
+    offset: usize,
     json: bool,
 ) -> Result<(), CliError> {
-    let idx = open_index(binary, no_mmap, None, None)?;
-    let (target_va, func_id) = resolve_target_va_and_func(&idx, target)?;
+    let db = open_db(
+        binary,
+        LoadOptions {
+            no_mmap: open_args.no_mmap,
+            pdb_path: None,
+        },
+        open_args.project,
+        open_args.force_rebase,
+    )?;
+    let (target_va, func_id) = ops::resolve_va_and_func(&db, target)
+        .map_err(|_| CliError::TargetNotFound(target.to_string()))?;
+    let idx = &db.base;
+    let overlay = db.overlay();
 
-    #[derive(Serialize)]
+    #[derive(Clone, Serialize)]
     struct XrefRow {
+        direction: &'static str,
         from_va: String,
         to_va: String,
+        from_rva: String,
+        to_rva: String,
+        func_rva: Option<String>,
+        func_name: Option<String>,
         kind: Option<hexveil_loader::XrefKind>,
     }
 
-    let map_xref = |x: &Xref| XrefRow {
-        from_va: format!("{:#x}", x.from_va()),
-        to_va: format!("{:#x}", x.to_va),
-        kind: x.kind(),
+    let map_in = |x: &Xref| {
+        let from_va = x.from_va();
+        let caller_fid = idx.find_function(from_va);
+        XrefRow {
+            direction: "to",
+            from_va: format!("{from_va:#x}"),
+            to_va: format!("{:#x}", x.to_va),
+            from_rva: format!("{from_va:#x}"),
+            to_rva: format!("{:#x}", x.to_va),
+            func_rva: caller_fid.map(|fid| format!("{:#x}", idx.functions[fid as usize].start_va)),
+            func_name: caller_fid.map(|fid| overlay.func_name(idx, fid).into_owned()),
+            kind: x.kind(),
+        }
     };
 
-    let incoming: Vec<XrefRow> = match direction {
-        XrefDirection::To | XrefDirection::Both => idx
-            .xrefs_to(target_va)
-            .iter()
-            .take(limit)
-            .map(map_xref)
-            .collect(),
+    let map_out = |x: &Xref| {
+        let to_va = x.to_va;
+        let callee_fid = idx
+            .function_by_va(to_va)
+            .map(|(id, _)| id)
+            .or_else(|| idx.find_function(to_va));
+        XrefRow {
+            direction: "from",
+            from_va: format!("{:#x}", x.from_va()),
+            to_va: format!("{to_va:#x}"),
+            from_rva: format!("{:#x}", x.from_va()),
+            to_rva: format!("{to_va:#x}"),
+            func_rva: callee_fid
+                .map(|id| format!("{:#x}", idx.functions[id as usize].start_va))
+                .or_else(|| {
+                    idx.import_stubs
+                        .contains_key(&to_va)
+                        .then(|| format!("{to_va:#x}"))
+                }),
+            func_name: overlay.func_name_at(idx, to_va).map(|c| c.into_owned()),
+            kind: x.kind(),
+        }
+    };
+
+    let all_in: Vec<XrefRow> = match direction {
+        XrefDirection::To | XrefDirection::Both => {
+            idx.xrefs_to(target_va).iter().map(map_in).collect()
+        }
         XrefDirection::From => Vec::new(),
     };
-
-    let outgoing: Vec<XrefRow> = match (direction, func_id) {
-        (XrefDirection::From | XrefDirection::Both, Some(id)) => idx
-            .scan_function_xrefs(id)
-            .iter()
-            .take(limit)
-            .map(map_xref)
-            .collect(),
+    let all_out: Vec<XrefRow> = match (direction, func_id) {
+        (XrefDirection::From | XrefDirection::Both, Some(id)) => {
+            idx.scan_function_xrefs(id).iter().map(map_out).collect()
+        }
         _ => Vec::new(),
     };
 
+    let mut combined: Vec<XrefRow> = Vec::with_capacity(all_in.len() + all_out.len());
+    combined.extend(all_in.iter().cloned());
+    combined.extend(all_out.iter().cloned());
+
+    let total_count = combined.len();
+    let start = offset.min(total_count);
+    let end = start.saturating_add(limit).min(total_count);
+    let page_items = &combined[start..end];
+    let truncated = end < total_count;
+    let next_cursor = truncated.then(|| format!("offset:{end}"));
+
+    let incoming: Vec<XrefRow> = all_in.into_iter().take(limit).collect();
+    let outgoing: Vec<XrefRow> = all_out.into_iter().take(limit).collect();
+
     if json {
         #[derive(Serialize)]
-        struct XrefsOut {
+        struct XrefsOut<'a> {
+            revision: u64,
             target: String,
             rva: String,
             func_id: Option<FuncId>,
+            total_count: usize,
+            returned_count: usize,
+            truncated: bool,
+            next_cursor: Option<String>,
+            items: &'a [XrefRow],
             incoming: Vec<XrefRow>,
             outgoing: Vec<XrefRow>,
         }
         return print_json(&XrefsOut {
+            revision: overlay.revision,
             target: target.to_string(),
             rva: format!("{target_va:#x}"),
             func_id,
+            total_count,
+            returned_count: page_items.len(),
+            truncated,
+            next_cursor,
+            items: page_items,
             incoming,
             outgoing,
         });
@@ -647,86 +1055,159 @@ fn cmd_xrefs(
         incoming.len(),
         outgoing.len()
     );
-    for x in &incoming {
-        println!("  IN  {} -> {} ({:?})", x.from_va, x.to_va, x.kind);
-    }
-    for x in &outgoing {
-        println!("  OUT {} -> {} ({:?})", x.from_va, x.to_va, x.kind);
+    for x in page_items {
+        println!(
+            "  {:<4} {} -> {} ({:?}) {}",
+            x.direction.to_ascii_uppercase(),
+            x.from_va,
+            x.to_va,
+            x.kind,
+            x.func_name.as_deref().unwrap_or("")
+        );
     }
     Ok(())
 }
 
 fn cmd_disasm(
     binary: &Path,
-    no_mmap: bool,
+    open_args: &DbOpenArgs<'_>,
     target: &str,
     max_insns: usize,
+    cursor_rva: Option<&str>,
     json: bool,
 ) -> Result<(), CliError> {
-    let idx = open_index(binary, no_mmap, None, None)?;
-    let (target_va, func_id) = resolve_target_va_and_func(&idx, target)?;
-    let insns = if let Some(id) = func_id {
-        idx.disassemble_function(id, max_insns)
+    let db = open_db(
+        binary,
+        LoadOptions {
+            no_mmap: open_args.no_mmap,
+            pdb_path: None,
+        },
+        open_args.project,
+        open_args.force_rebase,
+    )?;
+    let (target_va, func_id) = ops::resolve_va_and_func(&db, target)
+        .map_err(|_| CliError::TargetNotFound(target.to_string()))?;
+    let cursor_va = bounds::parse_rva_cursor(cursor_rva).map_err(CliError::InvalidArgs)?;
+
+    let idx = &db.base;
+    let overlay = db.overlay();
+
+    let mut xrefs_by_from: HashMap<u64, Vec<String>> = HashMap::new();
+    if let Some(fid) = func_id {
+        for x in idx.scan_function_xrefs(fid) {
+            let label = match overlay.func_name_at(idx, x.to_va) {
+                Some(name) => format!("{name}@{:#x}", x.to_va),
+                None => format!("{:#x}", x.to_va),
+            };
+            xrefs_by_from.entry(x.from_va()).or_default().push(label);
+        }
+    }
+
+    let cap = max_insns.max(1);
+    let all_insns = if let Some(id) = func_id {
+        idx.disassemble_function(id, 8192)
     } else {
-        let span = (max_insns as u64).saturating_mul(16).max(64);
-        idx.disassemble_range(target_va, target_va.saturating_add(span), max_insns)
+        let start = cursor_va.unwrap_or(target_va);
+        let span = (cap as u64).saturating_mul(16).max(64);
+        idx.disassemble_range(start, start.saturating_add(span), cap + 1)
     };
 
     #[derive(Serialize)]
-    struct InsnRow<'a> {
+    struct InsnRow {
         rva: String,
         bytes: String,
-        mnemonic: &'a str,
-        operands: &'a str,
+        bytes_hex: String,
+        mnemonic: String,
+        operands: String,
+        comment: Option<String>,
+        xrefs_out: Vec<String>,
         call_target: Option<String>,
         branch_target: Option<String>,
         is_return: bool,
     }
 
-    let rows: Vec<InsnRow<'_>> = insns
+    let filtered: Vec<InsnRow> = all_insns
         .iter()
-        .map(|i| InsnRow {
-            rva: format!("{:#x}", i.va),
-            bytes: i.bytes_hex(),
-            mnemonic: &i.mnemonic,
-            operands: &i.operands,
-            call_target: i.call_target.map(|a| format!("{a:#x}")),
-            branch_target: i.branch_target.map(|a| format!("{a:#x}")),
-            is_return: i.is_return,
+        .filter(|i| cursor_va.is_none_or(|min_va| i.va >= min_va))
+        .map(|i| {
+            let mut operands = i.operands.clone();
+            if let Some(t_va) = i.call_target
+                && let Some(t_name) = overlay.func_name_at(idx, t_va)
+            {
+                operands = format!("{t_name} ; {t_va:#x}");
+            }
+            let bytes = i.bytes_hex();
+            InsnRow {
+                rva: format!("{:#x}", i.va),
+                bytes: bytes.clone(),
+                bytes_hex: bytes,
+                mnemonic: i.mnemonic.clone(),
+                operands,
+                comment: overlay.comment_at(i.va).map(|c| c.text.clone()),
+                xrefs_out: xrefs_by_from.remove(&i.va).unwrap_or_default(),
+                call_target: i.call_target.map(|a| format!("{a:#x}")),
+                branch_target: i.branch_target.map(|a| format!("{a:#x}")),
+                is_return: i.is_return,
+            }
         })
         .collect();
+
+    let total_count = filtered.len();
+    let end = cap.min(total_count);
+    let truncated = end < total_count;
+    let next_cursor = truncated
+        .then(|| filtered.get(end).map(|r| format!("rva:{}", r.rva)))
+        .flatten();
+    let rows = &filtered[..end];
 
     if json {
         #[derive(Serialize)]
         struct DisasmOut<'a> {
+            revision: u64,
             target: &'a str,
             rva: String,
             func_id: Option<FuncId>,
             count: usize,
-            instructions: Vec<InsnRow<'a>>,
+            total_count: usize,
+            returned_count: usize,
+            truncated: bool,
+            next_cursor: Option<String>,
+            instructions: &'a [InsnRow],
         }
         return print_json(&DisasmOut {
+            revision: overlay.revision,
             target,
             rva: format!("{target_va:#x}"),
             func_id,
             count: rows.len(),
+            total_count,
+            returned_count: rows.len(),
+            truncated,
+            next_cursor,
             instructions: rows,
         });
     }
 
     println!(
-        "Disassembly at {target_va:#x} ({} instructions):",
-        rows.len()
+        "Disassembly at {target_va:#x} ({} of {} instructions):",
+        rows.len(),
+        total_count
     );
-    for row in &rows {
+    for row in rows {
+        let cmt = row
+            .comment
+            .as_deref()
+            .map(|c| format!(" ; {c}"))
+            .unwrap_or_default();
         println!(
-            "  {:<12} {:<16} {:<8} {}",
-            row.rva, row.bytes, row.mnemonic, row.operands
+            "  {:<12} {:<16} {:<8} {}{}",
+            row.rva, row.bytes, row.mnemonic, row.operands, cmt
         );
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_decompile(
     binary: &Path,
     no_mmap: bool,
@@ -734,43 +1215,166 @@ fn cmd_decompile(
     wal: Option<&Path>,
     force_rebase: bool,
     target: &str,
+    line_start: usize,
+    max_lines: usize,
+    include_line_map: bool,
     json: bool,
 ) -> Result<(), CliError> {
     let opts = LoadOptions { no_mmap, pdb_path };
     let db = Arc::new(HexDb::open_binary(binary, &opts, wal, force_rebase)?);
-    let func_id = db
-        .overlay()
-        .resolve_target(&db.base, target)
-        .ok_or_else(|| CliError::TargetNotFound(target.to_string()))?;
+    let func_id = ops::resolve_func_id(&db, target)
+        .map_err(|_| CliError::TargetNotFound(target.to_string()))?;
     let decompiled = db.decompile_function(func_id)?;
+    let revision = db.overlay().revision;
+
+    let total_count = decompiled.lines.len();
+    let start = line_start.min(total_count);
+    let end = start.saturating_add(max_lines.max(1)).min(total_count);
+    let page_lines = &decompiled.lines[start..end];
+    let page_rvas: Option<Vec<Option<u64>>> =
+        include_line_map.then(|| decompiled.line_to_rva[start..end].to_vec());
+    let truncated = end < total_count;
+    let next_cursor = truncated.then(|| format!("line:{end}"));
+
+    let page_code = if start == 0 && end == total_count {
+        decompiled.c_code.clone()
+    } else {
+        page_lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
 
     if json {
         #[derive(Serialize)]
         struct DecompileOut<'a> {
+            revision: u64,
             func_id: FuncId,
             rva: String,
             name: &'a str,
             signature: &'a str,
             vars: &'a [hexveil_decompile::RecoveredVar],
             lines: &'a [hexveil_decompile::DecompiledLine],
-            line_to_rva: &'a [Option<u64>],
-            c_code: &'a str,
+            line_to_rva: Option<Vec<Option<u64>>>,
+            c_code: String,
             warnings: &'a [String],
+            total_count: usize,
+            returned_count: usize,
+            truncated: bool,
+            next_cursor: Option<String>,
         }
         return print_json(&DecompileOut {
+            revision,
             func_id: decompiled.func_id,
             rva: format!("{:#x}", decompiled.rva),
             name: &decompiled.name,
             signature: &decompiled.signature,
             vars: &decompiled.vars,
-            lines: &decompiled.lines,
-            line_to_rva: &decompiled.line_to_rva,
-            c_code: &decompiled.c_code,
+            lines: page_lines,
+            line_to_rva: page_rvas,
+            c_code: page_code,
             warnings: &decompiled.warnings,
+            total_count,
+            returned_count: page_lines.len(),
+            truncated,
+            next_cursor,
         });
     }
 
-    println!("{}", decompiled.c_code);
+    println!("{page_code}");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_callgraph(
+    binary: &Path,
+    open_args: &DbOpenArgs<'_>,
+    pdb: Option<PathBuf>,
+    root: &str,
+    depth: usize,
+    direction: CallgraphDirArg,
+    max_nodes: usize,
+    json: bool,
+) -> Result<(), CliError> {
+    let db = open_db(
+        binary,
+        LoadOptions {
+            no_mmap: open_args.no_mmap,
+            pdb_path: pdb,
+        },
+        open_args.project,
+        open_args.force_rebase,
+    )?;
+    let dir = match direction {
+        CallgraphDirArg::Callees => ops::CallgraphDirection::Callees,
+        CallgraphDirArg::Callers => ops::CallgraphDirection::Callers,
+        CallgraphDirArg::Both => ops::CallgraphDirection::Both,
+    };
+    let res =
+        ops::compute_callgraph(&db, root, depth, dir, max_nodes).map_err(CliError::InvalidArgs)?;
+
+    if json {
+        return print_json(&res);
+    }
+
+    println!(
+        "Callgraph root={} (depth={}, direction={}, {} nodes, {} edges):",
+        res.root.name,
+        res.depth,
+        res.direction,
+        res.nodes.len(),
+        res.edges.len()
+    );
+    for n in &res.nodes {
+        println!(
+            "  [d={}] {} ({})",
+            n.depth,
+            n.name,
+            n.rva.as_deref().unwrap_or("external")
+        );
+    }
+    for e in &res.edges {
+        println!("  {} -> {}", e.from, e.to);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_export_c(
+    binary: &Path,
+    open_args: &DbOpenArgs<'_>,
+    pdb: Option<PathBuf>,
+    out_dir: &Path,
+    filter_rvas: &[String],
+    max_functions: usize,
+    workspace_root: Option<&Path>,
+    json: bool,
+) -> Result<(), CliError> {
+    let db = open_db(
+        binary,
+        LoadOptions {
+            no_mmap: open_args.no_mmap,
+            pdb_path: pdb,
+        },
+        open_args.project,
+        open_args.force_rebase,
+    )?;
+    let filter_slice = (!filter_rvas.is_empty()).then_some(filter_rvas);
+    let out_str = out_dir.to_string_lossy();
+    let res = ops::export_c_project(&db, &out_str, workspace_root, filter_slice, max_functions)
+        .map_err(CliError::InvalidArgs)?;
+
+    if json {
+        return print_json(&res);
+    }
+
+    println!(
+        "Exported {} functions ({} failed) to {} (rev {})",
+        res.exported_count, res.failed_count, res.out_dir, res.revision
+    );
+    println!("  header:   {}", res.header_file);
+    println!("  manifest: {}", res.manifest_file);
     Ok(())
 }
 
