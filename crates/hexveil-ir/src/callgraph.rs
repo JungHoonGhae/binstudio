@@ -528,6 +528,12 @@ fn collect_expr_reads(expr: &LowExpr, written: &FxHashSet<u16>, reads: &mut FxHa
             collect_expr_reads(base, written, reads);
             collect_expr_reads(val, written, reads);
         }
+        LowExpr::VecShuffle { lhs, rhs, .. } => {
+            collect_expr_reads(lhs, written, reads);
+            if let Some(r) = rhs {
+                collect_expr_reads(r, written, reads);
+            }
+        }
         LowExpr::Select {
             cond, t_val, f_val, ..
         } => {

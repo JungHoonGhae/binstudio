@@ -1312,3 +1312,91 @@ fn test_x86_64_leader_rmw_keeps_store_and_loop_phi() {
         "leader addl $1, -4(%rbp) must not be dropped (returned constant 0)"
     );
 }
+
+#[test]
+fn test_x86_64_sse2_and_avx2_horizontal_reduction_scalarization() {
+    // Verified GNU as encodings for 4-lane SSE2 and 8-lane AVX2 integer sum reductions:
+    let sse2_code: &[u8] = &[
+        0x66, 0x0f, 0xef, 0xc0, // pxor %xmm0, %xmm0
+        0xf3, 0x0f, 0x6f, 0x0f, // movdqu (%rdi), %xmm1
+        0x66, 0x0f, 0xfe, 0xc1, // paddd %xmm1, %xmm0
+        0x66, 0x0f, 0x70, 0xc8, 0xee, // pshufd $0xee, %xmm0, %xmm1
+        0x66, 0x0f, 0xfe, 0xc1, // paddd %xmm1, %xmm0
+        0x66, 0x0f, 0x70, 0xc8, 0x55, // pshufd $0x55, %xmm0, %xmm1
+        0x66, 0x0f, 0xfe, 0xc1, // paddd %xmm1, %xmm0
+        0x66, 0x0f, 0x7e, 0xc0, // movd %xmm0, %eax
+        0xc3, // ret
+    ];
+    let idx_sse = make_elf64(62, 0, sse2_code, &[]);
+    let low_sse = lift_x86_64_function(
+        &idx_sse,
+        "sse2_sum4",
+        0x401000,
+        0x401000 + sse2_code.len() as u64,
+        sse2_code,
+    );
+    let ssa_sse = lower_to_ssa(low_sse, &idx_sse);
+    let sse_intrinsics = ssa_sse
+        .values
+        .iter()
+        .any(|vd| ssa_sse.live_values.contains(&vd.id) && matches!(vd.op, SsaOp::Intrinsic(_)));
+    assert!(!sse_intrinsics, "SSE2 sum4 must produce zero Intrinsics");
+    let sse_loads = ssa_sse
+        .values
+        .iter()
+        .filter(|vd| {
+            ssa_sse.live_values.contains(&vd.id)
+                && matches!(
+                    vd.op,
+                    SsaOp::Load {
+                        width: Width::B32,
+                        ..
+                    }
+                )
+        })
+        .count();
+    assert_eq!(sse_loads, 4, "SSE2 sum4 must scalarize into 4 B32 loads");
+
+    let avx2_code: &[u8] = &[
+        0xc5, 0xf9, 0xef, 0xc0, // vpxor %xmm0, %xmm0, %xmm0
+        0xc5, 0xfd, 0xfe, 0x07, // vpaddd (%rdi), %ymm0, %ymm0
+        0xc4, 0xe3, 0x7d, 0x39, 0xc1, 0x01, // vextracti128 $1, %ymm0, %xmm1
+        0xc5, 0xf1, 0xfe, 0xc8, // vpaddd %xmm0, %xmm1, %xmm1
+        0xc5, 0xf9, 0x73, 0xd9, 0x08, // vpsrldq $8, %xmm1, %xmm0
+        0xc5, 0xf1, 0xfe, 0xc0, // vpaddd %xmm0, %xmm1, %xmm0
+        0xc5, 0xe9, 0x73, 0xd8, 0x04, // vpsrldq $4, %xmm0, %xmm2
+        0xc5, 0xf9, 0xfe, 0xc2, // vpaddd %xmm2, %xmm0, %xmm0
+        0xc5, 0xf9, 0x7e, 0xc0, // vmovd %xmm0, %eax
+        0xc5, 0xf8, 0x77, // vzeroupper
+        0xc3, // ret
+    ];
+    let idx_avx = make_elf64(62, 0, avx2_code, &[]);
+    let low_avx = lift_x86_64_function(
+        &idx_avx,
+        "avx2_sum8",
+        0x401000,
+        0x401000 + avx2_code.len() as u64,
+        avx2_code,
+    );
+    let ssa_avx = lower_to_ssa(low_avx, &idx_avx);
+    let avx_intrinsics = ssa_avx
+        .values
+        .iter()
+        .any(|vd| ssa_avx.live_values.contains(&vd.id) && matches!(vd.op, SsaOp::Intrinsic(_)));
+    assert!(!avx_intrinsics, "AVX2 sum8 must produce zero Intrinsics");
+    let avx_loads = ssa_avx
+        .values
+        .iter()
+        .filter(|vd| {
+            ssa_avx.live_values.contains(&vd.id)
+                && matches!(
+                    vd.op,
+                    SsaOp::Load {
+                        width: Width::B32,
+                        ..
+                    }
+                )
+        })
+        .count();
+    assert_eq!(avx_loads, 8, "AVX2 sum8 must scalarize into 8 B32 loads");
+}

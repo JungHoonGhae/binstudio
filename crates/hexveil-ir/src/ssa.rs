@@ -105,6 +105,13 @@ pub enum SsaOp {
         elem: Width,
         lanes: u8,
     },
+    VecShuffle {
+        lhs: ValueId,
+        rhs: Option<ValueId>,
+        elem: Width,
+        perm: [u8; 8],
+        lanes: u8,
+    },
     VecInsertLane {
         vec: ValueId,
         val: ValueId,
@@ -325,7 +332,7 @@ pub fn lower_to_ssa(mut low: LowFunc, index: &BinaryIndex) -> SsaFunc {
     let call_sp_vals = braun_lift_blocks(&mut ssa, &low_blocks, &abi, index, &noreturn_vas);
     strip_stack_canary(&mut ssa, index);
     simplify::run_simplification_passes(&mut ssa, &abi, index);
-    simplify::scalarize_vectors(&mut ssa);
+    simplify::scalarize_vectors(&mut ssa, index);
     simplify::run_simplification_passes(&mut ssa, &abi, index);
 
     let call_sp_offsets = resolve_call_sp_offsets(&ssa, &call_sp_vals);
@@ -397,7 +404,7 @@ impl BraunBuilder {
         if var < 32 || var == REG_FLAGS as u32 {
             Width::B64
         } else if (var as u16) >= REG_VEC_BASE && var < 10_000 {
-            Width::B128
+            Width::B256
         } else {
             req
         }
@@ -805,8 +812,9 @@ fn emit_low_expr(
         LowExpr::Const(v, w) => ssa.new_value(bb, addr, *w, SsaOp::Const(*v, *w)),
         LowExpr::Reg(r, w) => {
             if *r >= REG_VEC_BASE {
-                let v = builder.read_var(*r as u32, bb, ssa, Width::B128);
-                if *w != Width::B128 {
+                let v = builder.read_var(*r as u32, bb, ssa, Width::B256);
+                let vw = ssa.values[v.0 as usize].width;
+                if *w != vw && *w != Width::B256 {
                     ssa.new_value(
                         bb,
                         addr,
@@ -936,10 +944,13 @@ fn emit_low_expr(
         }
         LowExpr::VecSplat { val, elem, lanes } => {
             let vv = emit_low_expr(builder, ssa, bb, addr, val);
-            let vw = if (*lanes as u32) * elem.bits() <= 64 {
+            let total_bits = (*lanes as u32) * elem.bits();
+            let vw = if total_bits <= 64 {
                 Width::B64
-            } else {
+            } else if total_bits <= 128 {
                 Width::B128
+            } else {
+                Width::B256
             };
             ssa.new_value(
                 bb,
@@ -961,10 +972,13 @@ fn emit_low_expr(
         } => {
             let lv = emit_low_expr(builder, ssa, bb, addr, lhs);
             let rv = emit_low_expr(builder, ssa, bb, addr, rhs);
-            let vw = if (*lanes as u32) * elem.bits() <= 64 {
+            let total_bits = (*lanes as u32) * elem.bits();
+            let vw = if total_bits <= 64 {
                 Width::B64
-            } else {
+            } else if total_bits <= 128 {
                 Width::B128
+            } else {
+                Width::B256
             };
             ssa.new_value(
                 bb,
@@ -1000,10 +1014,13 @@ fn emit_low_expr(
         } => {
             let lv = emit_low_expr(builder, ssa, bb, addr, lhs);
             let rv = emit_low_expr(builder, ssa, bb, addr, rhs);
-            let vw = if (*lanes as u32) * elem.bits() <= 64 {
+            let total_bits = (*lanes as u32) * elem.bits();
+            let vw = if total_bits <= 64 {
                 Width::B64
-            } else {
+            } else if total_bits <= 128 {
                 Width::B128
+            } else {
+                Width::B256
             };
             ssa.new_value(
                 bb,
@@ -1017,6 +1034,38 @@ fn emit_low_expr(
                 },
             )
         }
+        LowExpr::VecShuffle {
+            lhs,
+            rhs,
+            elem,
+            perm,
+            lanes,
+        } => {
+            let lv = emit_low_expr(builder, ssa, bb, addr, lhs);
+            let rv = rhs
+                .as_ref()
+                .map(|r| emit_low_expr(builder, ssa, bb, addr, r));
+            let total_bits = (*lanes as u32) * elem.bits();
+            let vw = if total_bits <= 64 {
+                Width::B64
+            } else if total_bits <= 128 {
+                Width::B128
+            } else {
+                Width::B256
+            };
+            ssa.new_value(
+                bb,
+                addr,
+                vw,
+                SsaOp::VecShuffle {
+                    lhs: lv,
+                    rhs: rv,
+                    elem: *elem,
+                    perm: *perm,
+                    lanes: *lanes,
+                },
+            )
+        }
         LowExpr::VecInsertLane {
             vec,
             val,
@@ -1026,10 +1075,13 @@ fn emit_low_expr(
         } => {
             let v = emit_low_expr(builder, ssa, bb, addr, vec);
             let ev = emit_low_expr(builder, ssa, bb, addr, val);
-            let vw = if (*lanes as u32) * elem.bits() <= 64 {
+            let total_bits = (*lanes as u32) * elem.bits();
+            let vw = if total_bits <= 64 {
                 Width::B64
-            } else {
+            } else if total_bits <= 128 {
                 Width::B128
+            } else {
+                Width::B256
             };
             ssa.new_value(
                 bb,
@@ -2280,6 +2332,12 @@ fn mark_live_values(ssa: &mut SsaFunc) {
             | SsaOp::VecUzp1 { lhs, rhs, .. } => {
                 push_dep(lhs);
                 push_dep(rhs);
+            }
+            SsaOp::VecShuffle { lhs, rhs, .. } => {
+                push_dep(lhs);
+                if let Some(r) = rhs {
+                    push_dep(r);
+                }
             }
             SsaOp::SetFlags { lhs, rhs, res, .. } => {
                 push_dep(lhs);

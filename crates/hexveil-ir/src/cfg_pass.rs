@@ -514,6 +514,12 @@ fn collect_non_page_global_addrs(kind: &LowInsnKind, pages: &mut FxHashSet<u64>)
                 walk(base, pages);
                 walk(val, pages);
             }
+            LowExpr::VecShuffle { lhs, rhs, .. } => {
+                walk(lhs, pages);
+                if let Some(r) = rhs {
+                    walk(r, pages);
+                }
+            }
             LowExpr::Select { t_val, f_val, .. } => {
                 walk(t_val, pages);
                 walk(f_val, pages);
@@ -637,6 +643,12 @@ fn rewrite_adrp_expr(
         | LowExpr::VecInsertLane { vec: base, val, .. } => {
             rewrite_adrp_expr(base, state, resolved_adrps);
             rewrite_adrp_expr(val, state, resolved_adrps);
+        }
+        LowExpr::VecShuffle { lhs, rhs, .. } => {
+            rewrite_adrp_expr(lhs, state, resolved_adrps);
+            if let Some(r) = rhs {
+                rewrite_adrp_expr(r, state, resolved_adrps);
+            }
         }
         LowExpr::Select {
             cond, t_val, f_val, ..

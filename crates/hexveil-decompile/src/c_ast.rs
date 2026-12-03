@@ -1,7 +1,7 @@
 //! Structured C AST, precedence-aware printer, byte-stride pointer
 //! normalization, cycle-safe Phi copies, and expression complexity bounding.
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::DecompiledLine;
 
@@ -562,11 +562,12 @@ pub fn emit_parallel_phi_copies(
 
 /// Enforces `MAX_EXPR_DEPTH` and `MAX_LINE_CHARS` by hoisting deep/long compound
 /// subexpressions into typed temporaries `t0`, `t1`, ... cleanly before each statement.
-pub fn enforce_complexity_budgets(
+pub fn enforce_complexity_budgets_with_types(
     stmts: &mut Vec<CStmt>,
     indent: usize,
     temp_decls: &mut Vec<LocalDecl>,
     next_temp: &mut usize,
+    var_types: &FxHashMap<String, String>,
 ) {
     let mut rewritten = Vec::with_capacity(stmts.len());
     for mut stmt in stmts.drain(..) {
@@ -578,14 +579,40 @@ pub fn enforce_complexity_budgets(
                 rva,
             } => {
                 let mut pre = Vec::new();
-                hoist_expr_if_needed(cond, indent * 4 + 6, *rva, temp_decls, next_temp, &mut pre);
+                hoist_expr_if_needed(
+                    cond,
+                    indent * 4 + 6,
+                    *rva,
+                    temp_decls,
+                    next_temp,
+                    var_types,
+                    &mut pre,
+                );
                 rewritten.extend(pre);
-                enforce_complexity_budgets(then_body, indent + 1, temp_decls, next_temp);
-                enforce_complexity_budgets(else_body, indent + 1, temp_decls, next_temp);
+                enforce_complexity_budgets_with_types(
+                    then_body,
+                    indent + 1,
+                    temp_decls,
+                    next_temp,
+                    var_types,
+                );
+                enforce_complexity_budgets_with_types(
+                    else_body,
+                    indent + 1,
+                    temp_decls,
+                    next_temp,
+                    var_types,
+                );
                 rewritten.push(stmt);
             }
             CStmt::While { body, .. } | CStmt::DoWhile { body, .. } => {
-                enforce_complexity_budgets(body, indent + 1, temp_decls, next_temp);
+                enforce_complexity_budgets_with_types(
+                    body,
+                    indent + 1,
+                    temp_decls,
+                    next_temp,
+                    var_types,
+                );
                 rewritten.push(stmt);
             }
             CStmt::Switch {
@@ -600,24 +627,41 @@ pub fn enforce_complexity_budgets(
                     *rva,
                     temp_decls,
                     next_temp,
+                    var_types,
                     &mut pre,
                 );
                 rewritten.extend(pre);
                 for arm in arms {
-                    enforce_complexity_budgets(&mut arm.body, indent + 2, temp_decls, next_temp);
+                    enforce_complexity_budgets_with_types(
+                        &mut arm.body,
+                        indent + 2,
+                        temp_decls,
+                        next_temp,
+                        var_types,
+                    );
                 }
                 rewritten.push(stmt);
             }
             CStmt::Assign { lhs, rhs, rva } => {
                 let mut pre = Vec::new();
                 let prefix_len = indent * 4 + lhs.render().len() + 4;
-                hoist_expr_if_needed(rhs, prefix_len, *rva, temp_decls, next_temp, &mut pre);
+                hoist_expr_if_needed(
+                    rhs, prefix_len, *rva, temp_decls, next_temp, var_types, &mut pre,
+                );
                 rewritten.extend(pre);
                 rewritten.push(stmt);
             }
             CStmt::Expr { expr, rva } => {
                 let mut pre = Vec::new();
-                hoist_expr_if_needed(expr, indent * 4 + 1, *rva, temp_decls, next_temp, &mut pre);
+                hoist_expr_if_needed(
+                    expr,
+                    indent * 4 + 1,
+                    *rva,
+                    temp_decls,
+                    next_temp,
+                    var_types,
+                    &mut pre,
+                );
                 rewritten.extend(pre);
                 rewritten.push(stmt);
             }
@@ -626,7 +670,15 @@ pub fn enforce_complexity_budgets(
                 rva,
             } => {
                 let mut pre = Vec::new();
-                hoist_expr_if_needed(expr, indent * 4 + 8, *rva, temp_decls, next_temp, &mut pre);
+                hoist_expr_if_needed(
+                    expr,
+                    indent * 4 + 8,
+                    *rva,
+                    temp_decls,
+                    next_temp,
+                    var_types,
+                    &mut pre,
+                );
                 rewritten.extend(pre);
                 rewritten.push(stmt);
             }
@@ -642,6 +694,7 @@ fn hoist_expr_if_needed(
     rva: Option<u64>,
     temp_decls: &mut Vec<LocalDecl>,
     next_temp: &mut usize,
+    var_types: &FxHashMap<String, String>,
     pre: &mut Vec<CStmt>,
 ) {
     for _ in 0..16 {
@@ -654,7 +707,7 @@ fn hoist_expr_if_needed(
             break;
         };
         let (tmp_name, sub_expr) = sub;
-        let ty = infer_temp_c_type(&sub_expr);
+        let ty = infer_temp_c_type(&sub_expr, var_types);
         temp_decls.push(LocalDecl {
             c_type: ty,
             name: tmp_name.clone(),
@@ -768,21 +821,35 @@ fn get_child_mut_by_path<'a>(expr: &'a mut CExpr, path: &[usize]) -> Option<&'a 
     Some(cur)
 }
 
-fn infer_temp_c_type(e: &CExpr) -> String {
+fn infer_temp_c_type(e: &CExpr, var_types: &FxHashMap<String, String>) -> String {
+    let ptr_ty_of = |expr: &CExpr| -> Option<String> {
+        let ty = infer_temp_c_type(expr, var_types);
+        ty.ends_with('*').then_some(ty)
+    };
     match e {
+        CExpr::Var(name) => var_types
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| "int64_t".to_string()),
         CExpr::Cast { c_type, .. } => c_type.clone(),
         CExpr::Binary {
-            op:
-                CBinOp::Div
-                | CBinOp::Mod
-                | CBinOp::Lt
-                | CBinOp::Le
-                | CBinOp::Gt
-                | CBinOp::Ge
-                | CBinOp::Eq
-                | CBinOp::Ne,
+            op: CBinOp::Add,
+            lhs,
+            rhs,
+        } => ptr_ty_of(lhs)
+            .or_else(|| ptr_ty_of(rhs))
+            .unwrap_or_else(|| "int64_t".to_string()),
+        CExpr::Binary {
+            op: CBinOp::Sub,
+            lhs,
             ..
-        } => "int64_t".to_string(),
+        } => ptr_ty_of(lhs).unwrap_or_else(|| "int64_t".to_string()),
+        CExpr::Cond { t_val, f_val, .. } => ptr_ty_of(t_val)
+            .or_else(|| ptr_ty_of(f_val))
+            .unwrap_or_else(|| "int64_t".to_string()),
+        CExpr::Unary {
+            op: CUnOp::AddrOf, ..
+        } => "void *".to_string(),
         _ => "int64_t".to_string(),
     }
 }
@@ -1094,7 +1161,13 @@ mod tests {
         }];
         let mut decls = Vec::new();
         let mut next_t = 0;
-        enforce_complexity_budgets(&mut stmts, 1, &mut decls, &mut next_t);
+        enforce_complexity_budgets_with_types(
+            &mut stmts,
+            1,
+            &mut decls,
+            &mut next_t,
+            &FxHashMap::default(),
+        );
         assert!(
             !decls.is_empty(),
             "must hoist oversized expression into t0.."

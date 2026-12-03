@@ -361,16 +361,24 @@ fn test_decompile_x86_64_elf_o0_o2_and_execute_collatz() {
         "main",
     ];
 
-    for (opt_idx, opt) in ["-O0", "-O2"].iter().enumerate() {
+    for (opt_idx, (opt_tag, opt_flags)) in [
+        ("-O0", vec!["-O0", "-g"]),
+        ("-O2", vec!["-O2", "-g"]),
+        ("-O2-sse2", vec!["-O2", "-msse2", "-ftree-vectorize", "-g"]),
+        ("-O2-avx2", vec!["-O2", "-mavx2", "-ftree-vectorize", "-g"]),
+    ]
+    .iter()
+    .enumerate()
+    {
         let bin = dir.path().join(format!("sample_x64_{opt_idx}"));
         let st = Command::new(&cc)
-            .args([opt, "-g"])
+            .args(opt_flags)
             .arg(&src)
             .arg("-o")
             .arg(&bin)
             .status()
             .expect("run x86_64 compiler");
-        assert!(st.success(), "{cc} {opt} failed");
+        assert!(st.success(), "{cc} {opt_tag} failed");
 
         let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
         assert_eq!(idx.arch, BinaryArch::X86_64);
@@ -380,7 +388,7 @@ fn test_decompile_x86_64_elf_o0_o2_and_execute_collatz() {
             let dec = decompile_function(&idx, func_id).unwrap();
 
             if print_c {
-                eprintln!("=== X86_64 ELF {opt} {t} ===\n{}\n", dec.c_code);
+                eprintln!("=== X86_64 ELF {opt_tag} {t} ===\n{}\n", dec.c_code);
             }
 
             assert!(
@@ -390,7 +398,7 @@ fn test_decompile_x86_64_elf_o0_o2_and_execute_collatz() {
                     && !dec.c_code.contains("/* intrinsic:")
                     && !dec.c_code.contains("stack_36")
                     && !dec.c_code.contains("(v2 + 4)[-1]"),
-                "broken artifact/placeholder in x86_64 {opt} {t}:\n{}",
+                "broken artifact/placeholder in x86_64 {opt_tag} {t}:\n{}",
                 dec.c_code
             );
 
@@ -399,7 +407,7 @@ fn test_decompile_x86_64_elf_o0_o2_and_execute_collatz() {
             if t == "sum_array" {
                 assert!(
                     dec.signature.contains("int32_t *"),
-                    "expected int32_t * in x86_64 {opt} sum_array, got: {}",
+                    "expected int32_t * in x86_64 {opt_tag} sum_array, got: {}",
                     dec.signature
                 );
                 execute_decompiled_fn(
@@ -408,14 +416,17 @@ fn test_decompile_x86_64_elf_o0_o2_and_execute_collatz() {
                     &dec.c_code,
                     "int32_t arr[5] = {3, 5, 7, 11, 13};\n\
                      assert(sum_array(arr, 0) == 0);\n\
-                     assert(sum_array(arr, 5) == 39);",
+                     assert(sum_array(arr, 5) == 39);\n\
+                     int32_t arr19[19];\n\
+                     for (int i = 0; i < 19; ++i) arr19[i] = i + 1;\n\
+                     assert(sum_array(arr19, 19) == 190);",
                 );
             }
             if t == "alloc_helper" {
                 assert_eq!(
                     dec.c_code.matches("sum_array(").count(),
                     1,
-                    "expected single sum_array() call before free() in x86_64 {opt} alloc_helper:\n{}",
+                    "expected single sum_array() call before free() in x86_64 {opt_tag} alloc_helper:\n{}",
                     dec.c_code
                 );
             }
@@ -433,7 +444,7 @@ fn test_decompile_x86_64_elf_o0_o2_and_execute_collatz() {
             }
         }
 
-        if *opt == "-O2" {
+        if *opt_tag == "-O2" {
             // Compile and actually EXECUTE decompiled x86_64 -O2 count_steps to prove
             // Collatz loop recovery + SAILR irreducible loop node splitting!
             let cs_id = find_func(&idx, "count_steps");

@@ -107,6 +107,13 @@ pub enum LowExpr {
         elem: Width,
         lanes: u8,
     },
+    VecShuffle {
+        lhs: Box<LowExpr>,
+        rhs: Option<Box<LowExpr>>,
+        elem: Width,
+        perm: [u8; 8],
+        lanes: u8,
+    },
     VecInsertLane {
         vec: Box<LowExpr>,
         val: Box<LowExpr>,

@@ -91,6 +91,374 @@ pub fn decode_x86_64_tail(
     out
 }
 
+/// Lifts core SSE2/AVX2 integer vector mnemonics into `LowExpr::Vec*` nodes so
+/// `scalarize_vectors` eliminates auto-vectorized intrinsics cleanly.
+fn try_lift_x64_vector(
+    insn: &Instruction,
+    va: u64,
+    op0_w: Width,
+    insns: &mut Vec<LowInsn>,
+) -> bool {
+    let mn = insn.mnemonic();
+    let is_vex = vec_move_zero_extend_vex(mn);
+    let lanes_for = |w: Width, elem: Width| -> u8 { ((w.bits() / elem.bits()).max(1)) as u8 };
+
+    match mn {
+        Mnemonic::Movd | Mnemonic::Vmovd | Mnemonic::Movq | Mnemonic::Vmovq => {
+            let elem = if matches!(mn, Mnemonic::Movd | Mnemonic::Vmovd) {
+                Width::B32
+            } else {
+                Width::B64
+            };
+            let dst_is_vec = insn.op0_kind() == OpKind::Register
+                && reg_to_id_width(insn.op0_register()).is_some_and(|x| x.0 >= REG_VEC_BASE);
+            if dst_is_vec {
+                let lanes = if elem == Width::B32 { 4 } else { 2 };
+                let z = LowExpr::VecSplat {
+                    val: Box::new(LowExpr::Const(0, elem)),
+                    elem,
+                    lanes,
+                };
+                let scalar = if insn.op1_kind() == OpKind::Register
+                    && reg_to_id_width(insn.op1_register()).is_some_and(|x| x.0 >= REG_VEC_BASE)
+                {
+                    LowExpr::VecExtractLane {
+                        vec: Box::new(read_op(insn, 1, Width::B128)),
+                        lane: 0,
+                        elem,
+                    }
+                } else {
+                    read_op(insn, 1, elem)
+                };
+                let expr = LowExpr::VecInsertLane {
+                    vec: Box::new(z),
+                    val: Box::new(scalar),
+                    lane: 0,
+                    elem,
+                    lanes,
+                };
+                write_op(insn, 0, expr, va, insns);
+            } else {
+                let src = read_op(insn, 1, Width::B128);
+                let ext = LowExpr::VecExtractLane {
+                    vec: Box::new(src),
+                    lane: 0,
+                    elem,
+                };
+                write_op(insn, 0, ext, va, insns);
+            }
+            true
+        }
+        Mnemonic::Pxor
+        | Mnemonic::Vpxor
+        | Mnemonic::Xorps
+        | Mnemonic::Vxorps
+        | Mnemonic::Xorpd
+        | Mnemonic::Vxorpd
+        | Mnemonic::Pcmpeqd
+        | Mnemonic::Vpcmpeqd => {
+            let is_all_ones = matches!(mn, Mnemonic::Pcmpeqd | Mnemonic::Vpcmpeqd);
+            let same_reg = if insn.op_count() == 2 {
+                insn.op0_kind() == OpKind::Register
+                    && insn.op1_kind() == OpKind::Register
+                    && insn.op0_register() == insn.op1_register()
+            } else {
+                insn.op_count() == 3
+                    && insn.op1_kind() == OpKind::Register
+                    && insn.op2_kind() == OpKind::Register
+                    && insn.op1_register() == insn.op2_register()
+            };
+            if same_reg {
+                let c = if is_all_ones { 0xffff_ffff } else { 0 };
+                let lanes = if !is_all_ones && is_vex {
+                    8
+                } else {
+                    lanes_for(op0_w, Width::B32)
+                };
+                let splat = LowExpr::VecSplat {
+                    val: Box::new(LowExpr::Const(c, Width::B32)),
+                    elem: Width::B32,
+                    lanes,
+                };
+                if let Some((id, _, _)) = reg_to_id_width(insn.op0_register()) {
+                    insns.push(LowInsn {
+                        addr: va,
+                        kind: LowInsnKind::Assign {
+                            dst: id,
+                            expr: splat,
+                        },
+                    });
+                }
+                return true;
+            }
+            if !is_all_ones {
+                let (l, r) = if insn.op_count() >= 3 {
+                    (read_op(insn, 1, op0_w), read_op(insn, 2, op0_w))
+                } else {
+                    (read_op(insn, 0, op0_w), read_op(insn, 1, op0_w))
+                };
+                let expr = LowExpr::VecBinOp {
+                    kind: BinKind::Xor,
+                    lhs: Box::new(l),
+                    rhs: Box::new(r),
+                    elem: Width::B32,
+                    lanes: lanes_for(op0_w, Width::B32),
+                };
+                write_op(insn, 0, expr, va, insns);
+                return true;
+            }
+            false
+        }
+        Mnemonic::Paddd
+        | Mnemonic::Vpaddd
+        | Mnemonic::Psubd
+        | Mnemonic::Vpsubd
+        | Mnemonic::Pmulld
+        | Mnemonic::Vpmulld
+        | Mnemonic::Pand
+        | Mnemonic::Vpand
+        | Mnemonic::Por
+        | Mnemonic::Vpor
+        | Mnemonic::Paddq
+        | Mnemonic::Vpaddq
+        | Mnemonic::Psubq
+        | Mnemonic::Vpsubq => {
+            let elem = if matches!(
+                mn,
+                Mnemonic::Paddq | Mnemonic::Vpaddq | Mnemonic::Psubq | Mnemonic::Vpsubq
+            ) {
+                Width::B64
+            } else {
+                Width::B32
+            };
+            let kind = match mn {
+                Mnemonic::Paddd | Mnemonic::Vpaddd | Mnemonic::Paddq | Mnemonic::Vpaddq => {
+                    BinKind::Add
+                }
+                Mnemonic::Psubd | Mnemonic::Vpsubd | Mnemonic::Psubq | Mnemonic::Vpsubq => {
+                    BinKind::Sub
+                }
+                Mnemonic::Pmulld | Mnemonic::Vpmulld => BinKind::Mul,
+                Mnemonic::Pand | Mnemonic::Vpand => BinKind::And,
+                Mnemonic::Por | Mnemonic::Vpor => BinKind::Or,
+                _ => unreachable!(),
+            };
+            let (l, r) = if insn.op_count() >= 3 {
+                (read_op(insn, 1, op0_w), read_op(insn, 2, op0_w))
+            } else {
+                (read_op(insn, 0, op0_w), read_op(insn, 1, op0_w))
+            };
+            let expr = LowExpr::VecBinOp {
+                kind,
+                lhs: Box::new(l),
+                rhs: Box::new(r),
+                elem,
+                lanes: lanes_for(op0_w, elem),
+            };
+            write_op(insn, 0, expr, va, insns);
+            true
+        }
+        Mnemonic::Psrld
+        | Mnemonic::Vpsrld
+        | Mnemonic::Pslld
+        | Mnemonic::Vpslld
+        | Mnemonic::Psrad
+        | Mnemonic::Vpsrad => {
+            let kind = match mn {
+                Mnemonic::Psrld | Mnemonic::Vpsrld => BinKind::Lshr,
+                Mnemonic::Pslld | Mnemonic::Vpslld => BinKind::Shl,
+                Mnemonic::Psrad | Mnemonic::Vpsrad => BinKind::Ashr,
+                _ => unreachable!(),
+            };
+            let (src_idx, amt_idx) = if insn.op_count() >= 3 { (1, 2) } else { (0, 1) };
+            let lhs = read_op(insn, src_idx, op0_w);
+            let amt_scalar = if matches!(insn.op_kind(amt_idx), OpKind::Immediate8) {
+                LowExpr::Const(insn.immediate8() as u64, Width::B32)
+            } else if insn.op_kind(amt_idx) == OpKind::Register {
+                LowExpr::VecExtractLane {
+                    vec: Box::new(read_op(insn, amt_idx, Width::B128)),
+                    lane: 0,
+                    elem: Width::B32,
+                }
+            } else {
+                read_op(insn, amt_idx, Width::B32)
+            };
+            let lanes = lanes_for(op0_w, Width::B32);
+            let rhs = LowExpr::VecSplat {
+                val: Box::new(amt_scalar),
+                elem: Width::B32,
+                lanes,
+            };
+            let expr = LowExpr::VecBinOp {
+                kind,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                elem: Width::B32,
+                lanes,
+            };
+            write_op(insn, 0, expr, va, insns);
+            true
+        }
+        Mnemonic::Pshufd | Mnemonic::Vpshufd => {
+            let lanes = lanes_for(op0_w, Width::B32);
+            let imm = insn.immediate8();
+            let lhs = read_op(insn, 1, op0_w);
+            let mut perm = [0xffu8; 8];
+            for i in 0..lanes.min(8) {
+                let half_base = (i / 4) * 4;
+                let idx = (imm >> ((i % 4) * 2)) & 3;
+                perm[i as usize] = half_base + idx;
+            }
+            let expr = LowExpr::VecShuffle {
+                lhs: Box::new(lhs),
+                rhs: None,
+                elem: Width::B32,
+                perm,
+                lanes,
+            };
+            write_op(insn, 0, expr, va, insns);
+            true
+        }
+        Mnemonic::Psrldq | Mnemonic::Vpsrldq => {
+            let shift_bytes = insn.immediate8();
+            if !shift_bytes.is_multiple_of(4) {
+                return false;
+            }
+            let shift_dwords = shift_bytes / 4;
+            let src_idx = if insn.op_count() >= 3 { 1 } else { 0 };
+            let lhs = read_op(insn, src_idx, op0_w);
+            let lanes = lanes_for(op0_w, Width::B32);
+            let mut perm = [0xffu8; 8];
+            for i in 0..lanes.min(8) {
+                let half_base = (i / 4) * 4;
+                let within = i % 4;
+                perm[i as usize] = if within + shift_dwords < 4 {
+                    half_base + within + shift_dwords
+                } else {
+                    0xff
+                };
+            }
+            let expr = LowExpr::VecShuffle {
+                lhs: Box::new(lhs),
+                rhs: None,
+                elem: Width::B32,
+                perm,
+                lanes,
+            };
+            write_op(insn, 0, expr, va, insns);
+            true
+        }
+        Mnemonic::Shufps | Mnemonic::Vshufps => {
+            let (l_idx, r_idx) = if insn.op_count() >= 4 { (1, 2) } else { (0, 1) };
+            let imm = insn.immediate8();
+            let lhs = read_op(insn, l_idx, op0_w);
+            let rhs = read_op(insn, r_idx, op0_w);
+            let lanes = lanes_for(op0_w, Width::B32);
+            let mut perm = [0xffu8; 8];
+            for i in 0..lanes.min(8) {
+                let half_base = (i / 4) * 4;
+                let slot = i % 4;
+                let sel = (imm >> (slot * 2)) & 3;
+                perm[i as usize] = if slot < 2 {
+                    half_base + sel
+                } else {
+                    16 + half_base + sel
+                };
+            }
+            let expr = LowExpr::VecShuffle {
+                lhs: Box::new(lhs),
+                rhs: Some(Box::new(rhs)),
+                elem: Width::B32,
+                perm,
+                lanes,
+            };
+            write_op(insn, 0, expr, va, insns);
+            true
+        }
+        Mnemonic::Vextracti128 | Mnemonic::Vextractf128 => {
+            let base = if (insn.immediate8() & 1) != 0 { 4 } else { 0 };
+            let lhs = read_op(insn, 1, Width::B256);
+            let perm = [base, base + 1, base + 2, base + 3, 0xff, 0xff, 0xff, 0xff];
+            let expr = LowExpr::VecShuffle {
+                lhs: Box::new(lhs),
+                rhs: None,
+                elem: Width::B32,
+                perm,
+                lanes: 4,
+            };
+            write_op(insn, 0, expr, va, insns);
+            true
+        }
+        Mnemonic::Vpbroadcastd => {
+            let scalar = if insn.op1_kind() == OpKind::Register {
+                LowExpr::VecExtractLane {
+                    vec: Box::new(read_op(insn, 1, Width::B128)),
+                    lane: 0,
+                    elem: Width::B32,
+                }
+            } else {
+                read_op(insn, 1, Width::B32)
+            };
+            let expr = LowExpr::VecSplat {
+                val: Box::new(scalar),
+                elem: Width::B32,
+                lanes: lanes_for(op0_w, Width::B32),
+            };
+            write_op(insn, 0, expr, va, insns);
+            true
+        }
+        Mnemonic::Punpckldq | Mnemonic::Vpunpckldq | Mnemonic::Punpckhdq | Mnemonic::Vpunpckhdq => {
+            let hi = matches!(mn, Mnemonic::Punpckhdq | Mnemonic::Vpunpckhdq);
+            let (l_idx, r_idx) = if insn.op_count() >= 3 { (1, 2) } else { (0, 1) };
+            let lhs = read_op(insn, l_idx, op0_w);
+            let rhs = read_op(insn, r_idx, op0_w);
+            let lanes = lanes_for(op0_w, Width::B32);
+            let off = if hi { 2 } else { 0 };
+            let perm = [
+                off,
+                16 + off,
+                off + 1,
+                17 + off,
+                4 + off,
+                20 + off,
+                5 + off,
+                21 + off,
+            ];
+            let expr = LowExpr::VecShuffle {
+                lhs: Box::new(lhs),
+                rhs: Some(Box::new(rhs)),
+                elem: Width::B32,
+                perm,
+                lanes,
+            };
+            write_op(insn, 0, expr, va, insns);
+            true
+        }
+        Mnemonic::Punpcklqdq
+        | Mnemonic::Vpunpcklqdq
+        | Mnemonic::Punpckhqdq
+        | Mnemonic::Vpunpckhqdq => {
+            let hi = matches!(mn, Mnemonic::Punpckhqdq | Mnemonic::Vpunpckhqdq);
+            let (l_idx, r_idx) = if insn.op_count() >= 3 { (1, 2) } else { (0, 1) };
+            let lhs = read_op(insn, l_idx, op0_w);
+            let rhs = read_op(insn, r_idx, op0_w);
+            let lanes = lanes_for(op0_w, Width::B64);
+            let off = if hi { 1 } else { 0 };
+            let perm = [off, 16 + off, 2 + off, 18 + off, 0xff, 0xff, 0xff, 0xff];
+            let expr = LowExpr::VecShuffle {
+                lhs: Box::new(lhs),
+                rhs: Some(Box::new(rhs)),
+                elem: Width::B64,
+                perm,
+                lanes,
+            };
+            write_op(insn, 0, expr, va, insns);
+            true
+        }
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 struct FrameTracker {
     sp_delta: i64,
@@ -106,7 +474,7 @@ impl FrameTracker {
 /// Maps an x86_64 register to `(canonical_id, access_width, bit_offset_lsb)`.
 fn reg_to_id_width(reg: Register) -> Option<(u16, Width, u8)> {
     let full = reg.full_register();
-    let w = match reg.size() {
+    let raw_w = match reg.size() {
         1 => Width::B8,
         2 => Width::B16,
         4 => Width::B32,
@@ -134,12 +502,65 @@ fn reg_to_id_width(reg: Register) -> Option<(u16, Width, u8)> {
         Register::R13 => 13,
         Register::R14 => 14,
         Register::R15 => 15,
+        _ if (Register::ZMM0..=Register::ZMM15).contains(&full) => {
+            REG_VEC_BASE + (full as u16 - Register::ZMM0 as u16)
+        }
+        _ if (Register::YMM0..=Register::YMM15).contains(&full) => {
+            REG_VEC_BASE + (full as u16 - Register::YMM0 as u16)
+        }
         _ if (Register::XMM0..=Register::XMM15).contains(&full) => {
             REG_VEC_BASE + (full as u16 - Register::XMM0 as u16)
         }
         _ => return None,
     };
+    let w = match reg.size() {
+        1 => Width::B8,
+        2 => Width::B16,
+        4 => Width::B32,
+        8 => Width::B64,
+        16 => Width::B128,
+        32 | 64 => Width::B256,
+        _ => Width::B128,
+    };
+    let _ = raw_w;
     Some((id, w, lsb))
+}
+
+fn vec_move_zero_extend_vex(mn: Mnemonic) -> bool {
+    matches!(
+        mn,
+        Mnemonic::Vmovdqu
+            | Mnemonic::Vmovdqa
+            | Mnemonic::Vmovups
+            | Mnemonic::Vmovaps
+            | Mnemonic::Vmovd
+            | Mnemonic::Vmovq
+            | Mnemonic::Vpxor
+            | Mnemonic::Vxorps
+            | Mnemonic::Vxorpd
+            | Mnemonic::Vpcmpeqd
+            | Mnemonic::Vpaddd
+            | Mnemonic::Vpsubd
+            | Mnemonic::Vpmulld
+            | Mnemonic::Vpaddq
+            | Mnemonic::Vpsubq
+            | Mnemonic::Vpand
+            | Mnemonic::Vpor
+            | Mnemonic::Vpsrld
+            | Mnemonic::Vpslld
+            | Mnemonic::Vpsrad
+            | Mnemonic::Vpshufd
+            | Mnemonic::Vpsrldq
+            | Mnemonic::Vpslldq
+            | Mnemonic::Vshufps
+            | Mnemonic::Vextracti128
+            | Mnemonic::Vextractf128
+            | Mnemonic::Vpbroadcastd
+            | Mnemonic::Vpunpckldq
+            | Mnemonic::Vpunpckhdq
+            | Mnemonic::Vpunpcklqdq
+            | Mnemonic::Vpunpckhqdq
+    )
 }
 
 fn read_reg_expr(reg: Register) -> LowExpr {
@@ -193,6 +614,7 @@ fn mem_width(insn: &Instruction) -> Width {
         4 => Width::B32,
         8 => Width::B64,
         16 => Width::B128,
+        32 | 64 => Width::B256,
         _ => Width::B64,
     }
 }
@@ -302,7 +724,13 @@ fn write_op(
     match insn.op_kind(op_idx) {
         OpKind::Register => {
             if let Some((id, rw, lsb)) = reg_to_id_width(insn.op_register(op_idx)) {
-                let expr = if id >= REG_VEC_BASE || rw == Width::B64 {
+                let expr = if id >= REG_VEC_BASE {
+                    if rw == Width::B128 && vec_move_zero_extend_vex(insn.mnemonic()) {
+                        LowExpr::UnaryOp(UnKind::Zext, Box::new(val), Width::B256)
+                    } else {
+                        val
+                    }
+                } else if rw == Width::B64 {
                     val
                 } else if rw == Width::B32 {
                     LowExpr::UnaryOp(UnKind::Zext, Box::new(val), Width::B64)
@@ -602,7 +1030,15 @@ fn lift_one_x64(
                 },
             });
         }
-        Mnemonic::Mov => {
+        Mnemonic::Mov
+        | Mnemonic::Movdqu
+        | Mnemonic::Movdqa
+        | Mnemonic::Movups
+        | Mnemonic::Movaps
+        | Mnemonic::Vmovdqu
+        | Mnemonic::Vmovdqa
+        | Mnemonic::Vmovups
+        | Mnemonic::Vmovaps => {
             let rhs = read_op(insn, 1, op0_w);
             write_op(insn, 0, rhs, va, insns);
         }
@@ -1117,6 +1553,8 @@ fn lift_one_x64(
                 write_op(insn, 0, expr, va, insns);
             }
         }
+        Mnemonic::Vzeroupper | Mnemonic::Vzeroall => {}
+        _ if try_lift_x64_vector(insn, va, op0_w, insns) => {}
         _ => {
             let text = format!("{mn:?}");
             if insn.op0_kind() == OpKind::Register

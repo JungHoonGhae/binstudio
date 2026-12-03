@@ -10,7 +10,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::c_ast::{
     CBinOp, CExpr, CStmt, CUnOp, LocalDecl, SwitchArm, collect_referenced_labels,
-    collect_referenced_vars, emit_parallel_phi_copies, enforce_complexity_budgets, render_stmts,
+    collect_referenced_vars, emit_parallel_phi_copies, enforce_complexity_budgets_with_types,
+    render_stmts,
 };
 use crate::types_infer::{Pointee, SignHint, TypeEnv, TypeLat, is_likely_cstring, type_lat_to_c};
 use crate::{DecompiledFunction, DecompiledLine, RecoveredVar, SymbolOverlay};
@@ -541,47 +542,60 @@ impl<'a> StructCtx<'a> {
         let lr = self.ssa.resolve(lhs);
         let rr = self.ssa.resolve(rhs);
 
-        // Byte-stride pointer arithmetic normalization for `ptr +/- byte_offset` on typed `T *`.
-        if matches!(kind, BinKind::Add | BinKind::Sub)
-            && let Some(elem_bytes) = self.types.pointee_byte_size(self.ssa, lr)
-            && elem_bytes > 1
-        {
-            if let SsaOp::Const(c, cw) = self.ssa.values[rr.0 as usize].op {
+        // Byte-stride pointer arithmetic normalization for `ptr +/- byte_offset` (and commutative `byte_offset + ptr`) on typed `T *`.
+        let scaled_ptr_pair = if matches!(kind, BinKind::Add | BinKind::Sub) {
+            if let Some(elem_bytes) = self.types.pointee_byte_size(self.ssa, lr)
+                && elem_bytes > 1
+            {
+                Some((lr, rr, elem_bytes))
+            } else if kind == BinKind::Add
+                && let Some(elem_bytes) = self.types.pointee_byte_size(self.ssa, rr)
+                && elem_bytes > 1
+            {
+                Some((rr, lr, elem_bytes))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((ptr_v, off_v, elem_bytes)) = scaled_ptr_pair {
+            if let SsaOp::Const(c, cw) = self.ssa.values[off_v.0 as usize].op {
                 let sc = sign_ext_i64(c, cw.bits());
                 let delta = if kind == BinKind::Add { sc } else { -sc };
                 if delta == 0 {
-                    return self.val_expr(lr);
+                    return self.val_expr(ptr_v);
                 }
                 if delta % (elem_bytes as i64) == 0 {
                     let step = delta / (elem_bytes as i64);
                     return if step > 0 {
                         CExpr::Binary {
                             op: CBinOp::Add,
-                            lhs: Box::new(self.val_expr(lr)),
+                            lhs: Box::new(self.val_expr(ptr_v)),
                             rhs: Box::new(CExpr::IntLit(step)),
                         }
                     } else {
                         CExpr::Binary {
                             op: CBinOp::Sub,
-                            lhs: Box::new(self.val_expr(lr)),
+                            lhs: Box::new(self.val_expr(ptr_v)),
                             rhs: Box::new(CExpr::IntLit(-step)),
                         }
                     };
                 }
-                let ptr_ty = self.types.c_type_str(lr);
+                let ptr_ty = self.types.c_type_str(ptr_v);
                 return CExpr::Cast {
                     c_type: ptr_ty,
                     inner: Box::new(CExpr::Binary {
                         op: CBinOp::Add,
                         lhs: Box::new(CExpr::Cast {
                             c_type: "uint8_t *".to_string(),
-                            inner: Box::new(self.val_expr(lr)),
+                            inner: Box::new(self.val_expr(ptr_v)),
                         }),
                         rhs: Box::new(CExpr::IntLit(delta)),
                     }),
                 };
             }
-            if let Some((idx_val, scale)) = extract_scaled_index(self.ssa, rr)
+            if let Some((idx_val, scale)) = extract_scaled_index(self.ssa, off_v)
                 && scale >= elem_bytes
                 && scale.is_multiple_of(elem_bytes)
             {
@@ -601,7 +615,7 @@ impl<'a> StructCtx<'a> {
                     } else {
                         CBinOp::Sub
                     },
-                    lhs: Box::new(self.val_expr(lr)),
+                    lhs: Box::new(self.val_expr(ptr_v)),
                     rhs: Box::new(idx_expr),
                 };
             }
@@ -792,8 +806,8 @@ impl<'a> StructCtx<'a> {
             (Width::B16, false) => "uint16_t *",
             (Width::B32, true) => "const int32_t *",
             (Width::B32, false) => "int32_t *",
-            (Width::B64 | Width::B128, true) => "const uint64_t *",
-            (Width::B64 | Width::B128, false) => "uint64_t *",
+            (Width::B64 | Width::B128 | Width::B256, true) => "const uint64_t *",
+            (Width::B64 | Width::B128 | Width::B256, false) => "uint64_t *",
         };
         let is_typed_scalar_ptr = matches!(
             self.types.value_types.get(ar.0 as usize),
@@ -1334,6 +1348,31 @@ impl<'a> StructCtx<'a> {
                             )
                         {
                             aliases.push((rv, phi_name.clone()));
+                            // Also alias unwrapped 32-bit inner arithmetic entering a canonical 64-bit Phi.
+                            let unwrapped = match &self.ssa.values[rv.0 as usize].op {
+                                SsaOp::UnaryOp {
+                                    kind: UnKind::Zext | UnKind::Sext,
+                                    val,
+                                    ..
+                                }
+                                | SsaOp::BitSlice { val, lsb: 0, .. } => {
+                                    Some(self.ssa.resolve(*val))
+                                }
+                                _ => None,
+                            };
+                            if let Some(iv) = unwrapped
+                                && iv != pid
+                                && !matches!(
+                                    self.ssa.values[iv.0 as usize].op,
+                                    SsaOp::Const(_, _)
+                                        | SsaOp::Param(_)
+                                        | SsaOp::GlobalAddr(_)
+                                        | SsaOp::StackAddr(_)
+                                        | SsaOp::Phi { .. }
+                                )
+                            {
+                                aliases.push((iv, phi_name.clone()));
+                            }
                         }
                     }
                 }
@@ -2135,11 +2174,30 @@ impl<'a> StructCtx<'a> {
             self.structurize_from(BlockId(miss_id), None, None, &mut body_stmts);
         }
 
-        enforce_complexity_budgets(
+        let mut known_var_types: FxHashMap<String, String> = FxHashMap::default();
+        for (i, ty) in self.types.param_types.iter().enumerate() {
+            let canon_id = format!("arg{i}");
+            let eff_name = self.effective_var_name(&canon_id);
+            let default_ty = type_lat_to_c(ty, &self.types.structs);
+            let eff_ty = self.effective_var_type(&canon_id, &default_ty);
+            known_var_types.insert(eff_name, eff_ty);
+        }
+        for name in self.array_names.values() {
+            known_var_types.insert(name.clone(), "int32_t *".to_string());
+        }
+        for (&vid, canon) in self.phi_names.iter().chain(self.var_names.iter()) {
+            let eff_name = self.effective_var_name(canon);
+            let def_ty = self.types.c_type_str(vid);
+            let eff_ty = self.effective_var_type(canon, &def_ty);
+            known_var_types.insert(eff_name, eff_ty);
+        }
+
+        enforce_complexity_budgets_with_types(
             &mut body_stmts,
             1,
             &mut self.temp_decls,
             &mut self.next_temp,
+            &known_var_types,
         );
 
         let mut used_vars = FxHashSet::default();

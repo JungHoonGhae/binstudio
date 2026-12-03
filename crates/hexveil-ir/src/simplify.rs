@@ -329,6 +329,7 @@ fn fold_const_pool_load(index: &BinaryIndex, va: u64, w: Width) -> Option<SsaOp>
                 width: Width::B128,
             })
         }
+        Width::B256 => None,
     }
 }
 
@@ -383,6 +384,7 @@ fn run_sccp(ssa: &mut SsaFunc) -> bool {
                 | SsaOp::VecBinOp { .. }
                 | SsaOp::VecReduceAdd { .. }
                 | SsaOp::VecUzp1 { .. }
+                | SsaOp::VecShuffle { .. }
                 | SsaOp::VecInsertLane { .. }
                 | SsaOp::VecExtractLane { .. }
                 | SsaOp::Undef
@@ -1918,6 +1920,22 @@ fn simplify_binop_alloc(
         }
     }
 
+    // Normalize `x - (-1)` (e.g. `pcmpeqd` `0xffff_ffff` subtract idiom) -> `x + 1`.
+    if kind == BinKind::Sub
+        && let SsaOp::Const(c, _) = &ssa.values[r.0 as usize].op
+        && (*c & w.mask()) == w.mask()
+    {
+        let blk = ssa.values[l.0 as usize].block;
+        let addr = ssa.values[l.0 as usize].addr;
+        let one = ssa.new_value(blk, addr, w, SsaOp::Const(1, w));
+        return Some(SsaOp::BinOp {
+            kind: BinKind::Add,
+            lhs: l,
+            rhs: one,
+            width: w,
+        });
+    }
+
     // Shift-add multiplication recovery: `x + (x << k)` -> `x * ((1 << k) + 1)`.
     if kind == BinKind::Add {
         for (a, b) in [(l, r), (r, l)] {
@@ -2132,7 +2150,7 @@ fn try_recover_magic_div_or_mod(
 
 /// Scalarizes NEON 64/128-bit vector stores (`movi`/`dup`/`add`/`orr`/`uzp1`/const-pool)
 /// and horizontal vector reductions (`addv` + `fmov`) into pure scalar SSA operations.
-pub fn scalarize_vectors(ssa: &mut SsaFunc) {
+pub fn scalarize_vectors(ssa: &mut SsaFunc, index: &BinaryIndex) {
     let mut ctx = VecScalarizer::default();
 
     // Pass 1: Scalarizing vector stores (`local_array_and_call`, `alloc_helper`).
@@ -2141,7 +2159,7 @@ pub fn scalarize_vectors(ssa: &mut SsaFunc) {
         let mut new_stmts = Vec::with_capacity(stmts.len());
         for sid in stmts {
             if let SsaOp::Store { addr, val, width } = ssa.values[sid.0 as usize].op.clone()
-                && matches!(width, Width::B64 | Width::B128)
+                && matches!(width, Width::B64 | Width::B128 | Width::B256)
                 && let Some((elem, lanes)) = ctx.infer_vec_geometry(ssa, val, width)
                 && lanes > 1
             {
@@ -2152,7 +2170,7 @@ pub fn scalarize_vectors(ssa: &mut SsaFunc) {
                 let mut scalar_stores = Vec::with_capacity(lanes as usize);
                 let mut ok = true;
                 for lane in 0..lanes {
-                    let Some(lane_val) = ctx.extract_lane(ssa, val, lane, elem) else {
+                    let Some(lane_val) = ctx.extract_lane(ssa, index, val, lane, elem) else {
                         ok = false;
                         break;
                     };
@@ -2213,15 +2231,16 @@ pub fn scalarize_vectors(ssa: &mut SsaFunc) {
                         elem: relem,
                         lanes,
                     } = &ssa.values[vr.0 as usize].op
-                    && let Some(sum_v) = ctx.sum_vector_lanes(ssa, *inner_vec, *relem, *lanes)
+                    && let Some(sum_v) =
+                        ctx.sum_vector_lanes(ssa, index, *inner_vec, *relem, *lanes)
                 {
                     ssa.values[idx].op = SsaOp::Copy(sum_v);
-                } else if let Some(lane_v) = ctx.extract_lane(ssa, vr, lane, elem) {
+                } else if let Some(lane_v) = ctx.extract_lane(ssa, index, vr, lane, elem) {
                     ssa.values[idx].op = SsaOp::Copy(lane_v);
                 }
             }
             SsaOp::VecReduceAdd { vec, elem, lanes } => {
-                if let Some(sum_v) = ctx.sum_vector_lanes(ssa, vec, elem, lanes) {
+                if let Some(sum_v) = ctx.sum_vector_lanes(ssa, index, vec, elem, lanes) {
                     ssa.values[idx].op = SsaOp::Copy(sum_v);
                 }
             }
@@ -2237,7 +2256,9 @@ pub fn scalarize_vectors(ssa: &mut SsaFunc) {
 struct VecScalarizer {
     lane_phi_cache: FxHashMap<(ValueId, u8, Width), ValueId>,
     sum_phi_cache: FxHashMap<(ValueId, Width, u8), ValueId>,
+    sum_expr_cache: FxHashMap<(ValueId, Width, u8), ValueId>,
     load_lane_cache: FxHashMap<(ValueId, u8, Width), ValueId>,
+    expr_lane_cache: FxHashMap<(ValueId, u8, Width), ValueId>,
     insert_after: FxHashMap<ValueId, Vec<ValueId>>,
     new_phis: FxHashMap<BlockId, Vec<ValueId>>,
 }
@@ -2285,6 +2306,7 @@ impl VecScalarizer {
             SsaOp::VecSplat { elem, lanes, .. }
             | SsaOp::VecBinOp { elem, lanes, .. }
             | SsaOp::VecUzp1 { elem, lanes, .. }
+            | SsaOp::VecShuffle { elem, lanes, .. }
             | SsaOp::VecInsertLane { elem, lanes, .. } => {
                 let total_lanes = (store_w.bits() / elem.bits()).min(*lanes as u32) as u8;
                 Some((*elem, total_lanes.max(1)))
@@ -2293,7 +2315,15 @@ impl VecScalarizer {
             SsaOp::Load {
                 width: Width::B128, ..
             } => Some((Width::B64, (store_w.bits() / 64).max(1) as u8)),
-            SsaOp::BitSlice { val, .. } => self.infer_vec_geometry_inner(ssa, *val, store_w, seen),
+            SsaOp::Load {
+                width: Width::B256, ..
+            } => Some((Width::B32, (store_w.bits() / 32).max(1) as u8)),
+            SsaOp::BitSlice { val, .. }
+            | SsaOp::UnaryOp {
+                kind: UnKind::Zext,
+                val,
+                ..
+            } => self.infer_vec_geometry_inner(ssa, *val, store_w, seen),
             SsaOp::Phi { incoming, .. } => {
                 for &(_, inc) in incoming {
                     if let Some(g) = self.infer_vec_geometry_inner(ssa, inc, store_w, seen) {
@@ -2309,6 +2339,7 @@ impl VecScalarizer {
     fn extract_lane(
         &mut self,
         ssa: &mut SsaFunc,
+        index: &BinaryIndex,
         vid: ValueId,
         lane: u8,
         req_elem: Width,
@@ -2343,8 +2374,27 @@ impl VecScalarizer {
             SsaOp::BitSlice {
                 val,
                 lsb: 0,
-                width: _,
-            } => self.extract_lane(ssa, val, lane, req_elem),
+                width: bw,
+            } => {
+                if (lane as u32) * req_elem.bits() >= bw.bits() {
+                    Some(ssa.new_value(blk, addr, req_elem, SsaOp::Const(0, req_elem)))
+                } else {
+                    self.extract_lane(ssa, index, val, lane, req_elem)
+                }
+            }
+            SsaOp::UnaryOp {
+                kind: UnKind::Zext,
+                val,
+                ..
+            } => {
+                let ir = ssa.resolve(val);
+                let iw = ssa.values[ir.0 as usize].width;
+                if (lane as u32) * req_elem.bits() >= iw.bits() {
+                    Some(ssa.new_value(blk, addr, req_elem, SsaOp::Const(0, req_elem)))
+                } else {
+                    self.extract_lane(ssa, index, ir, lane, req_elem)
+                }
+            }
             SsaOp::VecSplat { val, elem, .. } => {
                 let v = ssa.resolve(val);
                 if elem == req_elem {
@@ -2400,10 +2450,16 @@ impl VecScalarizer {
                 elem,
                 ..
             } => {
+                if let Some(&cached) = self.expr_lane_cache.get(&(r, lane, req_elem)) {
+                    return Some(cached);
+                }
                 if req_elem == elem {
-                    let lv = self.extract_lane(ssa, lhs, lane, elem)?;
-                    let rv = self.extract_lane(ssa, rhs, lane, elem)?;
-                    return Some(ssa.new_value(
+                    let lv = self.extract_lane(ssa, index, lhs, lane, elem)?;
+                    let rv = self.extract_lane(ssa, index, rhs, lane, elem)?;
+                    if let Some(&cached) = self.expr_lane_cache.get(&(r, lane, req_elem)) {
+                        return Some(cached);
+                    }
+                    let out = ssa.new_value(
                         blk,
                         addr,
                         elem,
@@ -2413,13 +2469,18 @@ impl VecScalarizer {
                             rhs: rv,
                             width: elem,
                         },
-                    ));
+                    );
+                    self.expr_lane_cache.insert((r, lane, req_elem), out);
+                    return Some(out);
                 }
                 // Bitwise ops (`And`/`Or`/`Xor`) are lane-width invariant (`orr.16b` used over `.2d`!).
                 if matches!(kind, BinKind::And | BinKind::Or | BinKind::Xor) {
-                    let lv = self.extract_lane(ssa, lhs, lane, req_elem)?;
-                    let rv = self.extract_lane(ssa, rhs, lane, req_elem)?;
-                    return Some(ssa.new_value(
+                    let lv = self.extract_lane(ssa, index, lhs, lane, req_elem)?;
+                    let rv = self.extract_lane(ssa, index, rhs, lane, req_elem)?;
+                    if let Some(&cached) = self.expr_lane_cache.get(&(r, lane, req_elem)) {
+                        return Some(cached);
+                    }
+                    let out = ssa.new_value(
                         blk,
                         addr,
                         req_elem,
@@ -2429,25 +2490,31 @@ impl VecScalarizer {
                             rhs: rv,
                             width: req_elem,
                         },
-                    ));
+                    );
+                    self.expr_lane_cache.insert((r, lane, req_elem), out);
+                    return Some(out);
                 }
-                // Narrowing read of an even sub-lane from a wider `Add`/`Sub`/`Mul` (e.g. `uzp1.4s` reading `.2d`).
+                // Narrowing read of a sub-lane from a wider `Add`/`Sub`/`Mul` (e.g. `uzp1.4s`/`shufps` reading `.2d`).
                 if req_elem.bits() < elem.bits() {
                     let factor = (elem.bits() / req_elem.bits()) as u8;
-                    if lane.is_multiple_of(factor) {
-                        let parent_lane = lane / factor;
-                        let pv = self.extract_lane(ssa, r, parent_lane, elem)?;
-                        return Some(ssa.new_value(
-                            blk,
-                            addr,
-                            req_elem,
-                            SsaOp::BitSlice {
-                                val: pv,
-                                lsb: 0,
-                                width: req_elem,
-                            },
-                        ));
+                    let parent_lane = lane / factor;
+                    let sub_lsb = ((lane % factor) as u32 * req_elem.bits()) as u8;
+                    let pv = self.extract_lane(ssa, index, r, parent_lane, elem)?;
+                    if let Some(&cached) = self.expr_lane_cache.get(&(r, lane, req_elem)) {
+                        return Some(cached);
                     }
+                    let out = ssa.new_value(
+                        blk,
+                        addr,
+                        req_elem,
+                        SsaOp::BitSlice {
+                            val: pv,
+                            lsb: sub_lsb,
+                            width: req_elem,
+                        },
+                    );
+                    self.expr_lane_cache.insert((r, lane, req_elem), out);
+                    return Some(out);
                 }
                 None
             }
@@ -2466,7 +2533,60 @@ impl VecScalarizer {
                 } else {
                     (rhs, (lane - half) * 2)
                 };
-                self.extract_lane(ssa, src, src_lane, elem)
+                self.extract_lane(ssa, index, src, src_lane, elem)
+            }
+            SsaOp::VecShuffle {
+                lhs,
+                rhs,
+                elem,
+                perm,
+                lanes,
+            } => {
+                if let Some(&cached) = self.expr_lane_cache.get(&(r, lane, req_elem)) {
+                    return Some(cached);
+                }
+                let res = if req_elem == elem {
+                    if lane >= lanes || (lane as usize) >= perm.len() {
+                        Some(ssa.new_value(blk, addr, elem, SsaOp::Const(0, elem)))
+                    } else {
+                        let sel = perm[lane as usize];
+                        if sel == 0xff {
+                            Some(ssa.new_value(blk, addr, elem, SsaOp::Const(0, elem)))
+                        } else if sel < 16 {
+                            self.extract_lane(ssa, index, lhs, sel, elem)
+                        } else {
+                            let rhs_v = rhs?;
+                            self.extract_lane(ssa, index, rhs_v, sel - 16, elem)
+                        }
+                    }
+                } else if req_elem.bits() < elem.bits() {
+                    let factor = (elem.bits() / req_elem.bits()) as u8;
+                    let parent_lane = lane / factor;
+                    let sub_lsb = ((lane % factor) as u32 * req_elem.bits()) as u8;
+                    let pv = self.extract_lane(ssa, index, r, parent_lane, elem)?;
+                    if let Some(&cached) = self.expr_lane_cache.get(&(r, lane, req_elem)) {
+                        return Some(cached);
+                    }
+                    Some(ssa.new_value(
+                        blk,
+                        addr,
+                        req_elem,
+                        SsaOp::BitSlice {
+                            val: pv,
+                            lsb: sub_lsb,
+                            width: req_elem,
+                        },
+                    ))
+                } else {
+                    None
+                };
+                if let Some(&cached) = self.expr_lane_cache.get(&(r, lane, req_elem)) {
+                    return Some(cached);
+                }
+                if let Some(rv) = res {
+                    self.expr_lane_cache.insert((r, lane, req_elem), rv);
+                }
+                res
             }
             SsaOp::VecInsertLane {
                 vec,
@@ -2478,7 +2598,7 @@ impl VecScalarizer {
                 if elem == req_elem && lane == ins_lane {
                     Some(ssa.resolve(val))
                 } else {
-                    self.extract_lane(ssa, vec, lane, req_elem)
+                    self.extract_lane(ssa, index, vec, lane, req_elem)
                 }
             }
             SsaOp::Load {
@@ -2493,6 +2613,15 @@ impl VecScalarizer {
                     return None;
                 }
                 let base_a = ssa.resolve(laddr);
+                if let SsaOp::GlobalAddr(va) = ssa.values[base_a.0 as usize].op
+                    && is_readonly_pool_va(index, va)
+                    && let Some(const_op) =
+                        fold_const_pool_load(index, va.wrapping_add(byte_off), req_elem)
+                {
+                    let cv = ssa.new_value(blk, addr, req_elem, const_op);
+                    self.load_lane_cache.insert((r, lane, req_elem), cv);
+                    return Some(cv);
+                }
                 let eff_addr = if byte_off == 0 {
                     base_a
                 } else {
@@ -2543,7 +2672,7 @@ impl VecScalarizer {
 
                 let mut scalar_inc = Vec::with_capacity(incoming.len());
                 for (pred, inc_v) in incoming {
-                    let sv = self.extract_lane(ssa, inc_v, lane, req_elem)?;
+                    let sv = self.extract_lane(ssa, index, inc_v, lane, req_elem)?;
                     scalar_inc.push((pred, sv));
                 }
                 if let SsaOp::Phi {
@@ -2562,6 +2691,7 @@ impl VecScalarizer {
     fn sum_vector_lanes(
         &mut self,
         ssa: &mut SsaFunc,
+        index: &BinaryIndex,
         vid: ValueId,
         elem: Width,
         lanes: u8,
@@ -2579,9 +2709,15 @@ impl VecScalarizer {
                 elem: e,
                 lanes: l,
             } if e == elem && l == lanes => {
-                let s1 = self.sum_vector_lanes(ssa, lhs, elem, lanes)?;
-                let s2 = self.sum_vector_lanes(ssa, rhs, elem, lanes)?;
-                Some(ssa.new_value(
+                if let Some(&cached) = self.sum_expr_cache.get(&(r, elem, lanes)) {
+                    return Some(cached);
+                }
+                let s1 = self.sum_vector_lanes(ssa, index, lhs, elem, lanes)?;
+                let s2 = self.sum_vector_lanes(ssa, index, rhs, elem, lanes)?;
+                if let Some(&cached) = self.sum_expr_cache.get(&(r, elem, lanes)) {
+                    return Some(cached);
+                }
+                let out = ssa.new_value(
                     blk,
                     addr,
                     elem,
@@ -2591,7 +2727,9 @@ impl VecScalarizer {
                         rhs: s2,
                         width: elem,
                     },
-                ))
+                );
+                self.sum_expr_cache.insert((r, elem, lanes), out);
+                Some(out)
             }
             SsaOp::VecSplat {
                 val,
@@ -2636,9 +2774,9 @@ impl VecScalarizer {
                 {
                     return Some(ssa.resolve(val));
                 }
-                let mut acc = self.extract_lane(ssa, r, 0, elem)?;
+                let mut acc = self.extract_lane(ssa, index, r, 0, elem)?;
                 for lane in 1..lanes {
-                    let lv = self.extract_lane(ssa, r, lane, elem)?;
+                    let lv = self.extract_lane(ssa, index, r, lane, elem)?;
                     acc = ssa.new_value(
                         blk,
                         addr,
@@ -2671,7 +2809,7 @@ impl VecScalarizer {
 
                 let mut scalar_inc = Vec::with_capacity(incoming.len());
                 for (pred, inc_v) in incoming {
-                    let sv = self.sum_vector_lanes(ssa, inc_v, elem, lanes)?;
+                    let sv = self.sum_vector_lanes(ssa, index, inc_v, elem, lanes)?;
                     scalar_inc.push((pred, sv));
                 }
                 if let SsaOp::Phi {
@@ -2684,9 +2822,9 @@ impl VecScalarizer {
                 Some(phi_id)
             }
             _ => {
-                let mut acc = self.extract_lane(ssa, r, 0, elem)?;
+                let mut acc = self.extract_lane(ssa, index, r, 0, elem)?;
                 for lane in 1..lanes {
-                    let lv = self.extract_lane(ssa, r, lane, elem)?;
+                    let lv = self.extract_lane(ssa, index, r, lane, elem)?;
                     acc = ssa.new_value(
                         blk,
                         addr,

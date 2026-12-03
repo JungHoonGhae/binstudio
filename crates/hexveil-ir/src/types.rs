@@ -18,6 +18,7 @@ pub enum Width {
     B32,
     B64,
     B128,
+    B256,
 }
 
 impl Width {
@@ -29,6 +30,7 @@ impl Width {
             Width::B32 => 32,
             Width::B64 => 64,
             Width::B128 => 128,
+            Width::B256 => 256,
         }
     }
 
@@ -43,7 +45,7 @@ impl Width {
             Width::B8 => 0xff,
             Width::B16 => 0xffff,
             Width::B32 => 0xffff_ffff,
-            Width::B64 | Width::B128 => u64::MAX,
+            Width::B64 | Width::B128 | Width::B256 => u64::MAX,
         }
     }
 }
