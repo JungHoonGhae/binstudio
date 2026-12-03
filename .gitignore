@@ -1,0 +1,8 @@
+/target
+*.hxv
+*.o
+*.out
+tmp/
+.DS_Store
+.env
+.env.*
