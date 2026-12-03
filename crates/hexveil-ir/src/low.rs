@@ -26,15 +26,22 @@ pub enum LowFlagOp {
         lhs: Box<LowExpr>,
         rhs: Box<LowExpr>,
         width: Width,
+        res_reg: Option<u16>,
     },
     Add {
         lhs: Box<LowExpr>,
         rhs: Box<LowExpr>,
         width: Width,
+        res_reg: Option<u16>,
     },
     And {
         lhs: Box<LowExpr>,
         rhs: Box<LowExpr>,
+        width: Width,
+        res_reg: Option<u16>,
+    },
+    Result {
+        val: Box<LowExpr>,
         width: Width,
     },
     BitTest {
@@ -42,12 +49,31 @@ pub enum LowFlagOp {
         bit: u8,
         width: Width,
     },
+    Ccmp {
+        cond: CmpPred,
+        lhs: Box<LowExpr>,
+        rhs: Box<LowExpr>,
+        nzcv: u8,
+        width: Width,
+        is_add: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
 pub enum LowExpr {
     Const(u64, Width),
     Reg(u16, Width),
+    BitSlice {
+        base: Box<LowExpr>,
+        lsb: u8,
+        width: Width,
+    },
+    BitInsert {
+        base: Box<LowExpr>,
+        val: Box<LowExpr>,
+        lsb: u8,
+        width: Width,
+    },
     GlobalAddr(u64),
     BinOp(BinKind, Box<LowExpr>, Box<LowExpr>, Width),
     UnaryOp(UnKind, Box<LowExpr>, Width),
@@ -57,6 +83,41 @@ pub enum LowExpr {
         t_val: Box<LowExpr>,
         f_val: Box<LowExpr>,
         width: Width,
+    },
+    VecSplat {
+        val: Box<LowExpr>,
+        elem: Width,
+        lanes: u8,
+    },
+    VecBinOp {
+        kind: BinKind,
+        lhs: Box<LowExpr>,
+        rhs: Box<LowExpr>,
+        elem: Width,
+        lanes: u8,
+    },
+    VecReduceAdd {
+        vec: Box<LowExpr>,
+        elem: Width,
+        lanes: u8,
+    },
+    VecUzp1 {
+        lhs: Box<LowExpr>,
+        rhs: Box<LowExpr>,
+        elem: Width,
+        lanes: u8,
+    },
+    VecInsertLane {
+        vec: Box<LowExpr>,
+        val: Box<LowExpr>,
+        lane: u8,
+        elem: Width,
+        lanes: u8,
+    },
+    VecExtractLane {
+        vec: Box<LowExpr>,
+        lane: u8,
+        elem: Width,
     },
     Intrinsic(String),
 }
@@ -77,7 +138,17 @@ pub enum LowInsnKind {
         target: CallTarget,
         is_noreturn: bool,
     },
+    TailCall {
+        target: CallTarget,
+        is_noreturn: bool,
+    },
     Jump(u64),
+    IndirectJump(LowExpr),
+    Switch {
+        scrutinee: LowExpr,
+        cases: Vec<(i64, u64)>,
+        default: Option<u64>,
+    },
     BranchCond {
         cond: LowCond,
         target: u64,

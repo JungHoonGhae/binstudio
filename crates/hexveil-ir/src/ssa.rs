@@ -1,14 +1,19 @@
-//! Braun et al. (CC 2013) demand-driven SSA builder, CHK dominators, stack promotion, and simplification.
+//! Braun et al. (CC 2013) demand-driven SSA builder, CHK dominators, stack promotion, and ABI recovery.
 
 use std::collections::VecDeque;
 
 use hexveil_loader::{BinaryArch, BinaryFormat, BinaryIndex};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::low::{LowCond, LowExpr, LowFlagOp, LowFunc, LowInsn, LowInsnKind};
+use crate::abi::lookup_stdlib_sig;
+use crate::callgraph::{self, CalleeSummary};
+use crate::cfg_pass::{self, LowBlock};
+use crate::jump_table;
+use crate::low::{LowCond, LowExpr, LowFlagOp, LowFunc, LowInsnKind};
+use crate::simplify;
 use crate::types::{
-    AbiProfile, BinKind, BlockId, CallTarget, CmpPred, FlagOpKind, REG_FLAGS, UnKind, ValueId,
-    Width,
+    AbiProfile, BinKind, BlockId, CallTarget, CmpPred, FlagOpKind, REG_FLAGS, REG_VEC_BASE, UnKind,
+    ValueId, Width,
 };
 
 #[derive(Clone, Debug)]
@@ -16,6 +21,11 @@ pub enum SsaOp {
     Param(u16),
     InitialSaved(u16),
     Const(u64, Width),
+    Const128 {
+        lo: u64,
+        hi: u64,
+        width: Width,
+    },
     StackAddr(i64),
     GlobalAddr(u64),
     BinOp {
@@ -29,11 +39,32 @@ pub enum SsaOp {
         val: ValueId,
         width: Width,
     },
+    BitSlice {
+        val: ValueId,
+        lsb: u8,
+        width: Width,
+    },
+    BitInsert {
+        base: ValueId,
+        val: ValueId,
+        lsb: u8,
+        width: Width,
+    },
     SetFlags {
         kind: FlagOpKind,
         lhs: ValueId,
         rhs: ValueId,
         width: Width,
+        res: Option<ValueId>,
+    },
+    Ccmp {
+        prev_flags: ValueId,
+        cond: CmpPred,
+        lhs: ValueId,
+        rhs: ValueId,
+        nzcv: u8,
+        width: Width,
+        is_add: bool,
     },
     FlagCond {
         pred: CmpPred,
@@ -50,6 +81,41 @@ pub enum SsaOp {
         t_val: ValueId,
         f_val: ValueId,
         width: Width,
+    },
+    VecSplat {
+        val: ValueId,
+        elem: Width,
+        lanes: u8,
+    },
+    VecBinOp {
+        kind: BinKind,
+        lhs: ValueId,
+        rhs: ValueId,
+        elem: Width,
+        lanes: u8,
+    },
+    VecReduceAdd {
+        vec: ValueId,
+        elem: Width,
+        lanes: u8,
+    },
+    VecUzp1 {
+        lhs: ValueId,
+        rhs: ValueId,
+        elem: Width,
+        lanes: u8,
+    },
+    VecInsertLane {
+        vec: ValueId,
+        val: ValueId,
+        lane: u8,
+        elem: Width,
+        lanes: u8,
+    },
+    VecExtractLane {
+        vec: ValueId,
+        lane: u8,
+        elem: Width,
     },
     Load {
         addr: ValueId,
@@ -91,6 +157,11 @@ pub enum Terminator {
         t_bb: BlockId,
         f_bb: BlockId,
     },
+    Switch {
+        val: ValueId,
+        cases: Vec<(i64, BlockId)>,
+        default: Option<BlockId>,
+    },
     Ret(Option<ValueId>),
     Trap,
 }
@@ -120,9 +191,12 @@ pub struct SsaFunc {
     pub idom: Vec<Option<BlockId>>,
     pub ipdom: Vec<Option<BlockId>>,
     pub escaping_stack_bases: Vec<i64>,
+    pub stack_array_sizes: FxHashMap<i64, usize>,
     pub max_param_used: Option<u16>,
     pub has_return_value: bool,
     pub live_values: FxHashSet<ValueId>,
+    pub adrp_total: usize,
+    pub adrp_resolved: usize,
 }
 
 impl SsaFunc {
@@ -192,19 +266,24 @@ impl SsaFunc {
     }
 }
 
-struct LowBlock {
-    start_va: u64,
-    end_va: u64,
-    insns: Vec<LowInsn>,
-    succ_vas: Vec<u64>,
-    fallthrough: Option<u64>,
-    term_insn: Option<LowInsn>,
-}
-
-/// Lowers `LowFunc` through CFG construction, Braun SSA, stack promotion, and simplification.
-pub fn lower_to_ssa(low: LowFunc, index: &BinaryIndex) -> SsaFunc {
+/// Lowers `LowFunc` through Stage 1 CFG passes, Braun SSA, vector scalarization,
+/// stack promotion, ABI recovery, and CHK dominator/post-dominator trees.
+pub fn lower_to_ssa(mut low: LowFunc, index: &BinaryIndex) -> SsaFunc {
     let abi = AbiProfile::for_binary(low.arch, low.format);
-    let low_blocks = build_low_cfg(&low);
+    let noreturn_vas = callgraph::compute_noreturn_set_from_va(index, low.start_va);
+
+    let mut low_blocks = cfg_pass::build_low_cfg(&low, &noreturn_vas);
+    let (mut adrp_total, mut adrp_resolved) = (0usize, 0usize);
+    if low.arch == BinaryArch::Arm64 {
+        (adrp_total, adrp_resolved) = cfg_pass::propagate_adrp_pages(&mut low_blocks);
+    }
+    if jump_table::resolve_jump_tables(&mut low, &low_blocks, index) {
+        low_blocks = cfg_pass::build_low_cfg(&low, &noreturn_vas);
+        if low.arch == BinaryArch::Arm64 {
+            (adrp_total, adrp_resolved) = cfg_pass::propagate_adrp_pages(&mut low_blocks);
+        }
+    }
+    cfg_pass::split_irreducible_loops(&mut low_blocks);
 
     let mut ssa = SsaFunc {
         arch: low.arch,
@@ -218,9 +297,12 @@ pub fn lower_to_ssa(low: LowFunc, index: &BinaryIndex) -> SsaFunc {
         idom: Vec::new(),
         ipdom: Vec::new(),
         escaping_stack_bases: Vec::new(),
+        stack_array_sizes: FxHashMap::default(),
         max_param_used: None,
         has_return_value: false,
         live_values: FxHashSet::default(),
+        adrp_total,
+        adrp_resolved,
     };
 
     for (idx, lb) in low_blocks.iter().enumerate() {
@@ -231,42 +313,26 @@ pub fn lower_to_ssa(low: LowFunc, index: &BinaryIndex) -> SsaFunc {
             stmts: Vec::new(),
             phis: Vec::new(),
             term: Terminator::Trap,
-            preds: Vec::new(),
-            succs: Vec::new(),
+            preds: lb.preds.iter().map(|&p| BlockId(p as u32)).collect(),
+            succs: lb.succs.iter().map(|&s| BlockId(s as u32)).collect(),
         });
-    }
-
-    let va_to_bb: FxHashMap<u64, BlockId> = low_blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.start_va, BlockId(i as u32)))
-        .collect();
-
-    for (idx, lb) in low_blocks.iter().enumerate() {
-        let bb = BlockId(idx as u32);
-        let mut succs = Vec::new();
-        for &sva in &lb.succ_vas {
-            if let Some(&tbb) = va_to_bb.get(&sva) {
-                succs.push(tbb);
-            }
-        }
-        ssa.blocks[idx].succs = succs.clone();
-        for s in succs {
-            ssa.blocks[s.0 as usize].preds.push(bb);
-        }
     }
 
     compute_rpo(&mut ssa);
     prune_unreachable(&mut ssa);
     compute_rpo(&mut ssa);
 
-    braun_lift_blocks(&mut ssa, &low_blocks, &va_to_bb, &abi, index);
+    let call_sp_vals = braun_lift_blocks(&mut ssa, &low_blocks, &abi, index, &noreturn_vas);
     strip_stack_canary(&mut ssa, index);
-    run_simplification_passes(&mut ssa, &abi);
-    promote_stack_slots(&mut ssa, &abi);
-    run_simplification_passes(&mut ssa, &abi);
-    recover_calls_and_abi(&mut ssa, &abi, index);
-    run_simplification_passes(&mut ssa, &abi);
+    simplify::run_simplification_passes(&mut ssa, &abi, index);
+    simplify::scalarize_vectors(&mut ssa);
+    simplify::run_simplification_passes(&mut ssa, &abi, index);
+
+    let call_sp_offsets = resolve_call_sp_offsets(&ssa, &call_sp_vals);
+    promote_stack_slots(&mut ssa, &abi, index, &call_sp_offsets);
+    simplify::run_simplification_passes(&mut ssa, &abi, index);
+    recover_calls_and_abi(&mut ssa, &abi, index, &call_sp_offsets, &noreturn_vas);
+    simplify::run_simplification_passes(&mut ssa, &abi, index);
 
     compute_dominators(&mut ssa);
     compute_post_dominators(&mut ssa);
@@ -275,133 +341,7 @@ pub fn lower_to_ssa(low: LowFunc, index: &BinaryIndex) -> SsaFunc {
     ssa
 }
 
-fn build_low_cfg(low: &LowFunc) -> Vec<LowBlock> {
-    if low.insns.is_empty() {
-        return vec![LowBlock {
-            start_va: low.start_va,
-            end_va: low.end_va,
-            insns: Vec::new(),
-            succ_vas: Vec::new(),
-            fallthrough: None,
-            term_insn: None,
-        }];
-    }
-
-    let valid_vas: FxHashSet<u64> = low.insns.iter().map(|i| i.addr).collect();
-    let mut leaders = FxHashSet::default();
-    leaders.insert(low.insns[0].addr);
-
-    for (idx, insn) in low.insns.iter().enumerate() {
-        let is_term = match &insn.kind {
-            LowInsnKind::Jump(t) => {
-                if valid_vas.contains(t) {
-                    leaders.insert(*t);
-                }
-                true
-            }
-            LowInsnKind::BranchCond { target, .. } => {
-                if valid_vas.contains(target) {
-                    leaders.insert(*target);
-                }
-                true
-            }
-            LowInsnKind::Ret | LowInsnKind::Trap => true,
-            LowInsnKind::Call {
-                is_noreturn: true, ..
-            } => true,
-            _ => false,
-        };
-        if is_term && let Some(next) = low.insns.get(idx + 1) {
-            leaders.insert(next.addr);
-        }
-    }
-
-    let mut blocks: Vec<LowBlock> = Vec::new();
-    let mut cur_insns: Vec<LowInsn> = Vec::new();
-    let mut cur_start = low.insns[0].addr;
-
-    for (idx, insn) in low.insns.iter().enumerate() {
-        if idx > 0 && leaders.contains(&insn.addr) && !cur_insns.is_empty() {
-            blocks.push(finalize_low_block(
-                cur_start,
-                insn.addr,
-                cur_insns,
-                Some(insn.addr),
-                &valid_vas,
-            ));
-            cur_insns = Vec::new();
-            cur_start = insn.addr;
-        } else if cur_insns.is_empty() {
-            cur_start = insn.addr;
-        }
-        cur_insns.push(insn.clone());
-    }
-    if !cur_insns.is_empty() {
-        blocks.push(finalize_low_block(
-            cur_start, low.end_va, cur_insns, None, &valid_vas,
-        ));
-    }
-
-    blocks
-}
-
-fn finalize_low_block(
-    start_va: u64,
-    end_va: u64,
-    mut insns: Vec<LowInsn>,
-    next_va: Option<u64>,
-    valid_vas: &FxHashSet<u64>,
-) -> LowBlock {
-    let mut succ_vas = Vec::new();
-    let mut term_insn = None;
-
-    if let Some(last) = insns.last().cloned() {
-        match &last.kind {
-            LowInsnKind::Jump(t) => {
-                if valid_vas.contains(t) {
-                    succ_vas.push(*t);
-                }
-                term_insn = insns.pop();
-            }
-            LowInsnKind::BranchCond { target, .. } => {
-                if valid_vas.contains(target) {
-                    succ_vas.push(*target);
-                }
-                if let Some(ft) = next_va {
-                    succ_vas.push(ft);
-                }
-                term_insn = insns.pop();
-            }
-            LowInsnKind::Ret | LowInsnKind::Trap => {
-                term_insn = insns.pop();
-            }
-            LowInsnKind::Call {
-                is_noreturn: true, ..
-            } => {
-                term_insn = Some(LowInsn {
-                    addr: last.addr,
-                    kind: LowInsnKind::Trap,
-                });
-            }
-            _ => {
-                if let Some(ft) = next_va {
-                    succ_vas.push(ft);
-                }
-            }
-        }
-    }
-
-    LowBlock {
-        start_va,
-        end_va: end_va.max(start_va),
-        insns,
-        succ_vas,
-        fallthrough: next_va,
-        term_insn,
-    }
-}
-
-fn compute_rpo(ssa: &mut SsaFunc) {
+pub(crate) fn compute_rpo(ssa: &mut SsaFunc) {
     let mut visited = vec![false; ssa.blocks.len()];
     let mut postorder = Vec::with_capacity(ssa.blocks.len());
 
@@ -424,7 +364,7 @@ fn compute_rpo(ssa: &mut SsaFunc) {
     ssa.rpo = postorder;
 }
 
-fn prune_unreachable(ssa: &mut SsaFunc) {
+pub(crate) fn prune_unreachable(ssa: &mut SsaFunc) {
     let reachable: FxHashSet<BlockId> = ssa.rpo.iter().copied().collect();
     for bb in &mut ssa.blocks {
         if !reachable.contains(&bb.id) {
@@ -452,6 +392,17 @@ impl BraunBuilder {
         }
     }
 
+    #[inline]
+    fn canonical_width(var: u32, req: Width) -> Width {
+        if var < 32 || var == REG_FLAGS as u32 {
+            Width::B64
+        } else if (var as u16) >= REG_VEC_BASE && var < 10_000 {
+            Width::B128
+        } else {
+            req
+        }
+    }
+
     fn write_var(&mut self, var: u32, bb: BlockId, val: ValueId) {
         self.current_def.insert((bb, var), val);
     }
@@ -460,7 +411,8 @@ impl BraunBuilder {
         if let Some(&val) = self.current_def.get(&(bb, var)) {
             return ssa.resolve(val);
         }
-        self.read_var_recursive(var, bb, ssa, width)
+        let cw = Self::canonical_width(var, width);
+        self.read_var_recursive(var, bb, ssa, cw)
     }
 
     fn read_var_recursive(
@@ -595,14 +547,30 @@ impl BraunBuilder {
     }
 }
 
+fn resolve_call_target(target: &CallTarget, index: &BinaryIndex) -> CallTarget {
+    match target {
+        CallTarget::Direct(va) => {
+            if index.function_by_va(*va).is_some() {
+                CallTarget::Direct(*va)
+            } else if let Some(name) = index.resolve_symbol(*va) {
+                CallTarget::Named(name.into_owned())
+            } else {
+                CallTarget::Direct(*va)
+            }
+        }
+        other => other.clone(),
+    }
+}
+
 fn braun_lift_blocks(
     ssa: &mut SsaFunc,
     low_blocks: &[LowBlock],
-    va_to_bb: &FxHashMap<u64, BlockId>,
     abi: &AbiProfile,
     index: &BinaryIndex,
-) {
+    noreturn_vas: &FxHashSet<u64>,
+) -> FxHashMap<ValueId, ValueId> {
     let mut builder = BraunBuilder::new();
+    let mut call_sp_vals = FxHashMap::default();
     let entry_bb = BlockId(0);
     let entry_va = ssa.start_va;
 
@@ -617,6 +585,10 @@ fn braun_lift_blocks(
         let s = ssa.new_value(entry_bb, entry_va, Width::B64, SsaOp::InitialSaved(reg));
         builder.write_var(reg as u32, entry_bb, s);
     }
+    for &reg in abi.callee_saved_vec {
+        let s = ssa.new_value(entry_bb, entry_va, Width::B128, SsaOp::InitialSaved(reg));
+        builder.write_var(reg as u32, entry_bb, s);
+    }
 
     let rpo = ssa.rpo.clone();
     let mut visited = FxHashSet::default();
@@ -627,12 +599,28 @@ fn braun_lift_blocks(
             builder.seal_block(bb, ssa);
         }
         let lb = &low_blocks[bb.0 as usize];
+        let mut terminated_early = false;
 
-        for insn in &lb.insns {
+        let mut insn_idx = 0usize;
+        while insn_idx < lb.insns.len() {
+            let insn = &lb.insns[insn_idx];
+            let next_flags = lb
+                .insns
+                .get(insn_idx + 1)
+                .filter(|next| next.addr == insn.addr)
+                .and_then(|next| match &next.kind {
+                    LowInsnKind::SetFlags(fop) => Some(fop),
+                    _ => None,
+                });
             match &insn.kind {
                 LowInsnKind::Nop => {}
                 LowInsnKind::Assign { dst, expr } => {
                     let v = emit_low_expr(&mut builder, ssa, bb, insn.addr, expr);
+                    if let Some(fop) = next_flags {
+                        emit_assign_with_flags(&mut builder, ssa, bb, insn.addr, *dst, v, fop);
+                        insn_idx += 2;
+                        continue;
+                    }
                     builder.write_var(*dst as u32, bb, v);
                 }
                 LowInsnKind::SetFlags(fop) => {
@@ -642,6 +630,19 @@ fn braun_lift_blocks(
                 LowInsnKind::Store { addr, val, width } => {
                     let av = emit_low_expr(&mut builder, ssa, bb, insn.addr, addr);
                     let vv = emit_low_expr(&mut builder, ssa, bb, insn.addr, val);
+                    if let Some(fop) = next_flags {
+                        emit_store_with_flags(
+                            &mut builder,
+                            ssa,
+                            (bb, insn.addr),
+                            av,
+                            vv,
+                            *width,
+                            fop,
+                        );
+                        insn_idx += 2;
+                        continue;
+                    }
                     ssa.emit_stmt(
                         bb,
                         insn.addr,
@@ -657,22 +658,12 @@ fn braun_lift_blocks(
                     target,
                     is_noreturn,
                 } => {
-                    let mut args = Vec::new();
+                    let sp_at_call = builder.read_var(abi.sp_reg as u32, bb, ssa, Width::B64);
+                    let mut args = Vec::with_capacity(abi.arg_regs.len());
                     for &areg in abi.arg_regs {
                         args.push(builder.read_var(areg as u32, bb, ssa, Width::B64));
                     }
-                    let resolved_target = match target {
-                        CallTarget::Direct(va) => {
-                            if index.function_by_va(*va).is_some() {
-                                CallTarget::Direct(*va)
-                            } else if let Some(name) = index.resolve_symbol(*va) {
-                                CallTarget::Named(name.into_owned())
-                            } else {
-                                CallTarget::Direct(*va)
-                            }
-                        }
-                        other => other.clone(),
-                    };
+                    let resolved_target = resolve_call_target(target, index);
                     let call_val = ssa.emit_stmt(
                         bb,
                         insn.addr,
@@ -683,9 +674,14 @@ fn braun_lift_blocks(
                             ret_width: Some(Width::B64),
                         },
                     );
+                    call_sp_vals.insert(call_val, sp_at_call);
                     builder.write_var(abi.ret_reg as u32, bb, call_val);
-                    if *is_noreturn {
+                    let nr = *is_noreturn
+                        || matches!(target, CallTarget::Direct(va) if noreturn_vas.contains(va));
+                    if nr {
                         ssa.blocks[bb.0 as usize].term = Terminator::Trap;
+                        terminated_early = true;
+                        break;
                     }
                 }
                 LowInsnKind::Intrinsic(s) => {
@@ -693,77 +689,99 @@ fn braun_lift_blocks(
                 }
                 LowInsnKind::Jump(_)
                 | LowInsnKind::BranchCond { .. }
+                | LowInsnKind::Switch { .. }
+                | LowInsnKind::IndirectJump(_)
+                | LowInsnKind::TailCall { .. }
                 | LowInsnKind::Ret
                 | LowInsnKind::Trap => {}
             }
+            insn_idx += 1;
         }
 
-        if let Some(term) = &lb.term_insn {
-            match &term.kind {
-                LowInsnKind::Jump(t) => {
-                    if let Some(&tbb) = va_to_bb.get(t) {
-                        ssa.blocks[bb.0 as usize].term = Terminator::Jump(tbb);
-                    } else {
-                        let resolved = if index.function_by_va(*t).is_some() {
-                            CallTarget::Direct(*t)
-                        } else if let Some(name) = index.resolve_symbol(*t) {
-                            CallTarget::Named(name.into_owned())
+        if !terminated_early {
+            if let Some(term) = &lb.term_insn {
+                match &term.kind {
+                    LowInsnKind::Jump(_) => {
+                        if let Some(tbb) = lb.branch_target_bb {
+                            ssa.blocks[bb.0 as usize].term = Terminator::Jump(BlockId(tbb as u32));
                         } else {
-                            CallTarget::Direct(*t)
-                        };
-                        let mut args = Vec::new();
+                            ssa.blocks[bb.0 as usize].term = Terminator::Trap;
+                        }
+                    }
+                    LowInsnKind::TailCall {
+                        target,
+                        is_noreturn,
+                    } => {
+                        let sp_at_call = builder.read_var(abi.sp_reg as u32, bb, ssa, Width::B64);
+                        let mut args = Vec::with_capacity(abi.arg_regs.len());
                         for &areg in abi.arg_regs {
                             args.push(builder.read_var(areg as u32, bb, ssa, Width::B64));
                         }
+                        let resolved_target = resolve_call_target(target, index);
                         let call_v = ssa.emit_stmt(
                             bb,
                             term.addr,
                             Width::B64,
                             SsaOp::Call {
-                                target: resolved,
+                                target: resolved_target,
                                 args,
                                 ret_width: Some(Width::B64),
                             },
                         );
-                        ssa.blocks[bb.0 as usize].term = Terminator::Ret(Some(call_v));
+                        call_sp_vals.insert(call_v, sp_at_call);
+                        let nr = *is_noreturn
+                            || matches!(target, CallTarget::Direct(va) if noreturn_vas.contains(va));
+                        ssa.blocks[bb.0 as usize].term = if nr {
+                            Terminator::Trap
+                        } else {
+                            Terminator::Ret(Some(call_v))
+                        };
                     }
-                }
-                LowInsnKind::BranchCond { cond, target } => {
-                    let cv = emit_low_cond(&mut builder, ssa, bb, term.addr, cond);
-                    let t_bb = va_to_bb.get(target).copied();
-                    let f_bb = lb.fallthrough.and_then(|ft| va_to_bb.get(&ft).copied());
-                    match (t_bb, f_bb) {
-                        (Some(t), Some(f)) => {
-                            ssa.blocks[bb.0 as usize].term = Terminator::Branch {
-                                cond: cv,
-                                t_bb: t,
-                                f_bb: f,
-                            };
-                        }
-                        (Some(t), None) => {
-                            ssa.blocks[bb.0 as usize].term = Terminator::Jump(t);
-                        }
-                        (None, Some(f)) => {
-                            ssa.blocks[bb.0 as usize].term = Terminator::Jump(f);
-                        }
-                        (None, None) => {
-                            ssa.blocks[bb.0 as usize].term = Terminator::Trap;
+                    LowInsnKind::BranchCond { cond, .. } => {
+                        let cv = emit_low_cond(&mut builder, ssa, bb, term.addr, cond);
+                        match (lb.branch_target_bb, lb.fallthrough_bb) {
+                            (Some(t), Some(f)) if t != f => {
+                                ssa.blocks[bb.0 as usize].term = Terminator::Branch {
+                                    cond: cv,
+                                    t_bb: BlockId(t as u32),
+                                    f_bb: BlockId(f as u32),
+                                };
+                            }
+                            (Some(t), _) | (_, Some(t)) => {
+                                ssa.blocks[bb.0 as usize].term =
+                                    Terminator::Jump(BlockId(t as u32));
+                            }
+                            (None, None) => {
+                                ssa.blocks[bb.0 as usize].term = Terminator::Trap;
+                            }
                         }
                     }
+                    LowInsnKind::Switch { scrutinee, .. } => {
+                        let sv = emit_low_expr(&mut builder, ssa, bb, term.addr, scrutinee);
+                        let cases = lb
+                            .switch_targets
+                            .iter()
+                            .map(|&(k, b)| (k, BlockId(b as u32)))
+                            .collect();
+                        let default = lb.switch_default_bb.map(|d| BlockId(d as u32));
+                        ssa.blocks[bb.0 as usize].term = Terminator::Switch {
+                            val: sv,
+                            cases,
+                            default,
+                        };
+                    }
+                    LowInsnKind::Ret => {
+                        let rv = builder.read_var(abi.ret_reg as u32, bb, ssa, Width::B64);
+                        ssa.blocks[bb.0 as usize].term = Terminator::Ret(Some(rv));
+                    }
+                    LowInsnKind::Trap | LowInsnKind::IndirectJump(_) => {
+                        ssa.blocks[bb.0 as usize].term = Terminator::Trap;
+                    }
+                    _ => {}
                 }
-                LowInsnKind::Ret => {
-                    let rv = builder.read_var(abi.ret_reg as u32, bb, ssa, Width::B64);
-                    ssa.blocks[bb.0 as usize].term = Terminator::Ret(Some(rv));
-                }
-                LowInsnKind::Trap => {
-                    ssa.blocks[bb.0 as usize].term = Terminator::Trap;
-                }
-                _ => {}
+            } else if let Some(ft) = lb.fallthrough_bb {
+                ssa.blocks[bb.0 as usize].term = Terminator::Jump(BlockId(ft as u32));
             }
-        } else if let Some(ft) = lb.fallthrough
-            && let Some(&f_bb) = va_to_bb.get(&ft)
-        {
-            ssa.blocks[bb.0 as usize].term = Terminator::Jump(f_bb);
         }
 
         visited.insert(bb);
@@ -772,6 +790,8 @@ fn braun_lift_blocks(
     for &bb in &rpo {
         builder.seal_block(bb, ssa);
     }
+
+    call_sp_vals
 }
 
 fn emit_low_expr(
@@ -783,7 +803,75 @@ fn emit_low_expr(
 ) -> ValueId {
     match expr {
         LowExpr::Const(v, w) => ssa.new_value(bb, addr, *w, SsaOp::Const(*v, *w)),
-        LowExpr::Reg(r, w) => builder.read_var(*r as u32, bb, ssa, *w),
+        LowExpr::Reg(r, w) => {
+            if *r >= REG_VEC_BASE {
+                let v = builder.read_var(*r as u32, bb, ssa, Width::B128);
+                if *w != Width::B128 {
+                    ssa.new_value(
+                        bb,
+                        addr,
+                        *w,
+                        SsaOp::BitSlice {
+                            val: v,
+                            lsb: 0,
+                            width: *w,
+                        },
+                    )
+                } else {
+                    v
+                }
+            } else {
+                let v = builder.read_var(*r as u32, bb, ssa, Width::B64);
+                if *w != Width::B64 && w.bits() < 64 {
+                    ssa.new_value(
+                        bb,
+                        addr,
+                        *w,
+                        SsaOp::BitSlice {
+                            val: v,
+                            lsb: 0,
+                            width: *w,
+                        },
+                    )
+                } else {
+                    v
+                }
+            }
+        }
+        LowExpr::BitSlice { base, lsb, width } => {
+            let bv = emit_low_expr(builder, ssa, bb, addr, base);
+            ssa.new_value(
+                bb,
+                addr,
+                *width,
+                SsaOp::BitSlice {
+                    val: bv,
+                    lsb: *lsb,
+                    width: *width,
+                },
+            )
+        }
+        LowExpr::BitInsert {
+            base,
+            val,
+            lsb,
+            width,
+        } => {
+            let bv = emit_low_expr(builder, ssa, bb, addr, base);
+            let vv = emit_low_expr(builder, ssa, bb, addr, val);
+            let out_w = ssa.values[bv.0 as usize].width;
+            ssa.new_value(
+                bb,
+                addr,
+                out_w,
+                SsaOp::BitInsert {
+                    base: bv,
+                    val: vv,
+                    lsb: *lsb,
+                    width: *width,
+                },
+            )
+        }
         LowExpr::GlobalAddr(va) => ssa.new_value(bb, addr, Width::B64, SsaOp::GlobalAddr(*va)),
         LowExpr::BinOp(kind, l, r, w) => {
             let lv = emit_low_expr(builder, ssa, bb, addr, l);
@@ -846,8 +934,376 @@ fn emit_low_expr(
                 },
             )
         }
+        LowExpr::VecSplat { val, elem, lanes } => {
+            let vv = emit_low_expr(builder, ssa, bb, addr, val);
+            let vw = if (*lanes as u32) * elem.bits() <= 64 {
+                Width::B64
+            } else {
+                Width::B128
+            };
+            ssa.new_value(
+                bb,
+                addr,
+                vw,
+                SsaOp::VecSplat {
+                    val: vv,
+                    elem: *elem,
+                    lanes: *lanes,
+                },
+            )
+        }
+        LowExpr::VecBinOp {
+            kind,
+            lhs,
+            rhs,
+            elem,
+            lanes,
+        } => {
+            let lv = emit_low_expr(builder, ssa, bb, addr, lhs);
+            let rv = emit_low_expr(builder, ssa, bb, addr, rhs);
+            let vw = if (*lanes as u32) * elem.bits() <= 64 {
+                Width::B64
+            } else {
+                Width::B128
+            };
+            ssa.new_value(
+                bb,
+                addr,
+                vw,
+                SsaOp::VecBinOp {
+                    kind: *kind,
+                    lhs: lv,
+                    rhs: rv,
+                    elem: *elem,
+                    lanes: *lanes,
+                },
+            )
+        }
+        LowExpr::VecReduceAdd { vec, elem, lanes } => {
+            let vv = emit_low_expr(builder, ssa, bb, addr, vec);
+            ssa.new_value(
+                bb,
+                addr,
+                *elem,
+                SsaOp::VecReduceAdd {
+                    vec: vv,
+                    elem: *elem,
+                    lanes: *lanes,
+                },
+            )
+        }
+        LowExpr::VecUzp1 {
+            lhs,
+            rhs,
+            elem,
+            lanes,
+        } => {
+            let lv = emit_low_expr(builder, ssa, bb, addr, lhs);
+            let rv = emit_low_expr(builder, ssa, bb, addr, rhs);
+            let vw = if (*lanes as u32) * elem.bits() <= 64 {
+                Width::B64
+            } else {
+                Width::B128
+            };
+            ssa.new_value(
+                bb,
+                addr,
+                vw,
+                SsaOp::VecUzp1 {
+                    lhs: lv,
+                    rhs: rv,
+                    elem: *elem,
+                    lanes: *lanes,
+                },
+            )
+        }
+        LowExpr::VecInsertLane {
+            vec,
+            val,
+            lane,
+            elem,
+            lanes,
+        } => {
+            let v = emit_low_expr(builder, ssa, bb, addr, vec);
+            let ev = emit_low_expr(builder, ssa, bb, addr, val);
+            let vw = if (*lanes as u32) * elem.bits() <= 64 {
+                Width::B64
+            } else {
+                Width::B128
+            };
+            ssa.new_value(
+                bb,
+                addr,
+                vw,
+                SsaOp::VecInsertLane {
+                    vec: v,
+                    val: ev,
+                    lane: *lane,
+                    elem: *elem,
+                    lanes: *lanes,
+                },
+            )
+        }
+        LowExpr::VecExtractLane { vec, lane, elem } => {
+            let v = emit_low_expr(builder, ssa, bb, addr, vec);
+            ssa.new_value(
+                bb,
+                addr,
+                *elem,
+                SsaOp::VecExtractLane {
+                    vec: v,
+                    lane: *lane,
+                    elem: *elem,
+                },
+            )
+        }
         LowExpr::Intrinsic(s) => ssa.new_value(bb, addr, Width::B64, SsaOp::Intrinsic(s.clone())),
     }
+}
+
+fn read_res_reg(
+    builder: &mut BraunBuilder,
+    ssa: &mut SsaFunc,
+    bb: BlockId,
+    addr: u64,
+    reg_opt: Option<u16>,
+    w: Width,
+) -> Option<ValueId> {
+    let r = reg_opt?;
+    let raw = builder.read_var(r as u32, bb, ssa, Width::B64);
+    if r < 32 && w.bits() < 64 {
+        Some(ssa.new_value(
+            bb,
+            addr,
+            w,
+            SsaOp::BitSlice {
+                val: raw,
+                lsb: 0,
+                width: w,
+            },
+        ))
+    } else {
+        Some(raw)
+    }
+}
+
+/// Evaluates `Assign` followed by a same-address `SetFlags` so flag inputs read
+/// pre-write registers (`rd == rn` never clobbers `lhs`) while `res_reg` reads post-write.
+fn emit_assign_with_flags(
+    builder: &mut BraunBuilder,
+    ssa: &mut SsaFunc,
+    bb: BlockId,
+    addr: u64,
+    dst: u16,
+    assigned_val: ValueId,
+    fop: &LowFlagOp,
+) {
+    let fv = match fop {
+        LowFlagOp::Sub {
+            lhs,
+            rhs,
+            width,
+            res_reg,
+        }
+        | LowFlagOp::Add {
+            lhs,
+            rhs,
+            width,
+            res_reg,
+        }
+        | LowFlagOp::And {
+            lhs,
+            rhs,
+            width,
+            res_reg,
+        } => {
+            let kind = match fop {
+                LowFlagOp::Sub { .. } => FlagOpKind::Sub,
+                LowFlagOp::Add { .. } => FlagOpKind::Add,
+                LowFlagOp::And { .. } => FlagOpKind::And,
+                _ => unreachable!(),
+            };
+            let lv = emit_low_expr(builder, ssa, bb, addr, lhs);
+            let rv = emit_low_expr(builder, ssa, bb, addr, rhs);
+            builder.write_var(dst as u32, bb, assigned_val);
+            let res = read_res_reg(builder, ssa, bb, addr, *res_reg, *width);
+            ssa.new_value(
+                bb,
+                addr,
+                *width,
+                SsaOp::SetFlags {
+                    kind,
+                    lhs: lv,
+                    rhs: rv,
+                    width: *width,
+                    res,
+                },
+            )
+        }
+        LowFlagOp::Result { .. } => {
+            builder.write_var(dst as u32, bb, assigned_val);
+            emit_low_flag_op(builder, ssa, bb, addr, fop)
+        }
+        LowFlagOp::BitTest { .. } | LowFlagOp::Ccmp { .. } => {
+            let fv = emit_low_flag_op(builder, ssa, bb, addr, fop);
+            builder.write_var(dst as u32, bb, assigned_val);
+            fv
+        }
+    };
+    builder.write_var(REG_FLAGS as u32, bb, fv);
+}
+
+/// Evaluates `Store` followed by a same-address `SetFlags` so flag computation
+/// reuses pre-store RMW operands instead of emitting a duplicate post-store `Load`.
+fn emit_store_with_flags(
+    builder: &mut BraunBuilder,
+    ssa: &mut SsaFunc,
+    (bb, addr): (BlockId, u64),
+    av: ValueId,
+    vv: ValueId,
+    store_width: Width,
+    fop: &LowFlagOp,
+) {
+    let vr = ssa.resolve(vv);
+    let fv = match (fop, ssa.values[vr.0 as usize].op.clone()) {
+        (
+            LowFlagOp::Sub {
+                width,
+                res_reg: None,
+                ..
+            },
+            SsaOp::BinOp {
+                kind: BinKind::Sub,
+                lhs,
+                rhs,
+                ..
+            },
+        ) => ssa.new_value(
+            bb,
+            addr,
+            *width,
+            SsaOp::SetFlags {
+                kind: FlagOpKind::Sub,
+                lhs,
+                rhs,
+                width: *width,
+                res: Some(vv),
+            },
+        ),
+        (
+            LowFlagOp::Add {
+                width,
+                res_reg: None,
+                ..
+            },
+            SsaOp::BinOp {
+                kind: BinKind::Add,
+                lhs,
+                rhs,
+                ..
+            },
+        ) => ssa.new_value(
+            bb,
+            addr,
+            *width,
+            SsaOp::SetFlags {
+                kind: FlagOpKind::Add,
+                lhs,
+                rhs,
+                width: *width,
+                res: Some(vv),
+            },
+        ),
+        (
+            LowFlagOp::And {
+                width,
+                res_reg: None,
+                ..
+            },
+            SsaOp::BinOp {
+                kind: BinKind::And,
+                lhs,
+                rhs,
+                ..
+            },
+        ) => ssa.new_value(
+            bb,
+            addr,
+            *width,
+            SsaOp::SetFlags {
+                kind: FlagOpKind::And,
+                lhs,
+                rhs,
+                width: *width,
+                res: Some(vv),
+            },
+        ),
+        (
+            LowFlagOp::Sub {
+                width,
+                res_reg: None,
+                ..
+            },
+            SsaOp::UnaryOp {
+                kind: UnKind::Neg,
+                val,
+                ..
+            },
+        ) => {
+            let zero = ssa.new_value(bb, addr, *width, SsaOp::Const(0, *width));
+            ssa.new_value(
+                bb,
+                addr,
+                *width,
+                SsaOp::SetFlags {
+                    kind: FlagOpKind::Sub,
+                    lhs: zero,
+                    rhs: val,
+                    width: *width,
+                    res: Some(vv),
+                },
+            )
+        }
+        (LowFlagOp::Result { width, .. }, _) => {
+            let zero = ssa.new_value(bb, addr, *width, SsaOp::Const(0, *width));
+            let fv = ssa.new_value(
+                bb,
+                addr,
+                *width,
+                SsaOp::SetFlags {
+                    kind: FlagOpKind::Result,
+                    lhs: vv,
+                    rhs: zero,
+                    width: *width,
+                    res: Some(vv),
+                },
+            );
+            ssa.emit_stmt(
+                bb,
+                addr,
+                store_width,
+                SsaOp::Store {
+                    addr: av,
+                    val: vv,
+                    width: store_width,
+                },
+            );
+            builder.write_var(REG_FLAGS as u32, bb, fv);
+            return;
+        }
+        _ => emit_low_flag_op(builder, ssa, bb, addr, fop),
+    };
+    ssa.emit_stmt(
+        bb,
+        addr,
+        store_width,
+        SsaOp::Store {
+            addr: av,
+            val: vv,
+            width: store_width,
+        },
+    );
+    builder.write_var(REG_FLAGS as u32, bb, fv);
 }
 
 fn emit_low_flag_op(
@@ -858,9 +1314,15 @@ fn emit_low_flag_op(
     fop: &LowFlagOp,
 ) -> ValueId {
     match fop {
-        LowFlagOp::Sub { lhs, rhs, width } => {
+        LowFlagOp::Sub {
+            lhs,
+            rhs,
+            width,
+            res_reg,
+        } => {
             let lv = emit_low_expr(builder, ssa, bb, addr, lhs);
             let rv = emit_low_expr(builder, ssa, bb, addr, rhs);
+            let res = read_res_reg(builder, ssa, bb, addr, *res_reg, *width);
             ssa.new_value(
                 bb,
                 addr,
@@ -870,12 +1332,19 @@ fn emit_low_flag_op(
                     lhs: lv,
                     rhs: rv,
                     width: *width,
+                    res,
                 },
             )
         }
-        LowFlagOp::Add { lhs, rhs, width } => {
+        LowFlagOp::Add {
+            lhs,
+            rhs,
+            width,
+            res_reg,
+        } => {
             let lv = emit_low_expr(builder, ssa, bb, addr, lhs);
             let rv = emit_low_expr(builder, ssa, bb, addr, rhs);
+            let res = read_res_reg(builder, ssa, bb, addr, *res_reg, *width);
             ssa.new_value(
                 bb,
                 addr,
@@ -885,12 +1354,19 @@ fn emit_low_flag_op(
                     lhs: lv,
                     rhs: rv,
                     width: *width,
+                    res,
                 },
             )
         }
-        LowFlagOp::And { lhs, rhs, width } => {
+        LowFlagOp::And {
+            lhs,
+            rhs,
+            width,
+            res_reg,
+        } => {
             let lv = emit_low_expr(builder, ssa, bb, addr, lhs);
             let rv = emit_low_expr(builder, ssa, bb, addr, rhs);
+            let res = read_res_reg(builder, ssa, bb, addr, *res_reg, *width);
             ssa.new_value(
                 bb,
                 addr,
@@ -900,6 +1376,23 @@ fn emit_low_flag_op(
                     lhs: lv,
                     rhs: rv,
                     width: *width,
+                    res,
+                },
+            )
+        }
+        LowFlagOp::Result { val, width } => {
+            let vv = emit_low_expr(builder, ssa, bb, addr, val);
+            let z = ssa.new_value(bb, addr, *width, SsaOp::Const(0, *width));
+            ssa.new_value(
+                bb,
+                addr,
+                *width,
+                SsaOp::SetFlags {
+                    kind: FlagOpKind::Result,
+                    lhs: vv,
+                    rhs: z,
+                    width: *width,
+                    res: Some(vv),
                 },
             )
         }
@@ -915,6 +1408,33 @@ fn emit_low_flag_op(
                     lhs: vv,
                     rhs: bv,
                     width: *width,
+                    res: None,
+                },
+            )
+        }
+        LowFlagOp::Ccmp {
+            cond,
+            lhs,
+            rhs,
+            nzcv,
+            width,
+            is_add,
+        } => {
+            let pf = builder.read_var(REG_FLAGS as u32, bb, ssa, Width::B64);
+            let lv = emit_low_expr(builder, ssa, bb, addr, lhs);
+            let rv = emit_low_expr(builder, ssa, bb, addr, rhs);
+            ssa.new_value(
+                bb,
+                addr,
+                *width,
+                SsaOp::Ccmp {
+                    prev_flags: pf,
+                    cond: *cond,
+                    lhs: lv,
+                    rhs: rv,
+                    nzcv: *nzcv,
+                    width: *width,
+                    is_add: *is_add,
                 },
             )
         }
@@ -978,6 +1498,7 @@ fn emit_low_cond(
                     lhs: vv,
                     rhs: bv,
                     width: *width,
+                    res: None,
                 },
             );
             let pred = if *not_zero { CmpPred::Ne } else { CmpPred::Eq };
@@ -1090,26 +1611,116 @@ fn strip_stack_canary(ssa: &mut SsaFunc, index: &BinaryIndex) {
     }
 }
 
-fn promote_stack_slots(ssa: &mut SsaFunc, abi: &AbiProfile) {
+fn resolve_call_sp_offsets(
+    ssa: &SsaFunc,
+    call_sp_vals: &FxHashMap<ValueId, ValueId>,
+) -> FxHashMap<ValueId, i64> {
+    let mut out = FxHashMap::default();
+    for (&cid, &spv) in call_sp_vals {
+        let r = ssa.resolve(spv);
+        match &ssa.values[r.0 as usize].op {
+            SsaOp::StackAddr(off) => {
+                out.insert(cid, *off);
+            }
+            SsaOp::BinOp {
+                kind: BinKind::Add,
+                lhs,
+                rhs,
+                ..
+            } => {
+                let l = ssa.resolve(*lhs);
+                let rr = ssa.resolve(*rhs);
+                if let (SsaOp::StackAddr(off), SsaOp::Const(c, _)) =
+                    (&ssa.values[l.0 as usize].op, &ssa.values[rr.0 as usize].op)
+                {
+                    out.insert(cid, off.wrapping_add(*c as i64));
+                }
+            }
+            SsaOp::BinOp {
+                kind: BinKind::Sub,
+                lhs,
+                rhs,
+                ..
+            } => {
+                let l = ssa.resolve(*lhs);
+                let rr = ssa.resolve(*rhs);
+                if let (SsaOp::StackAddr(off), SsaOp::Const(c, _)) =
+                    (&ssa.values[l.0 as usize].op, &ssa.values[rr.0 as usize].op)
+                {
+                    out.insert(cid, off.wrapping_sub(*c as i64));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn resolved_call_name(target: &CallTarget, index: &BinaryIndex) -> String {
+    match target {
+        CallTarget::Named(n) => n.clone(),
+        CallTarget::Direct(va) => index
+            .function_by_va(*va)
+            .map(|(fid, _)| index.raw_function_name(fid).to_string())
+            .or_else(|| index.resolve_symbol(*va).map(|s| s.into_owned()))
+            .unwrap_or_default(),
+        CallTarget::Indirect => String::new(),
+    }
+}
+
+fn format_spec_count_for_call(
+    ssa: &SsaFunc,
+    args: &[ValueId],
+    fmt_idx: usize,
+    index: &BinaryIndex,
+) -> Option<usize> {
+    let fmt_id = *args.get(fmt_idx)?;
+    let fmt_r = ssa.resolve(fmt_id);
+    let fmt_va = match ssa.values[fmt_r.0 as usize].op {
+        SsaOp::GlobalAddr(va) => Some(va),
+        SsaOp::Const(va, _) if va > 0x1000 => Some(va),
+        _ => None,
+    }?;
+    let s = index.read_cstring_at_va(fmt_va)?;
+    Some(count_printf_specifiers(&s))
+}
+
+fn promote_stack_slots(
+    ssa: &mut SsaFunc,
+    abi: &AbiProfile,
+    index: &BinaryIndex,
+    call_sp_offsets: &FxHashMap<ValueId, i64>,
+) {
     let mut callee_spill_stores = FxHashSet::default();
     let mut escaping_bases = FxHashSet::default();
+    let mut loaded_stack_offs = FxHashSet::default();
+    let mut touched_stack_slots: Vec<(i64, usize)> = Vec::new();
 
     for bb in &ssa.blocks {
         for &sid in &bb.stmts {
             let op = ssa.values[sid.0 as usize].op.clone();
             match op {
-                SsaOp::Store { addr, val, .. } => {
+                SsaOp::Store { addr, val, width } => {
                     let a = ssa.resolve(addr);
                     let v = ssa.resolve(val);
                     if let SsaOp::StackAddr(off) = ssa.values[a.0 as usize].op {
                         if matches!(ssa.values[v.0 as usize].op, SsaOp::InitialSaved(_)) {
                             callee_spill_stores.insert((sid, off));
+                        } else {
+                            touched_stack_slots.push((off, width.bytes() as usize));
                         }
                         if let SsaOp::StackAddr(val_off) = ssa.values[v.0 as usize].op {
                             escaping_bases.insert(val_off);
                         }
                     } else if let SsaOp::StackAddr(base_off) = ssa.values[v.0 as usize].op {
                         escaping_bases.insert(base_off);
+                    }
+                }
+                SsaOp::Load { addr, width } => {
+                    let a = ssa.resolve(addr);
+                    if let SsaOp::StackAddr(off) = ssa.values[a.0 as usize].op {
+                        loaded_stack_offs.insert(off);
+                        touched_stack_slots.push((off, width.bytes() as usize));
                     }
                 }
                 SsaOp::Call { args, .. } => {
@@ -1157,12 +1768,40 @@ fn promote_stack_slots(ssa: &mut SsaFunc, abi: &AbiProfile) {
         }
     }
 
-    let mut escaping_ranges: Vec<(i64, i64)> = Vec::new();
-    for &b in &escaping_bases {
-        escaping_ranges.push((b, b + 16));
-    }
+    let spill_offs: FxHashSet<i64> = callee_spill_stores.iter().map(|&(_, off)| off).collect();
+
     ssa.escaping_stack_bases = escaping_bases.iter().copied().collect();
     ssa.escaping_stack_bases.sort_unstable();
+    ssa.stack_array_sizes.clear();
+
+    let mut escaping_ranges: Vec<(i64, i64)> = Vec::with_capacity(ssa.escaping_stack_bases.len());
+    for (idx, &base) in ssa.escaping_stack_bases.iter().enumerate() {
+        let next_base = ssa
+            .escaping_stack_bases
+            .get(idx + 1)
+            .copied()
+            .unwrap_or(i64::MAX);
+        let next_spill = spill_offs
+            .iter()
+            .copied()
+            .filter(|&s| s > base)
+            .min()
+            .unwrap_or(i64::MAX);
+        let hard_upper = next_base.min(next_spill).min(0).min(base + 256);
+
+        let mut max_span = 16i64;
+        for &(off, bytes) in &touched_stack_slots {
+            if off >= base && off < hard_upper {
+                let end = off - base + bytes as i64;
+                if end > max_span {
+                    max_span = end;
+                }
+            }
+        }
+        let aligned = ((max_span + 3) / 4) * 4;
+        ssa.stack_array_sizes.insert(base, aligned as usize);
+        escaping_ranges.push((base, base + aligned));
+    }
 
     let is_escaping = |off: i64| -> bool {
         escaping_ranges
@@ -1170,44 +1809,63 @@ fn promote_stack_slots(ssa: &mut SsaFunc, abi: &AbiProfile) {
             .any(|&(lo, hi)| off >= lo && off < hi)
     };
 
-    let min_stack_off = ssa
-        .blocks
-        .iter()
-        .flat_map(|bb| bb.stmts.iter())
-        .filter_map(|&sid| match ssa.values[sid.0 as usize].op {
-            SsaOp::Store { addr, .. } => {
-                let a = ssa.resolve(addr);
-                if let SsaOp::StackAddr(off) = ssa.values[a.0 as usize].op {
-                    Some(off)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        })
-        .min()
-        .unwrap_or(0);
-
+    // Identify outgoing stack argument stores (Darwin variadic varargs, SysV overflow varargs,
+    // and Win64 post-shadow stack args) using exact `sp_at_call` tracking so caller locals like
+    // ARM64 `-O0` `main` `stack_36` (`off = -36`, `sp_call = -48`) are never misclassified.
     let mut call_arg_stores = FxHashSet::default();
-    if abi.variadic_on_stack {
-        for bb in &ssa.blocks {
-            for (idx, &sid) in bb.stmts.iter().enumerate() {
-                if let SsaOp::Call { target, .. } = &ssa.values[sid.0 as usize].op {
-                    let is_var = matches!(target, CallTarget::Named(n) if n.contains("printf") || n.contains("scanf"));
-                    if is_var {
-                        for &prev in bb.stmts[..idx].iter().rev().take(6) {
-                            if let SsaOp::Store { addr, .. } = ssa.values[prev.0 as usize].op {
-                                let a = ssa.resolve(addr);
-                                if let SsaOp::StackAddr(off) = ssa.values[a.0 as usize].op
-                                    && off >= min_stack_off
-                                    && off < min_stack_off + 16
-                                {
-                                    call_arg_stores.insert(prev);
-                                }
-                            } else if matches!(ssa.values[prev.0 as usize].op, SsaOp::Call { .. }) {
-                                break;
-                            }
-                        }
+    for bb in &ssa.blocks {
+        for (idx, &sid) in bb.stmts.iter().enumerate() {
+            let SsaOp::Call { target, args, .. } = &ssa.values[sid.0 as usize].op else {
+                continue;
+            };
+            let Some(&sp_call) = call_sp_offsets.get(&sid) else {
+                continue;
+            };
+            let cname = resolved_call_name(target, index);
+            let sig_opt = lookup_stdlib_sig(&cname);
+
+            let (arg_base, max_slots) =
+                if abi.variadic_on_stack && sig_opt.is_some_and(|s| s.is_variadic) {
+                    let max_s = sig_opt
+                        .and_then(|s| s.fmt_arg_idx)
+                        .and_then(|fi| format_spec_count_for_call(ssa, args, fi, index))
+                        .unwrap_or(6);
+                    (sp_call, max_s)
+                } else if let Some(sig) = sig_opt
+                    && sig.is_variadic
+                {
+                    let spec = sig
+                        .fmt_arg_idx
+                        .and_then(|fi| format_spec_count_for_call(ssa, args, fi, index))
+                        .unwrap_or(0);
+                    let total = sig.fixed_arity + spec;
+                    let overflow = total.saturating_sub(abi.arg_regs.len());
+                    (sp_call + abi.shadow_space_bytes as i64, overflow)
+                } else if abi.shadow_space_bytes > 0 {
+                    let overflow = sig_opt
+                        .map(|s| s.fixed_arity.saturating_sub(abi.arg_regs.len()))
+                        .unwrap_or(4);
+                    (sp_call + abi.shadow_space_bytes as i64, overflow)
+                } else {
+                    continue;
+                };
+
+            if max_slots == 0 {
+                continue;
+            }
+            for &prev in bb.stmts[..idx].iter().rev() {
+                if matches!(ssa.values[prev.0 as usize].op, SsaOp::Call { .. }) {
+                    break;
+                }
+                if let SsaOp::Store { addr, .. } = ssa.values[prev.0 as usize].op {
+                    let a = ssa.resolve(addr);
+                    if let SsaOp::StackAddr(off) = ssa.values[a.0 as usize].op
+                        && off >= arg_base
+                        && (off - arg_base) % 8 == 0
+                        && ((off - arg_base) / 8) < max_slots as i64
+                        && !loaded_stack_offs.contains(&off)
+                    {
+                        call_arg_stores.insert(prev);
                     }
                 }
             }
@@ -1215,8 +1873,6 @@ fn promote_stack_slots(ssa: &mut SsaFunc, abi: &AbiProfile) {
     }
 
     let spill_ids: FxHashSet<ValueId> = callee_spill_stores.iter().map(|&(id, _)| id).collect();
-    let spill_offs: FxHashSet<i64> = callee_spill_stores.iter().map(|&(_, off)| off).collect();
-
     for bb in &mut ssa.blocks {
         bb.stmts.retain(|sid| !spill_ids.contains(sid));
     }
@@ -1307,586 +1963,159 @@ fn promote_stack_slots(ssa: &mut SsaFunc, abi: &AbiProfile) {
     }
 }
 
-fn run_simplification_passes(ssa: &mut SsaFunc, _abi: &AbiProfile) {
-    for _ in 0..4 {
-        let mut changed = false;
-        let n_vals = ssa.values.len();
-        for idx in 0..n_vals {
-            let id = ValueId(idx as u32);
-            let op = ssa.values[idx].op.clone();
-            let new_op = match op {
-                SsaOp::BinOp {
-                    kind,
-                    lhs,
-                    rhs,
-                    width: w,
-                } => {
-                    let l = ssa.resolve(lhs);
-                    let r = ssa.resolve(rhs);
-                    simplify_binop(ssa, kind, l, r, w)
-                }
-                SsaOp::UnaryOp {
-                    kind,
-                    val,
-                    width: w,
-                } => {
-                    let v = ssa.resolve(val);
-                    simplify_unop(ssa, kind, v, w)
-                }
-                SsaOp::FlagCond { pred, flags } => {
-                    let f = ssa.resolve(flags);
-                    simplify_flag_cond(ssa, pred, f)
-                }
-                SsaOp::Cmp {
-                    pred,
-                    lhs,
-                    rhs,
-                    width: w,
-                } => {
-                    let l = ssa.resolve(lhs);
-                    let r = ssa.resolve(rhs);
-                    simplify_cmp(ssa, pred, l, r, w)
-                }
-                SsaOp::Select {
-                    cond,
-                    t_val,
-                    f_val,
-                    width: w,
-                } => {
-                    let c = ssa.resolve(cond);
-                    let t = ssa.resolve(t_val);
-                    let f = ssa.resolve(f_val);
-                    if t == f {
-                        Some(SsaOp::Copy(t))
-                    } else if let SsaOp::Const(cv, _) = ssa.values[c.0 as usize].op {
-                        Some(SsaOp::Copy(if cv != 0 { t } else { f }))
-                    } else if c != cond || t != t_val || f != f_val {
-                        Some(SsaOp::Select {
-                            cond: c,
-                            t_val: t,
-                            f_val: f,
-                            width: w,
-                        })
-                    } else {
-                        None
-                    }
-                }
-                SsaOp::Load { addr, width: w } => {
-                    let a = ssa.resolve(addr);
-                    (a != addr).then_some(SsaOp::Load { addr: a, width: w })
-                }
-                SsaOp::Store {
-                    addr,
-                    val,
-                    width: w,
-                } => {
-                    let a = ssa.resolve(addr);
-                    let v = ssa.resolve(val);
-                    (a != addr || v != val).then_some(SsaOp::Store {
-                        addr: a,
-                        val: v,
-                        width: w,
-                    })
-                }
-                SsaOp::Phi { incoming, .. } => {
-                    let mut all_same: Option<ValueId> = None;
-                    let mut trivial = true;
-                    for (_, val) in incoming {
-                        let r = ssa.resolve(val);
-                        if r != id {
-                            match all_same {
-                                None => all_same = Some(r),
-                                Some(prev) if prev == r => {}
-                                Some(_) => trivial = false,
-                            }
-                        }
-                    }
-                    if trivial {
-                        all_same.map(SsaOp::Copy)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-
-            if let Some(op2) = new_op {
-                ssa.values[idx].op = op2;
-                changed = true;
-            }
-        }
-
-        for bb in &mut ssa.blocks {
-            match &mut bb.term {
-                Terminator::Branch { cond, .. } => {
-                    let mut c = *cond;
-                    let mut steps = 0;
-                    while let SsaOp::Copy(inner) = ssa.values[c.0 as usize].op {
-                        if inner == c || steps > 64 {
-                            break;
-                        }
-                        c = inner;
-                        steps += 1;
-                    }
-                    if c != *cond {
-                        *cond = c;
-                        changed = true;
-                    }
-                }
-                Terminator::Ret(Some(rv)) => {
-                    let mut r = *rv;
-                    let mut steps = 0;
-                    while let SsaOp::Copy(inner) = ssa.values[r.0 as usize].op {
-                        if inner == r || steps > 64 {
-                            break;
-                        }
-                        r = inner;
-                        steps += 1;
-                    }
-                    if r != *rv {
-                        *rv = r;
-                        changed = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        for idx in 0..ssa.blocks.len() {
-            if let Terminator::Branch { cond, t_bb, f_bb } = ssa.blocks[idx].term {
-                let c = ssa.resolve(cond);
-                if let SsaOp::Const(v, _) = ssa.values[c.0 as usize].op {
-                    let keep = if v != 0 { t_bb } else { f_bb };
-                    let drop = if v != 0 { f_bb } else { t_bb };
-                    ssa.blocks[idx].term = Terminator::Jump(keep);
-                    ssa.blocks[idx].succs = vec![keep];
-                    if keep != drop {
-                        ssa.blocks[drop.0 as usize]
-                            .preds
-                            .retain(|&p| p.0 as usize != idx);
-                    }
-                    changed = true;
-                }
-            }
-        }
-
-        if !changed {
+fn collect_pre_call_stack_args(
+    ssa: &SsaFunc,
+    stmts: &[ValueId],
+    pos: usize,
+    arg_base: i64,
+    take_n: usize,
+    out_args: &mut Vec<ValueId>,
+    consumed: &mut FxHashSet<ValueId>,
+) {
+    let mut stack_stores: Vec<(i64, ValueId, ValueId)> = Vec::new();
+    for &prev in stmts[..pos].iter().rev() {
+        if matches!(ssa.values[prev.0 as usize].op, SsaOp::Call { .. }) {
             break;
         }
-    }
-}
-
-fn simplify_binop(ssa: &SsaFunc, kind: BinKind, l: ValueId, r: ValueId, w: Width) -> Option<SsaOp> {
-    let lo = &ssa.values[l.0 as usize].op;
-    let ro = &ssa.values[r.0 as usize].op;
-
-    if let (SsaOp::StackAddr(off), SsaOp::Const(c, _)) = (lo, ro) {
-        let delta = match kind {
-            BinKind::Add => Some(*c as i64),
-            BinKind::Sub => Some(-(*c as i64)),
-            _ => None,
-        };
-        if let Some(d) = delta {
-            return Some(SsaOp::StackAddr(off.wrapping_add(d)));
-        }
-    }
-    if let (SsaOp::GlobalAddr(va), SsaOp::Const(c, _)) = (lo, ro)
-        && kind == BinKind::Add
-    {
-        return Some(SsaOp::GlobalAddr(va.wrapping_add(*c)));
-    }
-
-    if let (SsaOp::Const(lv, _), SsaOp::Const(rv, _)) = (lo, ro) {
-        let mask = w.mask();
-        let a = *lv & mask;
-        let b = *rv & mask;
-        let res = match kind {
-            BinKind::Add => Some(a.wrapping_add(b) & mask),
-            BinKind::Sub => Some(a.wrapping_sub(b) & mask),
-            BinKind::Mul => Some(a.wrapping_mul(b) & mask),
-            BinKind::And => Some(a & b),
-            BinKind::Or => Some(a | b),
-            BinKind::Xor => Some(a ^ b),
-            BinKind::Shl => Some(a.wrapping_shl((b & 63) as u32) & mask),
-            BinKind::Lshr => Some(a.wrapping_shr((b & 63) as u32) & mask),
-            _ => None,
-        };
-        if let Some(v) = res {
-            return Some(SsaOp::Const(v, w));
-        }
-    }
-
-    match (kind, ro) {
-        (
-            BinKind::Add
-            | BinKind::Sub
-            | BinKind::Or
-            | BinKind::Xor
-            | BinKind::Shl
-            | BinKind::Lshr
-            | BinKind::Ashr,
-            SsaOp::Const(0, _),
-        ) => return Some(SsaOp::Copy(l)),
-        (BinKind::And, SsaOp::Const(0, _)) | (BinKind::Mul, SsaOp::Const(0, _)) => {
-            return Some(SsaOp::Const(0, w));
-        }
-        (BinKind::Mul, SsaOp::Const(1, _)) => return Some(SsaOp::Copy(l)),
-        _ => {}
-    }
-    match (kind, lo) {
-        (BinKind::Add | BinKind::Or | BinKind::Xor, SsaOp::Const(0, _)) => {
-            return Some(SsaOp::Copy(r));
-        }
-        (BinKind::And | BinKind::Mul, SsaOp::Const(0, _)) => return Some(SsaOp::Const(0, w)),
-        (BinKind::Mul, SsaOp::Const(1, _)) => return Some(SsaOp::Copy(r)),
-        _ => {}
-    }
-    if l == r && matches!(kind, BinKind::Xor | BinKind::Sub) {
-        return Some(SsaOp::Const(0, w));
-    }
-    if l == r && matches!(kind, BinKind::And | BinKind::Or) {
-        return Some(SsaOp::Copy(l));
-    }
-
-    None
-}
-
-fn simplify_unop(ssa: &SsaFunc, kind: UnKind, v: ValueId, w: Width) -> Option<SsaOp> {
-    let inner = &ssa.values[v.0 as usize].op;
-    let inner_w = ssa.values[v.0 as usize].width;
-    match kind {
-        UnKind::Zext | UnKind::Trunc | UnKind::Sext if inner_w == w => Some(SsaOp::Copy(v)),
-        UnKind::Trunc => {
-            if let SsaOp::UnaryOp {
-                kind: UnKind::Zext,
-                val: orig,
-                ..
-            } = inner
+        if let SsaOp::Store { addr, val, .. } = ssa.values[prev.0 as usize].op {
+            let a = ssa.resolve(addr);
+            if let SsaOp::StackAddr(off) = ssa.values[a.0 as usize].op
+                && off >= arg_base
+                && (off - arg_base) % 8 == 0
+                && ((off - arg_base) / 8) < take_n as i64
             {
-                let orig = ssa.resolve(*orig);
-                if ssa.values[orig.0 as usize].width == w {
-                    return Some(SsaOp::Copy(orig));
-                }
+                stack_stores.push((off, ssa.resolve(val), prev));
             }
-            if let SsaOp::Const(c, _) = inner {
-                return Some(SsaOp::Const(*c & w.mask(), w));
-            }
-            None
         }
-        UnKind::Zext => {
-            if let SsaOp::Const(c, ow) = inner {
-                return Some(SsaOp::Const(*c & ow.mask(), w));
-            }
-            None
-        }
-        _ => None,
+    }
+    stack_stores.sort_by_key(|x| x.0);
+    for &(_, v, store_id) in stack_stores.iter().take(take_n) {
+        out_args.push(v);
+        consumed.insert(store_id);
     }
 }
 
-fn simplify_flag_cond(ssa: &mut SsaFunc, pred: CmpPred, flags: ValueId) -> Option<SsaOp> {
-    let fdef = ssa.values[flags.0 as usize].op.clone();
-    match fdef {
-        SsaOp::SetFlags {
-            kind: FlagOpKind::Sub,
-            lhs,
-            rhs,
-            width,
-        } => {
-            let l = ssa.resolve(lhs);
-            let r = ssa.resolve(rhs);
-            Some(SsaOp::Cmp {
-                pred,
-                lhs: l,
-                rhs: r,
-                width,
-            })
-        }
-        SsaOp::SetFlags {
-            kind: FlagOpKind::Add,
-            lhs,
-            rhs,
-            width,
-        } if matches!(pred, CmpPred::Eq | CmpPred::Ne) => {
-            let l = ssa.resolve(lhs);
-            let r = ssa.resolve(rhs);
-            let blk = ssa.values[flags.0 as usize].block;
-            let addr = ssa.values[flags.0 as usize].addr;
-            let sum_v = ssa.new_value(
-                blk,
-                addr,
-                width,
-                SsaOp::BinOp {
-                    kind: BinKind::Add,
-                    lhs: l,
-                    rhs: r,
-                    width,
-                },
-            );
-            let zero = ssa.new_value(blk, addr, width, SsaOp::Const(0, width));
-            Some(SsaOp::Cmp {
-                pred,
-                lhs: sum_v,
-                rhs: zero,
-                width,
-            })
-        }
-        SsaOp::SetFlags {
-            kind: FlagOpKind::And,
-            lhs,
-            rhs,
-            width,
-        } => {
-            let l = ssa.resolve(lhs);
-            let r = ssa.resolve(rhs);
-            let zero = ssa.new_value(
-                ssa.values[flags.0 as usize].block,
-                ssa.values[flags.0 as usize].addr,
-                width,
-                SsaOp::Const(0, width),
-            );
-            if l == r {
-                let mapped = match pred {
-                    CmpPred::Eq => Some(CmpPred::Eq),
-                    CmpPred::Ne => Some(CmpPred::Ne),
-                    CmpPred::Slt => Some(CmpPred::Slt),
-                    CmpPred::Sge => Some(CmpPred::Sge),
-                    CmpPred::Sle => Some(CmpPred::Sle),
-                    CmpPred::Sgt => Some(CmpPred::Sgt),
-                    _ => None,
-                };
-                if let Some(mp) = mapped {
-                    return Some(SsaOp::Cmp {
-                        pred: mp,
-                        lhs: l,
-                        rhs: zero,
-                        width,
-                    });
-                }
-            }
-            if matches!(pred, CmpPred::Eq | CmpPred::Ne) {
-                let and_v = ssa.new_value(
-                    ssa.values[flags.0 as usize].block,
-                    ssa.values[flags.0 as usize].addr,
-                    width,
-                    SsaOp::BinOp {
-                        kind: BinKind::And,
-                        lhs: l,
-                        rhs: r,
-                        width,
-                    },
-                );
-                return Some(SsaOp::Cmp {
-                    pred,
-                    lhs: and_v,
-                    rhs: zero,
-                    width,
-                });
-            }
-            None
-        }
-        SsaOp::SetFlags {
-            kind: FlagOpKind::BitTest,
-            lhs,
-            rhs,
-            width,
-        } => {
-            let l = ssa.resolve(lhs);
-            let r = ssa.resolve(rhs);
-            if let SsaOp::Const(bit, _) = ssa.values[r.0 as usize].op {
-                let blk = ssa.values[flags.0 as usize].block;
-                let addr = ssa.values[flags.0 as usize].addr;
-                let zero = ssa.new_value(blk, addr, width, SsaOp::Const(0, width));
-                if (width == Width::B32 && bit == 31) || (width == Width::B64 && bit == 63) {
-                    let mp = if pred == CmpPred::Ne {
-                        CmpPred::Slt
-                    } else {
-                        CmpPred::Sge
-                    };
-                    return Some(SsaOp::Cmp {
-                        pred: mp,
-                        lhs: l,
-                        rhs: zero,
-                        width,
-                    });
-                }
-                let mask_v = ssa.new_value(blk, addr, width, SsaOp::Const(1u64 << bit, width));
-                let and_v = ssa.new_value(
-                    blk,
-                    addr,
-                    width,
-                    SsaOp::BinOp {
-                        kind: BinKind::And,
-                        lhs: l,
-                        rhs: mask_v,
-                        width,
-                    },
-                );
-                return Some(SsaOp::Cmp {
-                    pred,
-                    lhs: and_v,
-                    rhs: zero,
-                    width,
-                });
-            }
-            None
-        }
-        _ => None,
-    }
-}
+fn recover_calls_and_abi(
+    ssa: &mut SsaFunc,
+    abi: &AbiProfile,
+    index: &BinaryIndex,
+    call_sp_offsets: &FxHashMap<ValueId, i64>,
+    noreturn_vas: &FxHashSet<u64>,
+) {
+    let mut callee_cache: FxHashMap<u64, Option<CalleeSummary>> = FxHashMap::default();
+    let mut void_calls: FxHashSet<ValueId> = FxHashSet::default();
 
-fn simplify_cmp(ssa: &SsaFunc, pred: CmpPred, l: ValueId, r: ValueId, w: Width) -> Option<SsaOp> {
-    if let (SsaOp::Const(lv, _), SsaOp::Const(rv, _)) =
-        (&ssa.values[l.0 as usize].op, &ssa.values[r.0 as usize].op)
-    {
-        let mask = w.mask();
-        let ua = *lv & mask;
-        let ub = *rv & mask;
-        let sa = sign_extend_u64(ua, w.bits());
-        let sb = sign_extend_u64(ub, w.bits());
-        let res = match pred {
-            CmpPred::Eq => ua == ub,
-            CmpPred::Ne => ua != ub,
-            CmpPred::Ult => ua < ub,
-            CmpPred::Ule => ua <= ub,
-            CmpPred::Ugt => ua > ub,
-            CmpPred::Uge => ua >= ub,
-            CmpPred::Slt => sa < sb,
-            CmpPred::Sle => sa <= sb,
-            CmpPred::Sgt => sa > sb,
-            CmpPred::Sge => sa >= sb,
-        };
-        return Some(SsaOp::Const(u64::from(res), Width::B8));
-    }
-    if let (
-        SsaOp::Select {
-            cond, t_val, f_val, ..
-        },
-        SsaOp::Const(0, _),
-    ) = (&ssa.values[l.0 as usize].op, &ssa.values[r.0 as usize].op)
-    {
-        let t = ssa.resolve(*t_val);
-        let f = ssa.resolve(*f_val);
-        let c = ssa.resolve(*cond);
-        if matches!(ssa.values[t.0 as usize].op, SsaOp::Const(1, _))
-            && matches!(ssa.values[f.0 as usize].op, SsaOp::Const(0, _))
-        {
-            if pred == CmpPred::Ne {
-                return Some(SsaOp::Copy(c));
-            } else if pred == CmpPred::Eq
-                && let SsaOp::Cmp {
-                    pred: cp,
-                    lhs,
-                    rhs,
-                    width: cw,
-                } = ssa.values[c.0 as usize].op
-            {
-                return Some(SsaOp::Cmp {
-                    pred: cp.invert(),
-                    lhs,
-                    rhs,
-                    width: cw,
-                });
-            }
-        }
-    }
-    None
-}
-
-fn sign_extend_u64(v: u64, bits: u32) -> i64 {
-    if bits >= 64 {
-        v as i64
-    } else {
-        let shift = 64 - bits;
-        ((v << shift) as i64) >> shift
-    }
-}
-
-fn recover_calls_and_abi(ssa: &mut SsaFunc, abi: &AbiProfile, index: &BinaryIndex) {
     for bb_idx in 0..ssa.blocks.len() {
         let stmts = ssa.blocks[bb_idx].stmts.clone();
+        let mut consumed_store_ids = FxHashSet::default();
+
         for (pos, &sid) in stmts.iter().enumerate() {
             let SsaOp::Call { target, args, .. } = ssa.values[sid.0 as usize].op.clone() else {
                 continue;
             };
-            let cname = match &target {
-                CallTarget::Named(n) => n.strip_prefix('_').unwrap_or(n).to_string(),
-                CallTarget::Direct(va) => index
-                    .resolve_symbol(*va)
-                    .map(|s| s.strip_prefix('_').unwrap_or(&s).to_string())
-                    .unwrap_or_default(),
-                CallTarget::Indirect => String::new(),
-            };
-
+            let cname = resolved_call_name(&target, index);
+            let sp_call = call_sp_offsets.get(&sid).copied();
             let mut recovered_args = Vec::new();
-            if cname == "printf" || cname.ends_with("!printf") {
-                if let Some(&fmt_id) = args.first() {
-                    let fmt_resolved = ssa.resolve(fmt_id);
-                    recovered_args.push(fmt_resolved);
-                    let mut fmt_spec_count = 0usize;
-                    let fmt_va = match ssa.values[fmt_resolved.0 as usize].op {
-                        SsaOp::GlobalAddr(va) => Some(va),
-                        SsaOp::Const(va, _) if va > 0x1000 => Some(va),
-                        _ => None,
-                    };
-                    if let Some(va) = fmt_va
-                        && let Some(s) = index.read_cstring_at_va(va)
-                    {
-                        fmt_spec_count = count_printf_specifiers(&s);
+            let mut returns_value = true;
+
+            if let Some(sig) = lookup_stdlib_sig(&cname) {
+                returns_value =
+                    sig.ret_type != crate::abi::StdlibTypeHint::Void && !sig.is_noreturn;
+                if sig.is_variadic {
+                    for &arg in args.iter().take(sig.fixed_arity) {
+                        recovered_args.push(ssa.resolve(arg));
                     }
+                    let fmt_spec_count = sig
+                        .fmt_arg_idx
+                        .and_then(|fi| format_spec_count_for_call(ssa, &args, fi, index));
                     if abi.variadic_on_stack {
-                        let mut stack_stores: Vec<(i64, ValueId, ValueId)> = Vec::new();
-                        for &prev in stmts[..pos].iter().rev() {
-                            if matches!(ssa.values[prev.0 as usize].op, SsaOp::Call { .. }) {
-                                break;
-                            }
-                            if let SsaOp::Store { addr, val, .. } = ssa.values[prev.0 as usize].op {
-                                let a = ssa.resolve(addr);
-                                if let SsaOp::StackAddr(off) = ssa.values[a.0 as usize].op {
-                                    stack_stores.push((off, ssa.resolve(val), prev));
-                                }
-                            }
+                        let take_n = fmt_spec_count.unwrap_or(4);
+                        if let Some(base) = sp_call {
+                            collect_pre_call_stack_args(
+                                ssa,
+                                &stmts,
+                                pos,
+                                base,
+                                take_n,
+                                &mut recovered_args,
+                                &mut consumed_store_ids,
+                            );
                         }
-                        stack_stores.sort_by_key(|x| x.0);
-                        let take_n = if fmt_spec_count > 0 {
-                            fmt_spec_count.min(stack_stores.len())
-                        } else {
-                            stack_stores.len().min(4)
-                        };
-                        let mut consumed_store_ids = FxHashSet::default();
-                        for &(_, v, store_id) in stack_stores.iter().take(take_n) {
-                            recovered_args.push(v);
-                            consumed_store_ids.insert(store_id);
-                        }
-                        if !consumed_store_ids.is_empty() {
-                            ssa.blocks[bb_idx]
-                                .stmts
-                                .retain(|id| !consumed_store_ids.contains(id));
-                        }
-                    } else {
-                        for &arg in args.iter().skip(1).take(fmt_spec_count) {
+                    } else if let Some(spec) = fmt_spec_count {
+                        let reg_extra = abi.arg_regs.len().saturating_sub(sig.fixed_arity);
+                        let from_regs = spec.min(reg_extra);
+                        for &arg in args.iter().skip(sig.fixed_arity).take(from_regs) {
                             recovered_args.push(ssa.resolve(arg));
                         }
+                        let on_stack = spec.saturating_sub(reg_extra);
+                        if on_stack > 0
+                            && let Some(sp) = sp_call
+                        {
+                            collect_pre_call_stack_args(
+                                ssa,
+                                &stmts,
+                                pos,
+                                sp + abi.shadow_space_bytes as i64,
+                                on_stack,
+                                &mut recovered_args,
+                                &mut consumed_store_ids,
+                            );
+                        }
+                    }
+                } else {
+                    let from_regs = sig.fixed_arity.min(abi.arg_regs.len());
+                    for &arg in args.iter().take(from_regs) {
+                        recovered_args.push(ssa.resolve(arg));
+                    }
+                    let on_stack = sig.fixed_arity.saturating_sub(abi.arg_regs.len());
+                    if on_stack > 0
+                        && let Some(sp) = sp_call
+                    {
+                        collect_pre_call_stack_args(
+                            ssa,
+                            &stmts,
+                            pos,
+                            sp + abi.shadow_space_bytes as i64,
+                            on_stack,
+                            &mut recovered_args,
+                            &mut consumed_store_ids,
+                        );
                     }
                 }
-            } else if cname == "classify_signed_unsigned" || cname == "sum_array" {
-                for a in args.iter().take(2) {
-                    recovered_args.push(ssa.resolve(*a));
+            } else if let CallTarget::Direct(va) = target
+                && let Some(summary) = callee_cache
+                    .entry(va)
+                    .or_insert_with(|| callgraph::summarize_callee(index, va, abi, noreturn_vas))
+                    .clone()
+            {
+                returns_value = summary.returns_value;
+                let from_regs = summary.arg_count.min(abi.arg_regs.len());
+                for &arg in args.iter().take(from_regs) {
+                    recovered_args.push(ssa.resolve(arg));
                 }
-            } else if matches!(
-                cname.as_str(),
-                "count_steps" | "local_array_and_call" | "alloc_helper" | "malloc" | "free"
-            ) {
-                if let Some(&a0) = args.first() {
-                    recovered_args.push(ssa.resolve(a0));
+                let on_stack = summary.arg_count.saturating_sub(abi.arg_regs.len());
+                if on_stack > 0
+                    && let Some(sp) = sp_call
+                {
+                    collect_pre_call_stack_args(
+                        ssa,
+                        &stmts,
+                        pos,
+                        sp + abi.shadow_space_bytes as i64,
+                        on_stack,
+                        &mut recovered_args,
+                        &mut consumed_store_ids,
+                    );
                 }
             } else {
+                // Caller-side register-def fallback for unknown external / indirect calls.
                 for (i, &a) in args.iter().enumerate() {
                     let r = ssa.resolve(a);
                     let is_passthrough = matches!(
                         ssa.values[r.0 as usize].op,
                         SsaOp::Undef | SsaOp::InitialSaved(_)
                     ) || matches!(ssa.values[r.0 as usize].op, SsaOp::Param(p) if p as usize == i && i > 0);
-                    if is_passthrough && i >= 2 {
+                    if is_passthrough && i >= 1 {
                         break;
                     }
                     recovered_args.push(r);
@@ -1905,13 +2134,24 @@ fn recover_calls_and_abi(ssa: &mut SsaFunc, abi: &AbiProfile, index: &BinaryInde
                 }
             }
 
+            if !returns_value {
+                void_calls.insert(sid);
+            }
             if let SsaOp::Call {
                 args: ref mut old_args,
+                ret_width: ref mut rw,
                 ..
             } = ssa.values[sid.0 as usize].op
             {
                 *old_args = recovered_args;
+                *rw = returns_value.then_some(Width::B64);
             }
+        }
+
+        if !consumed_store_ids.is_empty() {
+            ssa.blocks[bb_idx]
+                .stmts
+                .retain(|id| !consumed_store_ids.contains(id));
         }
     }
 
@@ -1919,10 +2159,12 @@ fn recover_calls_and_abi(ssa: &mut SsaFunc, abi: &AbiProfile, index: &BinaryInde
     for bb in &ssa.blocks {
         if let Terminator::Ret(Some(rv)) = bb.term {
             let r = ssa.resolve(rv);
-            if !matches!(
-                ssa.values[r.0 as usize].op,
-                SsaOp::Undef | SsaOp::InitialSaved(_)
-            ) {
+            if !void_calls.contains(&r)
+                && !matches!(
+                    ssa.values[r.0 as usize].op,
+                    SsaOp::Undef | SsaOp::InitialSaved(_)
+                )
+            {
                 ret_is_defined = true;
             }
         }
@@ -1964,8 +2206,17 @@ fn count_printf_specifiers(fmt: &str) -> usize {
                         | b'f'
                         | b'g'
                         | b'e'
+                        | b'F'
+                        | b'G'
+                        | b'E'
+                        | b'a'
+                        | b'A'
+                        | b'n'
                 )
             {
+                if bytes[i] == b'*' {
+                    count += 1;
+                }
                 i += 1;
             }
             if i < bytes.len() {
@@ -1992,15 +2243,21 @@ fn mark_live_values(ssa: &mut SsaFunc) {
                 _ => {}
             }
         }
-        match bb.term {
+        match &bb.term {
             Terminator::Branch { cond, .. } => {
-                let c = ssa.resolve(cond);
+                let c = ssa.resolve(*cond);
                 if live.insert(c) {
                     wl.push_back(c);
                 }
             }
-            Terminator::Ret(Some(rv)) => {
-                let r = ssa.resolve(rv);
+            Terminator::Switch { val, .. } => {
+                let v = ssa.resolve(*val);
+                if live.insert(v) {
+                    wl.push_back(v);
+                }
+            }
+            Terminator::Ret(Some(rv)) if ssa.has_return_value => {
+                let r = ssa.resolve(*rv);
                 if live.insert(r) {
                     wl.push_back(r);
                 }
@@ -2019,11 +2276,39 @@ fn mark_live_values(ssa: &mut SsaFunc) {
         match ssa.values[vid.0 as usize].op.clone() {
             SsaOp::BinOp { lhs, rhs, .. }
             | SsaOp::Cmp { lhs, rhs, .. }
-            | SsaOp::SetFlags { lhs, rhs, .. } => {
+            | SsaOp::VecBinOp { lhs, rhs, .. }
+            | SsaOp::VecUzp1 { lhs, rhs, .. } => {
                 push_dep(lhs);
                 push_dep(rhs);
             }
-            SsaOp::UnaryOp { val, .. } | SsaOp::Load { addr: val, .. } | SsaOp::Copy(val) => {
+            SsaOp::SetFlags { lhs, rhs, res, .. } => {
+                push_dep(lhs);
+                push_dep(rhs);
+                if let Some(rv) = res {
+                    push_dep(rv);
+                }
+            }
+            SsaOp::Ccmp {
+                prev_flags,
+                lhs,
+                rhs,
+                ..
+            } => {
+                push_dep(prev_flags);
+                push_dep(lhs);
+                push_dep(rhs);
+            }
+            SsaOp::UnaryOp { val, .. }
+            | SsaOp::BitSlice { val, .. }
+            | SsaOp::VecSplat { val, .. }
+            | SsaOp::VecReduceAdd { vec: val, .. }
+            | SsaOp::VecExtractLane { vec: val, .. }
+            | SsaOp::Load { addr: val, .. }
+            | SsaOp::Copy(val) => {
+                push_dep(val);
+            }
+            SsaOp::BitInsert { base, val, .. } | SsaOp::VecInsertLane { vec: base, val, .. } => {
+                push_dep(base);
                 push_dep(val);
             }
             SsaOp::FlagCond { flags, .. } => push_dep(flags),
@@ -2051,6 +2336,7 @@ fn mark_live_values(ssa: &mut SsaFunc) {
             SsaOp::Param(_)
             | SsaOp::InitialSaved(_)
             | SsaOp::Const(_, _)
+            | SsaOp::Const128 { .. }
             | SsaOp::StackAddr(_)
             | SsaOp::GlobalAddr(_)
             | SsaOp::Intrinsic(_)
