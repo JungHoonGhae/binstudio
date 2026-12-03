@@ -1,0 +1,8 @@
+/target
+*.o
+*.out
+*.bin
+*.elf
+*.exe
+*.dll
+*.dylib
