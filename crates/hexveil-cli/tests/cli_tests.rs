@@ -1,7 +1,14 @@
+use std::collections::HashSet;
+use std::io::Write as _;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
 
-use serde_json::Value;
+use hexveil_db::HexDb;
+use hexveil_loader::{BinaryIndex, LoadOptions};
+use hexveil_mcp::session::{SessionInfo, current_unix_ms, write_session_file};
+use hexveil_mcp::start_streamable_http_server;
+use serde_json::{Value, json};
 
 fn compile_cli_fixture(dir: &std::path::Path) -> PathBuf {
     let c_path = dir.join("cli_fixture.c");
@@ -9,6 +16,8 @@ fn compile_cli_fixture(dir: &std::path::Path) -> PathBuf {
 
     let src = r#"
 #include <stdio.h>
+
+static const char *REGEX_TAG = "token-9876-prod";
 
 __attribute__((noinline))
 int sum_and_branch(int a, int b) {
@@ -26,7 +35,7 @@ const char *banner_msg(void) {
 int main(int argc, char **argv) {
     const char *msg = banner_msg();
     int v = sum_and_branch(argc, 3);
-    printf("%s %d\n", msg, v);
+    printf("%s %s %d\n", msg, REGEX_TAG, v);
     return v & 1;
 }
 "#;
@@ -52,12 +61,35 @@ int main(int argc, char **argv) {
     bin_path
 }
 
-fn run_hexveil_json(args: &[&str]) -> Value {
+fn compile_other_binary(dir: &std::path::Path) -> PathBuf {
+    let c_path = dir.join("other_fixture.c");
+    let bin_path = dir.join("other_fixture.bin");
+    std::fs::write(&c_path, "int main(void) { return 77; }\n").expect("write other fixture");
+    let compiler = ["clang", "cc"]
+        .into_iter()
+        .find(|cc| Command::new(cc).arg("--version").output().is_ok())
+        .expect("clang or cc available");
+    let output = Command::new(compiler)
+        .args(["-O0"])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("compile other fixture");
+    assert!(output.status.success());
+    bin_path
+}
+
+fn run_hexveil_raw(args: &[&str]) -> Output {
     let bin = env!("CARGO_BIN_EXE_hexveil");
-    let out = Command::new(bin)
+    Command::new(bin)
         .args(args)
         .output()
-        .unwrap_or_else(|e| panic!("failed to run hexveil {:?}: {e}", args));
+        .unwrap_or_else(|e| panic!("failed to run hexveil {:?}: {e}", args))
+}
+
+fn run_hexveil_json(args: &[&str]) -> Value {
+    let out = run_hexveil_raw(args);
     assert!(
         out.status.success(),
         "hexveil {:?} failed (stderr: {})",
@@ -117,4 +149,585 @@ fn test_cli_vertical_slice_all_subcommands() {
     let bench = run_hexveil_json(&["bench-load", bin_str, "--runs", "2", "--no-mmap", "--json"]);
     assert_eq!(bench["runs"].as_u64(), Some(2));
     assert_eq!(bench["samples"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn test_cli_14_tool_parity_overlay_wal_rebase_compact_and_export() {
+    let outer = tempfile::tempdir().expect("tempdir");
+    let workspace_root = outer.path().join("workspace");
+    let outside_dir = outer.path().join("outside");
+    std::fs::create_dir_all(&workspace_root).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let bin_path = compile_cli_fixture(&workspace_root);
+    let other_bin = compile_other_binary(&outside_dir);
+    let wal_path = workspace_root.join("project.hxv");
+
+    let bin_str = bin_path.to_str().unwrap();
+    let other_str = other_bin.to_str().unwrap();
+    let wal_str = wal_path.to_str().unwrap();
+    let ws_str = workspace_root.to_str().unwrap();
+
+    // 1. info with --project + funcs --sort xrefs + regex strings + callgraph
+    let info = run_hexveil_json(&["--project", wal_str, "--json", "info", bin_str]);
+    assert_eq!(info["overlay_revision"], 0);
+    assert!(info["binary_sha256"].as_str().unwrap().len() == 64);
+
+    let funcs_xref = run_hexveil_json(&[
+        "--project",
+        wal_str,
+        "--json",
+        "funcs",
+        bin_str,
+        "--sort",
+        "xrefs",
+    ]);
+    assert!(funcs_xref["returned_count"].as_u64().unwrap() >= 3);
+
+    let regex_strings = run_hexveil_json(&[
+        "--json",
+        "strings",
+        bin_str,
+        "-q",
+        r"token-[0-9]{4}-prod",
+        "--regex",
+    ]);
+    assert_eq!(regex_strings["returned_count"], 1);
+
+    let cg = run_hexveil_json(&[
+        "--project",
+        wal_str,
+        "--json",
+        "callgraph",
+        bin_str,
+        "main",
+        "--depth",
+        "2",
+        "--direction",
+        "callees",
+    ]);
+    let cg_names: Vec<&str> = cg["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["name"].as_str())
+        .collect();
+    assert!(
+        cg_names
+            .iter()
+            .any(|n| n.trim_start_matches('_') == "sum_and_branch")
+            && cg_names
+                .iter()
+                .any(|n| n.trim_start_matches('_') == "banner_msg"),
+        "cg_names: {cg_names:?}"
+    );
+
+    // 2. Overlay mutations: rename-fn, rename-var, retype-var, Korean comment, apply plan + rollback
+    let rn = run_hexveil_json(&[
+        "--project",
+        wal_str,
+        "--json",
+        "overlay",
+        "rename-fn",
+        bin_str,
+        "sum_and_branch",
+        "verified_branch_calc",
+    ]);
+    assert_eq!(rn["revision"], 1);
+
+    let pre_dec = run_hexveil_json(&[
+        "--project",
+        wal_str,
+        "--json",
+        "decompile",
+        bin_str,
+        "verified_branch_calc",
+    ]);
+    let var_id = pre_dec["vars"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|v| v["id"].as_str())
+        .unwrap_or("arg0")
+        .to_string();
+
+    let rv = run_hexveil_json(&[
+        "--project",
+        wal_str,
+        "--json",
+        "overlay",
+        "rename-var",
+        bin_str,
+        "verified_branch_calc",
+        &var_id,
+        "threshold_arg",
+    ]);
+    assert_eq!(rv["revision"], 2);
+
+    let rt = run_hexveil_json(&[
+        "--project",
+        wal_str,
+        "--json",
+        "overlay",
+        "retype-var",
+        bin_str,
+        "verified_branch_calc",
+        &var_id,
+        "uint32_t",
+    ]);
+    assert_eq!(rt["revision"], 3);
+    assert_eq!(rt["parsed_type"], "uint32_t");
+
+    let korean_cmt = "한글 CLI 주석 테스트";
+    let cm = run_hexveil_json(&[
+        "--project",
+        wal_str,
+        "--json",
+        "overlay",
+        "comment",
+        bin_str,
+        "verified_branch_calc",
+        korean_cmt,
+        "--kind",
+        "plate",
+    ]);
+    assert_eq!(cm["revision"], 4);
+
+    // Valid atomic plan file
+    let valid_plan_path = workspace_root.join("valid_plan.json");
+    std::fs::write(
+        &valid_plan_path,
+        json!({
+            "operations": [
+                { "op": "rename_function", "rva": "banner_msg", "new_name": "emit_banner" },
+                { "op": "set_bookmark", "rva": "emit_banner", "label": "banner_entry" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let applied = run_hexveil_json(&[
+        "--project",
+        wal_str,
+        "--json",
+        "overlay",
+        "apply",
+        bin_str,
+        valid_plan_path.to_str().unwrap(),
+    ]);
+    assert_eq!(applied["revision"], 5);
+    assert_eq!(applied["applied_count"], 2);
+
+    // Invalid atomic plan must fail non-zero and leave revision at 5
+    let bad_plan_path = workspace_root.join("bad_plan.json");
+    std::fs::write(
+        &bad_plan_path,
+        json!([
+            { "op": "rename_function", "rva": "emit_banner", "new_name": "should_rollback" },
+            { "op": "rename_function", "rva": "0xdeadbeef", "new_name": "bad" }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let bad_out = run_hexveil_raw(&[
+        "--project",
+        wal_str,
+        "--json",
+        "overlay",
+        "apply",
+        bin_str,
+        bad_plan_path.to_str().unwrap(),
+    ]);
+    assert!(!bad_out.status.success(), "bad plan must fail non-zero");
+
+    let status = run_hexveil_json(&[
+        "--project",
+        wal_str,
+        "--json",
+        "overlay",
+        "status",
+        bin_str,
+        "--since-rev",
+        "0",
+    ]);
+    assert_eq!(status["revision"], 5);
+    assert_eq!(status["renamed_functions"], 2);
+
+    // 3. Disasm cursor_rva pagination + Decompile line pagination
+    let ds1 = run_hexveil_json(&[
+        "--project",
+        wal_str,
+        "--json",
+        "disasm",
+        bin_str,
+        "verified_branch_calc",
+        "-n",
+        "2",
+    ]);
+    assert_eq!(ds1["returned_count"], 2);
+    assert_eq!(ds1["truncated"], true);
+    let ds_cursor = ds1["next_cursor"].as_str().unwrap().to_string();
+    let ds2 = run_hexveil_json(&[
+        "--project",
+        wal_str,
+        "--json",
+        "disasm",
+        bin_str,
+        "verified_branch_calc",
+        "-n",
+        "2",
+        "--cursor-rva",
+        &ds_cursor,
+    ]);
+    assert_ne!(ds1["instructions"][0]["rva"], ds2["instructions"][0]["rva"]);
+
+    let dec_page = run_hexveil_json(&[
+        "--project",
+        wal_str,
+        "--json",
+        "decompile",
+        bin_str,
+        "verified_branch_calc",
+        "--line-start",
+        "0",
+        "--max-lines",
+        "2",
+    ]);
+    assert_eq!(dec_page["returned_count"], 2);
+    assert_eq!(dec_page["next_cursor"], "line:2");
+
+    let dec_full = run_hexveil_json(&[
+        "--project",
+        wal_str,
+        "--json",
+        "decompile",
+        bin_str,
+        "verified_branch_calc",
+    ]);
+    let full_c = dec_full["c_code"].as_str().unwrap();
+    assert!(full_c.contains(korean_cmt), "full_c:\n{full_c}");
+    assert!(
+        full_c.contains("uint32_t threshold_arg") || full_c.contains("threshold_arg"),
+        "full_c:\n{full_c}"
+    );
+
+    // 4. Compact WAL
+    let compacted = run_hexveil_json(&["--project", wal_str, "--json", "compact", bin_str]);
+    assert!(compacted["previous_lines"].as_u64().unwrap() > 2);
+    assert_eq!(compacted["compacted_lines"], 2);
+    assert_eq!(compacted["revision"], 5);
+
+    // 5. SHA-256 mismatch guard & --force-rebase
+    let mismatch = run_hexveil_raw(&["--project", wal_str, "--json", "info", other_str]);
+    assert!(!mismatch.status.success(), "SHA-256 mismatch must fail");
+
+    let rebased = run_hexveil_json(&[
+        "--project",
+        wal_str,
+        "--force-rebase",
+        "--json",
+        "info",
+        other_str,
+    ]);
+    assert_eq!(rebased["overlay_revision"], 5);
+
+    // 6. export-c with workspace-root + symlink escape rejection
+    let export_dir = workspace_root.join("exported_c");
+    let exported = run_hexveil_json(&[
+        "--project",
+        wal_str,
+        "--json",
+        "export-c",
+        bin_str,
+        "-o",
+        export_dir.to_str().unwrap(),
+        "--workspace-root",
+        ws_str,
+        "--filter-rva",
+        "verified_branch_calc",
+    ]);
+    assert_eq!(exported["exported_count"], 1);
+    assert!(export_dir.join("hexveil_types.h").exists());
+    assert!(export_dir.join("manifest.json").exists());
+    let exported_c = exported["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .find(|p| p.ends_with(".c"))
+        .unwrap();
+    let exported_body = std::fs::read_to_string(exported_c).unwrap();
+    assert!(exported_body.contains(korean_cmt));
+
+    #[cfg(unix)]
+    {
+        let escape_link = workspace_root.join("escape_out");
+        std::os::unix::fs::symlink(&outside_dir, &escape_link).unwrap();
+        let esc_res = run_hexveil_raw(&[
+            "--project",
+            wal_str,
+            "--json",
+            "export-c",
+            bin_str,
+            "-o",
+            escape_link.join("sub").to_str().unwrap(),
+            "--workspace-root",
+            ws_str,
+        ]);
+        assert!(
+            !esc_res.status.success(),
+            "symlink escape export-c must fail"
+        );
+    }
+}
+
+#[test]
+fn test_cli_mcp_stdio_subprocess_exposes_14_tools() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin_path = compile_cli_fixture(dir.path());
+    let bin_str = bin_path.to_str().unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_hexveil");
+    let mut child = Command::new(exe)
+        .args(["mcp", bin_str, "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hexveil mcp --stdio");
+
+    let reqs = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "cli-stdio-test", "version": "0.1.0" }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "get_callgraph",
+                "arguments": { "root": "main", "depth": 2, "direction": "callees" }
+            }
+        }),
+    ];
+
+    {
+        let mut stdin = child.stdin.take().expect("child stdin");
+        for req in &reqs {
+            writeln!(stdin, "{}", req).unwrap();
+        }
+        stdin.flush().unwrap();
+    }
+
+    let output = child.wait_with_output().expect("wait child");
+    assert!(
+        output.status.success(),
+        "hexveil mcp --stdio failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout_str = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let lines: Vec<Value> = stdout_str
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str(l)
+                .unwrap_or_else(|e| panic!("non-JSON-RPC line on stdout ({e}): {l}"))
+        })
+        .collect();
+
+    assert_eq!(
+        lines.len(),
+        3,
+        "expected 3 JSON-RPC responses, got: {lines:?}"
+    );
+    let tool_names: HashSet<&str> = lines[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(tool_names.len(), 14);
+    assert!(tool_names.contains("open_binary"));
+    assert!(tool_names.contains("export_c_project"));
+
+    let cg_text = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
+    let cg_val: Value = serde_json::from_str(cg_text).unwrap();
+    assert!(cg_val["nodes"].as_array().unwrap().len() >= 2);
+}
+
+#[test]
+fn test_cli_live_session_attach_and_mcp_bridge() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin_path = compile_cli_fixture(dir.path());
+    let base =
+        Arc::new(BinaryIndex::open(&bin_path, &LoadOptions::default()).expect("index fixture"));
+    let db = Arc::new(HexDb::new(base.clone()));
+    let token = "hexveil-cli-live-session-token-abcdef0123456789abcdef0123456789";
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let sessions_dir = dir.path().join("sessions");
+
+    rt.block_on(async {
+        let handle = start_streamable_http_server(db.clone(), token)
+            .await
+            .expect("start Streamable HTTP server");
+        let live_pid = std::process::id();
+        let info = SessionInfo {
+            pid: live_pid,
+            binary_path: bin_path.to_string_lossy().into_owned(),
+            binary_sha256: base.sha256_hex(),
+            mcp_url: handle.endpoint_url.clone(),
+            bearer_token: token.to_string(),
+            started_at_unix_ms: current_unix_ms(),
+        };
+        write_session_file(&sessions_dir, &info).unwrap();
+
+        // Poisoned non-loopback session file must be rejected by attach --pid.
+        std::fs::write(
+            sessions_dir.join("88888.json"),
+            json!({
+                "pid": 88888,
+                "binary_path": "/tmp/x",
+                "binary_sha256": "abc",
+                "mcp_url": "http://evil.example:9000/mcp",
+                "bearer_token": "tok"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let sess_str = sessions_dir.to_string_lossy().into_owned();
+        let pid_str = live_pid.to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let poisoned = run_hexveil_raw(&[
+                "attach",
+                "--pid",
+                "88888",
+                "--sessions-dir",
+                &sess_str,
+                "--json",
+            ]);
+            assert!(
+                !poisoned.status.success(),
+                "evil non-loopback session must fail"
+            );
+
+            let attached = run_hexveil_json(&[
+                "attach",
+                "--pid",
+                &pid_str,
+                "--sessions-dir",
+                &sess_str,
+                "--json",
+            ]);
+            assert_eq!(attached["pid"], live_pid);
+            assert_eq!(attached["status"]["revision"], 0);
+
+            let mutated = run_hexveil_json(&[
+                "attach",
+                "--pid",
+                &pid_str,
+                "--sessions-dir",
+                &sess_str,
+                "--tool",
+                "rename_function",
+                "--args",
+                r#"{"rva":"sum_and_branch","new_name":"attached_rename"}"#,
+                "--json",
+            ]);
+            assert_eq!(mutated["is_error"], false);
+            assert_eq!(mutated["result"]["revision"], 1);
+
+            // Spawn `hexveil mcp-bridge --latest` and relay JSON-RPC requests.
+            let exe = env!("CARGO_BIN_EXE_hexveil");
+            let mut bridge = Command::new(exe)
+                .args(["mcp-bridge", "--latest", "--sessions-dir", &sess_str])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn hexveil mcp-bridge");
+
+            {
+                let mut stdin = bridge.stdin.take().unwrap();
+                writeln!(
+                    stdin,
+                    "{}",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": {},
+                            "clientInfo": { "name": "bridge-cli-test", "version": "0.1.0" }
+                        }
+                    })
+                )
+                .unwrap();
+                writeln!(
+                    stdin,
+                    "{}",
+                    json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+                )
+                .unwrap();
+                writeln!(
+                    stdin,
+                    "{}",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": { "name": "get_overlay_status", "arguments": {} }
+                    })
+                )
+                .unwrap();
+                stdin.flush().unwrap();
+            }
+
+            let out = bridge.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "mcp-bridge failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let lines: Vec<Value> = String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert_eq!(lines.len(), 2);
+            let st_txt = lines[1]["result"]["content"][0]["text"].as_str().unwrap();
+            let st_val: Value = serde_json::from_str(st_txt).unwrap();
+            assert_eq!(st_val["revision"], 1);
+        })
+        .await
+        .expect("blocking CLI tests finished");
+
+        assert!(
+            db.overlay()
+                .resolve_target(&base, "attached_rename")
+                .is_some()
+        );
+        handle.shutdown().await.expect("shutdown HTTP server");
+    });
 }
