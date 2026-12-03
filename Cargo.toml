@@ -22,13 +22,13 @@ repository = "https://github.com/JungHoonGhae/hexveil"
 
 [workspace.dependencies]
 # Internal workspace crates
-hexveil-loader = { path = "crates/hexveil-loader" }
-hexveil-ir = { path = "crates/hexveil-ir" }
-hexveil-decompile = { path = "crates/hexveil-decompile" }
-hexveil-db = { path = "crates/hexveil-db" }
-hexveil-cfg-layout = { path = "crates/hexveil-cfg-layout" }
-hexveil-mcp = { path = "crates/hexveil-mcp" }
-hexveil-oracle = { path = "crates/hexveil-oracle" }
+hexveil-loader = { version = "0.1.0", path = "crates/hexveil-loader" }
+hexveil-ir = { version = "0.1.0", path = "crates/hexveil-ir" }
+hexveil-decompile = { version = "0.1.0", path = "crates/hexveil-decompile" }
+hexveil-db = { version = "0.1.0", path = "crates/hexveil-db" }
+hexveil-cfg-layout = { version = "0.1.0", path = "crates/hexveil-cfg-layout" }
+hexveil-mcp = { version = "0.1.0", path = "crates/hexveil-mcp" }
+hexveil-oracle = { version = "0.1.0", path = "crates/hexveil-oracle" }
 
 # Loader / IR / Decompiler
 memmap2 = "0.9.12"
