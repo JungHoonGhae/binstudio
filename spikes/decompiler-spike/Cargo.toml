@@ -1,0 +1,64 @@
+[package]
+name = "decompiler-spike"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+default = ["full"]
+dec-exarmo = ["dep:exarmo-aarch64"]
+dec-farm64 = ["dep:farm64"]
+dec-farm64-full = ["dec-farm64", "farm64/full"]
+full = [
+    "dec-exarmo",
+    "dec-farm64",
+    "dep:iced-x86",
+    "dep:macho-unwind-info",
+    "dep:gimli",
+    "dep:memchr",
+    "dep:rustc-hash",
+    "dep:cpp_demangle",
+    "dep:rustc-demangle",
+    "dep:msvc-demangler",
+]
+
+[dependencies]
+memmap2 = "0.9.12"
+object = { version = "0.41.0", default-features = false, features = ["read_core", "macho", "elf", "pe", "coff", "std"] }
+rayon = "1.12.0"
+
+exarmo-aarch64 = { version = "0.4.0", optional = true }
+farm64 = { package = "fARM64", version = "0.1.0", optional = true }
+
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "intel", "fast_fmt"], optional = true }
+macho-unwind-info = { version = "0.5.0", optional = true }
+gimli = { version = "0.34.0", default-features = false, features = ["read", "std", "endian-reader"], optional = true }
+memchr = { version = "2.8.3", optional = true }
+rustc-hash = { version = "2.1.3", optional = true }
+cpp_demangle = { version = "0.6.0", optional = true }
+rustc-demangle = { version = "0.1.28", optional = true }
+msvc-demangler = { version = "0.11.0", optional = true }
+
+[[bin]]
+name = "decompiler-spike"
+path = "src/main.rs"
+required-features = ["full"]
+
+[[bin]]
+name = "bench_baseline"
+path = "src/bin/bench_baseline.rs"
+
+[[bin]]
+name = "bench_exarmo"
+path = "src/bin/bench_exarmo.rs"
+required-features = ["dec-exarmo"]
+
+[[bin]]
+name = "bench_farm64"
+path = "src/bin/bench_farm64.rs"
+required-features = ["dec-farm64"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
