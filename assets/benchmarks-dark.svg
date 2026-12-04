@@ -10,7 +10,7 @@
 
   <!-- Header & legend -->
   <text x="36" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="700" fill="#FAFAFA" letter-spacing="-0.4">BinStudio vs. Ghidra 12.2 &amp; radare2 6.1.6</text>
-  <text x="36" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#A1A1AA">Apple M4 Max (64 GiB) · ARM64 Mach-O · Shorter bar is faster</text>
+  <text x="36" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#A1A1AA">Apple M4 Max (64 GiB) · ARM64 Mach-O · Shorter bar is less wall time · The tools do different work in each card (see the README table)</text>
 
   <g transform="translate(776, 30)">
     <rect x="0" y="0" width="12" height="12" rx="3" fill="#FAFAFA" />
@@ -26,9 +26,9 @@
   <!-- Card 1 (Top Left): Cold Parse clang-arm64 -->
   <g transform="translate(36, 92)">
     <rect width="548" height="168" rx="10" fill="#111113" stroke="#232327" stroke-width="1" />
-    <text x="18" y="30" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="14.5" font-weight="600" fill="#FAFAFA">Cold Parse · clang-arm64 (134.8 MiB)</text>
-    <rect x="408" y="13" width="122" height="24" rx="6" fill="#FAFAFA" />
-    <text x="469" y="29.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#09090B" text-anchor="middle">285.3x faster</text>
+    <text x="18" y="30" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="14.5" font-weight="600" fill="#FAFAFA">Parse vs. import · clang-arm64 (134.8 MiB)</text>
+    <rect x="396" y="13" width="134" height="24" rx="6" fill="#FAFAFA" />
+    <text x="463" y="29.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#09090B" text-anchor="middle">285.3x less time</text>
 
     <text x="18" y="68" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#FAFAFA">BinStudio</text>
     <rect x="124" y="54" width="4" height="18" rx="2" fill="#FAFAFA" />
@@ -46,9 +46,9 @@
   <!-- Card 2 (Top Right): Full Index cargo-clippy -->
   <g transform="translate(616, 92)">
     <rect width="548" height="168" rx="10" fill="#111113" stroke="#232327" stroke-width="1" />
-    <text x="18" y="30" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="14.5" font-weight="600" fill="#FAFAFA">Full Index · cargo-clippy (1.08 MiB)</text>
-    <rect x="332" y="13" width="198" height="24" rx="6" fill="#FAFAFA" />
-    <text x="431" y="29.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#09090B" text-anchor="middle">196.1x faster · 128.9x less RAM</text>
+    <text x="18" y="30" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="14.5" font-weight="600" fill="#FAFAFA">Index vs. full analysis · cargo-clippy</text>
+    <rect x="290" y="13" width="240" height="24" rx="6" fill="#FAFAFA" />
+    <text x="410" y="29.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="11.5" font-weight="700" fill="#09090B" text-anchor="middle">196.1x less time · 128.9x less RAM</text>
 
     <text x="18" y="68" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="600" fill="#FAFAFA">BinStudio 16T</text>
     <rect x="124" y="54" width="4" height="18" rx="2" fill="#FAFAFA" />
@@ -66,9 +66,9 @@
   <!-- Card 3 (Bottom Left): Full Index clang-arm64 -->
   <g transform="translate(36, 276)">
     <rect width="548" height="168" rx="10" fill="#111113" stroke="#232327" stroke-width="1" />
-    <text x="18" y="30" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="14.5" font-weight="600" fill="#FAFAFA">Full Index · clang-arm64 (134.8 MiB)</text>
-    <rect x="328" y="13" width="202" height="24" rx="6" fill="#FAFAFA" />
-    <text x="429" y="29.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="11.5" font-weight="700" fill="#09090B" text-anchor="middle">&gt;1,362x faster · 39.1x less RAM</text>
+    <text x="18" y="30" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="14.5" font-weight="600" fill="#FAFAFA">Index vs. full analysis · clang-arm64</text>
+    <rect x="280" y="13" width="250" height="24" rx="6" fill="#FAFAFA" />
+    <text x="405" y="29.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="11.5" font-weight="700" fill="#09090B" text-anchor="middle">&gt;1,362x less time · 39.1x less RAM</text>
 
     <text x="18" y="64" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="600" fill="#FAFAFA">BinStudio 16T</text>
     <rect x="124" y="51" width="4" height="16" rx="2" fill="#FAFAFA" />
@@ -90,9 +90,9 @@
   <!-- Card 4 (Bottom Right): Top-50 Decompile cargo-clippy -->
   <g transform="translate(616, 276)">
     <rect width="548" height="168" rx="10" fill="#111113" stroke="#232327" stroke-width="1" />
-    <text x="18" y="30" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="14.5" font-weight="600" fill="#FAFAFA">Top-50 Decompile · cargo-clippy</text>
-    <rect x="332" y="13" width="198" height="24" rx="6" fill="#FAFAFA" />
-    <text x="431" y="29.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#09090B" text-anchor="middle">18.5x faster · 12.3x less RAM</text>
+    <text x="18" y="30" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="14.5" font-weight="600" fill="#FAFAFA">Top-50 decompile · Ghidra pre-analyzed</text>
+    <rect x="296" y="13" width="234" height="24" rx="6" fill="#FAFAFA" />
+    <text x="413" y="29.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="11.5" font-weight="700" fill="#09090B" text-anchor="middle">18.5x less time · 12.3x less RAM</text>
 
     <text x="18" y="64" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="600" fill="#FAFAFA">BinStudio 16T</text>
     <rect x="124" y="51" width="11" height="16" rx="3" fill="#FAFAFA" />
