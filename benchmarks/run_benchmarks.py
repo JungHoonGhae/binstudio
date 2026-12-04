@@ -42,6 +42,17 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def portable_path(path: str | Path) -> str:
+    """Path for the published manifest: repo-relative or `~/`-relative, never the local home directory."""
+    p = Path(path)
+    for base, prefix in ((REPO_ROOT, ""), (Path.home(), "~/")):
+        try:
+            return prefix + p.relative_to(base).as_posix()
+        except ValueError:
+            continue
+    return str(p)
+
+
 def percentile(sorted_vals: list[float], p: float) -> float:
     if not sorted_vals:
         return 0.0
@@ -587,7 +598,7 @@ def collect_host_info(binstudio_bin: Path, ghidra_headless: Path, java_home: Pat
         "arch": platform.machine(),
         "tools": {
             "binstudio": hv_ver,
-            "ghidra": f"Ghidra {ghidra_props or '12.2'} ({ghidra_headless})",
+            "ghidra": f"Ghidra {ghidra_props or '12.2'} ({portable_path(ghidra_headless)})",
             "java": java_ver,
             "radare2": r2_ver,
         },
@@ -648,7 +659,9 @@ def main() -> int:
         timeout_s = 300.0 if is_large else 180.0
         print(f"\n=== Benchmarking {tid} ({target['size_mib']} MiB) ===", flush=True)
 
-        manifest["targets"].append(target)
+        manifest["targets"].append(
+            {**target, **{key: portable_path(target[key]) for key in ("path", "top50_path", "r2_pdc_script")}}
+        )
         tier_res: dict[str, Any] = {}
 
         print("  -> binstudio (1T & 16T)...", flush=True)

@@ -12,7 +12,7 @@
     "os": "ProductName:\t\tmacOS, ProductVersion:\t\t26.5.2, BuildVersion:\t\t25F84",
     "arch": "arm64",
     "tools": {
-      "hexveil": "hexveil 0.1.0",
+      "binstudio": "binstudio 0.1.0",
       "ghidra": "Ghidra 12.2 (/opt/homebrew/Cellar/ghidra/12.2/libexec/support/analyzeHeadless)",
       "java": "openjdk version \"25.0.5.0.3\" 2026-10-24",
       "radare2": "radare2 6.1.6 +0 abi:107 @ darwin-arm_64"
@@ -23,32 +23,32 @@
     {
       "id": "tier1_small_clippy",
       "tier_label": "Tier 1 (Small ~1 MB)",
-      "path": "/Users/junghoon/.rustup/toolchains/1.95.0-aarch64-apple-darwin/bin/cargo-clippy",
+      "path": "~/.rustup/toolchains/1.95.0-aarch64-apple-darwin/bin/cargo-clippy",
       "filename": "cargo-clippy",
       "size_bytes": 1129360,
       "size_mib": 1.08,
       "sha256": "2ea40177fa3012adef8b57c093ce114ace8030cc51958571cfb1a09f88efd641",
       "file_type": "Mach-O 64-bit executable arm64",
       "image_base": "0x100000000",
-      "hexveil_function_count": 163,
-      "top50_path": "/Users/junghoon/orca/workspaces/oss-hexveil/impl-hexveil-oracle-launch/target/bench-bins/tier1_small_clippy_top50.txt",
+      "binstudio_function_count": 163,
+      "top50_path": "target/bench-bins/tier1_small_clippy_top50.txt",
       "top50_count": 50,
-      "r2_pdc_script": "/Users/junghoon/orca/workspaces/oss-hexveil/impl-hexveil-oracle-launch/target/bench-bins/tier1_small_clippy_top50_pdc.r2"
+      "r2_pdc_script": "target/bench-bins/tier1_small_clippy_top50_pdc.r2"
     },
     {
       "id": "tier2_medium_cargo",
       "tier_label": "Tier 2 (Medium ~30 MB)",
-      "path": "/Users/junghoon/.rustup/toolchains/1.95.0-aarch64-apple-darwin/bin/cargo",
+      "path": "~/.rustup/toolchains/1.95.0-aarch64-apple-darwin/bin/cargo",
       "filename": "cargo",
       "size_bytes": 31232696,
       "size_mib": 29.79,
       "sha256": "c512bff73c86143b557463f021d0c3d5b0490d97d65040ba59ea2b3427784758",
       "file_type": "Mach-O 64-bit executable arm64",
       "image_base": "0x100000000",
-      "hexveil_function_count": 35440,
-      "top50_path": "/Users/junghoon/orca/workspaces/oss-hexveil/impl-hexveil-oracle-launch/target/bench-bins/tier2_medium_cargo_top50.txt",
+      "binstudio_function_count": 35440,
+      "top50_path": "target/bench-bins/tier2_medium_cargo_top50.txt",
       "top50_count": 50,
-      "r2_pdc_script": "/Users/junghoon/orca/workspaces/oss-hexveil/impl-hexveil-oracle-launch/target/bench-bins/tier2_medium_cargo_top50_pdc.r2"
+      "r2_pdc_script": "target/bench-bins/tier2_medium_cargo_top50_pdc.r2"
     },
     {
       "id": "tier3_large_mise",
@@ -60,30 +60,30 @@
       "sha256": "b176d2c53dd3c0300a00075a9470aca807622a03d44784ee79a68ad57af28d76",
       "file_type": "Mach-O 64-bit executable arm64",
       "image_base": "0x100000000",
-      "hexveil_function_count": 99637,
-      "top50_path": "/Users/junghoon/orca/workspaces/oss-hexveil/impl-hexveil-oracle-launch/target/bench-bins/tier3_large_mise_top50.txt",
+      "binstudio_function_count": 99637,
+      "top50_path": "target/bench-bins/tier3_large_mise_top50.txt",
       "top50_count": 50,
-      "r2_pdc_script": "/Users/junghoon/orca/workspaces/oss-hexveil/impl-hexveil-oracle-launch/target/bench-bins/tier3_large_mise_top50_pdc.r2"
+      "r2_pdc_script": "target/bench-bins/tier3_large_mise_top50_pdc.r2"
     },
     {
       "id": "tier3_stress_clang_arm64",
       "tier_label": "Tier 3b (Stress ~135 MB)",
-      "path": "/Users/junghoon/orca/workspaces/oss-hexveil/impl-hexveil-oracle-launch/target/bench-bins/clang-arm64",
+      "path": "target/bench-bins/clang-arm64",
       "filename": "clang-arm64",
       "size_bytes": 141373024,
       "size_mib": 134.82,
       "sha256": "19c38210d9e55472283364d089847fd67ac7f1ed1dfbd01b5d357d8f0fca987f",
       "file_type": "Mach-O 64-bit executable arm64",
       "image_base": "0x100000000",
-      "hexveil_function_count": 142371,
-      "top50_path": "/Users/junghoon/orca/workspaces/oss-hexveil/impl-hexveil-oracle-launch/target/bench-bins/tier3_stress_clang_arm64_top50.txt",
+      "binstudio_function_count": 142371,
+      "top50_path": "target/bench-bins/tier3_stress_clang_arm64_top50.txt",
       "top50_count": 50,
-      "r2_pdc_script": "/Users/junghoon/orca/workspaces/oss-hexveil/impl-hexveil-oracle-launch/target/bench-bins/tier3_stress_clang_arm64_top50_pdc.r2"
+      "r2_pdc_script": "target/bench-bins/tier3_stress_clang_arm64_top50_pdc.r2"
     }
   ],
   "results": {
     "tier1_small_clippy": {
-      "hexveil": {
+      "binstudio": {
         "B1_parse_only": {
           "status": "ok",
           "runs_attempted": 5,
@@ -1295,7 +1295,7 @@
       }
     },
     "tier2_medium_cargo": {
-      "hexveil": {
+      "binstudio": {
         "B1_parse_only": {
           "status": "ok",
           "runs_attempted": 5,
@@ -2149,7 +2149,7 @@
       }
     },
     "tier3_large_mise": {
-      "hexveil": {
+      "binstudio": {
         "B1_parse_only": {
           "status": "ok",
           "runs_attempted": 5,
@@ -2959,7 +2959,7 @@
       }
     },
     "tier3_stress_clang_arm64": {
-      "hexveil": {
+      "binstudio": {
         "B1_parse_only": {
           "status": "ok",
           "runs_attempted": 5,
@@ -3776,7 +3776,7 @@
         "size_bytes": 2333568,
         "size_mib": 2.23,
         "sha256": "db0c9200524653ed0ff20a2950b49402879887ad4932c4de18606df9de5cf3d9",
-        "hexveil_function_count": 648,
+        "binstudio_function_count": 648,
         "top50_count": 50
       },
       {
@@ -3785,7 +3785,7 @@
         "size_bytes": 40615904,
         "size_mib": 38.73,
         "sha256": "959e627e4d7b8d8b618d32ae7af795ce9f1544656822eb9d407b4fd76a4f53b0",
-        "hexveil_function_count": 39577,
+        "binstudio_function_count": 39577,
         "top50_count": 50
       },
       {
@@ -3794,7 +3794,7 @@
         "size_bytes": 111672160,
         "size_mib": 106.5,
         "sha256": "e1e81096cc80b4028147db49d6758778c6b29d08290837740fa4cd7ec8a52d89",
-        "hexveil_function_count": 77455,
+        "binstudio_function_count": 77455,
         "top50_count": 50
       }
     ],
