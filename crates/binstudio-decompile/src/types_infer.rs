@@ -1493,7 +1493,7 @@ fn propagate_ptr_from_deref_pointee(
                     }
                 }
             }
-            SsaOp::Param(_) | SsaOp::Call { .. } => {
+            SsaOp::Param(_) | SsaOp::EntryValue(_) | SsaOp::Call { .. } => {
                 uf.constrain(r.0 as usize, TypeLat::Ptr(pointee.clone()));
             }
             _ => {}

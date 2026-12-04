@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use binstudio_ir::{
     BinKind, BlockId, CallTarget, CmpPred, SsaFunc, SsaOp, Terminator, UnKind, ValueId, Width,
 };
-use binstudio_loader::{BinaryFormat, BinaryIndex, FuncId};
+use binstudio_loader::{BinaryArch, BinaryFormat, BinaryIndex, FuncId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::c_ast::{
@@ -541,6 +541,7 @@ impl<'a> StructCtx<'a> {
                 CExpr::Var(self.effective_var_name(&format!("arg{c_idx}")))
             }
             SsaOp::InitialSaved(reg) => CExpr::Var(format!("saved_r{reg}")),
+            SsaOp::EntryValue(reg) => CExpr::Var(entry_value_name(self.index.arch, *reg)),
             SsaOp::Undef => CExpr::IntLit(0),
             SsaOp::Const(v, w) => {
                 let ty = self.types.value_types.get(r.0 as usize);
@@ -1782,6 +1783,7 @@ impl<'a> StructCtx<'a> {
                                 SsaOp::Const(_, _)
                                     | SsaOp::Param(_)
                                     | SsaOp::FpParam(_)
+                                    | SsaOp::EntryValue(_)
                                     | SsaOp::GlobalAddr(_)
                                     | SsaOp::StackAddr(_)
                             )
@@ -1806,6 +1808,7 @@ impl<'a> StructCtx<'a> {
                                     SsaOp::Const(_, _)
                                         | SsaOp::Param(_)
                                         | SsaOp::FpParam(_)
+                                        | SsaOp::EntryValue(_)
                                         | SsaOp::GlobalAddr(_)
                                         | SsaOp::StackAddr(_)
                                         | SsaOp::Phi { .. }
@@ -2918,6 +2921,10 @@ impl<'a> StructCtx<'a> {
         for name in self.unpromoted_stack_names.values() {
             known_var_types.insert(name.clone(), "uint64_t".to_string());
         }
+        let entry_values = self.entry_values();
+        for (_, name, ty) in &entry_values {
+            known_var_types.insert(name.clone(), ty.clone());
+        }
         for (&vid, canon) in self.phi_names.iter().chain(self.var_names.iter()) {
             let eff_name = self.effective_var_name(canon);
             let def_ty = self.types.c_type_str(vid);
@@ -3072,6 +3079,18 @@ impl<'a> StructCtx<'a> {
                 });
             }
         }
+        let mut entry_warnings = Vec::new();
+        for (reg, name, ty) in &entry_values {
+            if !used_vars.contains(name) {
+                continue;
+            }
+            let warning = entry_value_warning(self.index.arch, *reg, name);
+            out_lines.push(DecompiledLine {
+                text: format!("    {ty} {name}; /* WARNING: {warning} */"),
+                rva: Some(self.ssa.start_va),
+            });
+            entry_warnings.push((self.ssa.start_va, warning));
+        }
 
         let mut declared = FxHashSet::default();
         for &bb_id in &self.ssa.rpo {
@@ -3172,9 +3191,63 @@ impl<'a> StructCtx<'a> {
             lines: out_lines,
             line_to_rva,
             c_code,
-            warnings: decompile_warnings(self.ssa),
+            warnings: decompile_warnings(self.ssa, entry_warnings),
         }
     }
+
+    /// The registers the function reads before writing them that the calling convention gives no
+    /// meaning (`SsaOp::EntryValue`), each with its name in the C output and its declared type.
+    fn entry_values(&self) -> Vec<(u16, String, String)> {
+        let mut out: Vec<(u16, String, String)> = Vec::new();
+        for vd in &self.ssa.values {
+            let SsaOp::EntryValue(reg) = vd.op else {
+                continue;
+            };
+            if out.iter().any(|(r, _, _)| *r == reg) {
+                continue;
+            }
+            // Nothing constrains it: declare the whole register rather than `c_type_str`'s int32_t.
+            let ty = match self.types.value_types.get(vd.id.0 as usize) {
+                None
+                | Some(
+                    TypeLat::Top
+                    | TypeLat::Bottom
+                    | TypeLat::Void
+                    | TypeLat::Int(64, SignHint::Unknown),
+                ) => "uint64_t".to_string(),
+                Some(_) => self.types.c_type_str(vd.id),
+            };
+            out.push((reg, entry_value_name(self.index.arch, reg), ty));
+        }
+        out.sort_unstable();
+        out
+    }
+}
+
+/// The name the C output gives the value a register holds when the function starts, for a register
+/// that is not a parameter: `in_rax`, `in_x8`.
+fn entry_value_name(arch: BinaryArch, reg: u16) -> String {
+    format!("in_{}", gpr_name(arch, reg))
+}
+
+fn gpr_name(arch: BinaryArch, reg: u16) -> String {
+    const X64: [&str; 16] = [
+        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12",
+        "r13", "r14", "r15",
+    ];
+    match arch {
+        BinaryArch::X86_64 => X64
+            .get(reg as usize)
+            .map_or_else(|| format!("r{reg}"), |n| (*n).to_string()),
+        BinaryArch::Arm64 => format!("x{reg}"),
+    }
+}
+
+fn entry_value_warning(arch: BinaryArch, reg: u16, name: &str) -> String {
+    format!(
+        "reads {} before writing it, and it is not a parameter; {name} is its unknown value on entry",
+        gpr_name(arch, reg)
+    )
 }
 
 /// The function the decompiler calls, in its C output, where an indirect jump was not resolved.
@@ -3184,20 +3257,21 @@ fn unresolved_jump_warning(addr: u64) -> String {
     format!("unresolved indirect jump at {addr:#x}; the code it reaches is not shown")
 }
 
-/// One entry per place where the C output is known to be incomplete, in address order. Each one
-/// also has a `/* WARNING: ... */` comment at its site in the C.
-fn decompile_warnings(ssa: &SsaFunc) -> Vec<String> {
-    let mut sites: Vec<u64> = ssa
+/// One entry per place where the C output is known to be incomplete or uncertain, in address
+/// order. Each one also has a `/* WARNING: ... */` comment at its site in the C.
+fn decompile_warnings(ssa: &SsaFunc, more: Vec<(u64, String)>) -> Vec<String> {
+    let mut sites: Vec<(u64, String)> = ssa
         .rpo
         .iter()
         .filter_map(|b| match ssa.blocks[b.0 as usize].term {
-            Terminator::IndirectJump { addr, .. } => Some(addr),
+            Terminator::IndirectJump { addr, .. } => Some((addr, unresolved_jump_warning(addr))),
             _ => None,
         })
+        .chain(more)
         .collect();
     sites.sort_unstable();
     sites.dedup();
-    sites.into_iter().map(unresolved_jump_warning).collect()
+    sites.into_iter().map(|(_, warning)| warning).collect()
 }
 
 fn format_c_float_bits(bits: u64, is_f32: bool) -> String {
