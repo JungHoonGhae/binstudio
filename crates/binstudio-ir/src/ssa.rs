@@ -13,7 +13,7 @@ use crate::low::{LowCond, LowExpr, LowFlagOp, LowFunc, LowInsnKind};
 use crate::simplify;
 use crate::types::{
     AbiProfile, BinKind, BlockId, CallTarget, CmpPred, FlagOpKind, REG_CALL_TARGET, REG_FLAGS,
-    REG_VEC_BASE, UnKind, ValueId, Width,
+    REG_SWITCH_INDEX, REG_VEC_BASE, UnKind, ValueId, Width,
 };
 
 #[derive(Clone, Debug)]
@@ -845,10 +845,22 @@ fn braun_lift_blocks(
         let mut insn_idx = 0usize;
         while insn_idx < lb.insns.len() {
             let insn = &lb.insns[insn_idx];
+            // An instruction that writes a value and flags lifts to an `Assign` and a `SetFlags` at
+            // the same address. The `switch` index assignment shares its address with the block's
+            // first instruction instead, so it never takes that instruction's flags.
             let next_flags = lb
                 .insns
                 .get(insn_idx + 1)
                 .filter(|next| next.addr == insn.addr)
+                .filter(|_| {
+                    !matches!(
+                        insn.kind,
+                        LowInsnKind::Assign {
+                            dst: REG_SWITCH_INDEX,
+                            ..
+                        }
+                    )
+                })
                 .and_then(|next| match &next.kind {
                     LowInsnKind::SetFlags(fop) => Some(fop),
                     _ => None,

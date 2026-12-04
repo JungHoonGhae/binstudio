@@ -837,3 +837,75 @@ fn test_decompile_indirect_jumps_tail_call_or_marked() {
         // typed `void *` on both sides of `-` and `+`, a type-recovery gap separate from this test.
     }
 }
+
+const SWITCH_INDEX_C: &str = r#"
+#define CASES(e) switch (e) { \
+    case 0: return y + 3; case 1: return y * 5; case 2: return y - 7; case 3: return y ^ 0x55; \
+    case 4: return y * 9 + 1; case 5: return y << 3; case 6: return y / 3; case 7: return y + 1000; \
+    default: __builtin_unreachable(); }
+
+__attribute__((noinline)) int top3(unsigned long w, int y) { CASES(w >> 61) }
+__attribute__((noinline)) int mid3(unsigned x, int y) { CASES((x >> 4) & 7) }
+
+int main(int argc, char **argv) {
+    (void)argv;
+    return top3((unsigned long)argc, argc) + mid3((unsigned)argc, 2);
+}
+"#;
+
+/// A recovered `switch` is on the index, computed where the jump's block starts. The block
+/// overwrites the index register with the table entry and the target before the jump, so
+/// computing it at the jump printed `switch (arg0 >> 61u >> 61u)` (always 0) for `w >> 61`.
+#[test]
+fn test_decompile_switch_on_index_not_jump_target() {
+    let Some(cc) = find_x86_64_compiler() else {
+        eprintln!("skipping: no x86_64 C compiler");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("switch_index.c");
+    std::fs::write(&src, SWITCH_INDEX_C).unwrap();
+    let print_c = std::env::var("BINSTUDIO_PRINT_DEC").is_ok();
+
+    for (tag, flags) in [
+        ("x64_o2_pic", vec!["-O2", "-fPIC"]),
+        ("x64_o2_nopie", vec!["-O2", "-fno-pie", "-no-pie"]),
+    ] {
+        let bin = dir.path().join(format!("switch_index_{tag}"));
+        let st = Command::new(&cc)
+            .args(&flags)
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .status()
+            .expect("compile switch index fixture");
+        assert!(st.success(), "{cc} {tag} failed");
+        let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+
+        for (name, index_part) in [("top3", ">> 61"), ("mid3", ">> 4")] {
+            let dec = decompile_function(&idx, find_func(&idx, name)).unwrap();
+            if print_c {
+                eprintln!("=== {tag} {name} ===\n{}\n", dec.c_code);
+            }
+            let switch_line = dec
+                .c_code
+                .lines()
+                .find(|l| l.contains("switch ("))
+                .unwrap_or_else(|| panic!("{tag} {name}: no switch:\n{}", dec.c_code));
+            assert_eq!(
+                switch_line.matches(index_part).count(),
+                1,
+                "{tag} {name}: the switch should be on the index ({index_part:?} once): {switch_line}\n{}",
+                dec.c_code
+            );
+            for k in 0..=7 {
+                assert!(
+                    dec.c_code.contains(&format!("case {k}:")),
+                    "{tag} {name}: missing case {k}:\n{}",
+                    dec.c_code
+                );
+            }
+            check_clang_syntax(dir.path(), tag, &dec.c_code, name);
+        }
+    }
+}
