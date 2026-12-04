@@ -782,12 +782,22 @@ impl<'a> StructCtx<'a> {
                 }
                 self.mem_lvalue_expr(*addr, *width, true, is_float)
             }
-            SsaOp::Call { target, args, .. } => {
-                let func = self.call_name(target);
+            SsaOp::Call {
+                target,
+                callee,
+                args,
+                ..
+            } => {
                 let rendered_args = args.iter().map(|&a| self.val_expr(a)).collect();
-                CExpr::Call {
-                    func,
-                    args: rendered_args,
+                match callee {
+                    Some(c) => CExpr::CallPtr {
+                        target: Box::new(self.val_expr(*c)),
+                        args: rendered_args,
+                    },
+                    None => CExpr::Call {
+                        func: self.call_name(target),
+                        args: rendered_args,
+                    },
                 }
             }
             SsaOp::Copy(inner) => self.op_expr(*inner, depth + 1),
@@ -3242,6 +3252,7 @@ fn infer_c_expr_type(
             .get(func)
             .cloned()
             .unwrap_or_else(|| "int64_t".to_string()),
+        CExpr::CallPtr { .. } => "int64_t".to_string(),
         CExpr::Index { base, .. } => deref_c_type(&infer_c_expr_type(
             base,
             var_types,
@@ -3404,6 +3415,12 @@ fn sanitize_c_expr_types(
 ) {
     match expr {
         CExpr::Call { args, .. } => {
+            for a in args {
+                sanitize_c_expr_types(a, var_types, struct_fields, call_rets);
+            }
+        }
+        CExpr::CallPtr { target, args } => {
+            sanitize_c_expr_types(target, var_types, struct_fields, call_rets);
             for a in args {
                 sanitize_c_expr_types(a, var_types, struct_fields, call_rets);
             }
@@ -3781,8 +3798,8 @@ fn drain_use_worklist(
                 bump(*addr);
                 bump(*val);
             }
-            SsaOp::Call { args, .. } => {
-                for &a in args {
+            SsaOp::Call { callee, args, .. } => {
+                for &a in args.iter().chain(callee) {
                     bump(a);
                 }
             }

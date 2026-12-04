@@ -125,6 +125,12 @@ pub enum CExpr {
         func: String,
         args: Vec<CExpr>,
     },
+    /// A call through a function pointer. `target` is the called address as an expression: a
+    /// register value, a function-pointer field, or a vtable slot.
+    CallPtr {
+        target: Box<CExpr>,
+        args: Vec<CExpr>,
+    },
     Index {
         base: Box<CExpr>,
         idx: Box<CExpr>,
@@ -163,6 +169,7 @@ impl CExpr {
             | Self::FloatLit(_)
             | Self::StrLit(_)
             | Self::Call { .. }
+            | Self::CallPtr { .. }
             | Self::Index { .. }
             | Self::Member { .. } => 14,
             Self::Unary { .. } | Self::Cast { .. } => 13,
@@ -179,6 +186,12 @@ impl CExpr {
             | Self::FloatLit(_)
             | Self::StrLit(_) => 1,
             Self::Call { args, .. } => 1 + args.iter().map(CExpr::depth).max().unwrap_or(0),
+            Self::CallPtr { target, args } => {
+                1 + args
+                    .iter()
+                    .map(CExpr::depth)
+                    .fold(target.depth(), usize::max)
+            }
             Self::Index { base, idx } => 1 + base.depth().max(idx.depth()),
             Self::Member { ptr, .. } => 1 + ptr.depth(),
             Self::Unary { inner, .. } | Self::Cast { inner, .. } => 1 + inner.depth(),
@@ -218,6 +231,12 @@ impl CExpr {
                     a.collect_vars(out);
                 }
             }
+            Self::CallPtr { target, args } => {
+                target.collect_vars(out);
+                for a in args {
+                    a.collect_vars(out);
+                }
+            }
             Self::Index { base, idx } => {
                 base.collect_vars(out);
                 idx.collect_vars(out);
@@ -243,6 +262,12 @@ impl CExpr {
                 *self = to.clone();
             }
             Self::Call { args, .. } => {
+                for a in args {
+                    a.substitute_var(from, to);
+                }
+            }
+            Self::CallPtr { target, args } => {
+                target.substitute_var(from, to);
                 for a in args {
                     a.substitute_var(from, to);
                 }
@@ -285,11 +310,25 @@ impl CExpr {
                 let rendered: Vec<String> = args.iter().map(CExpr::render).collect();
                 format!("{func}({})", rendered.join(", "))
             }
+            Self::CallPtr { target, args } => {
+                let rendered: Vec<String> = args.iter().map(CExpr::render).collect();
+                let ts = match &**target {
+                    Self::Var(_)
+                    | Self::Index { .. }
+                    | Self::Member { .. }
+                    | Self::Call { .. }
+                    | Self::CallPtr { .. } => target.render(),
+                    _ => format!("({})", target.render()),
+                };
+                format!("((int64_t (*)()){ts})({})", rendered.join(", "))
+            }
             Self::Index { base, idx } => {
                 let bs = match &**base {
-                    Self::Var(_) | Self::Index { .. } | Self::Member { .. } | Self::Call { .. } => {
-                        base.render()
-                    }
+                    Self::Var(_)
+                    | Self::Index { .. }
+                    | Self::Member { .. }
+                    | Self::Call { .. }
+                    | Self::CallPtr { .. } => base.render(),
                     _ => format!("({})", base.render()),
                 };
                 format!("{bs}[{}]", idx.render())
@@ -826,6 +865,7 @@ fn is_hoistable_compound(e: &CExpr) -> bool {
         CExpr::Binary { .. }
             | CExpr::Unary { .. }
             | CExpr::Call { .. }
+            | CExpr::CallPtr { .. }
             | CExpr::Cond { .. }
             | CExpr::Cast { .. }
             | CExpr::Index { .. }
@@ -881,7 +921,7 @@ fn collect_candidate_children(
         CExpr::Unary { inner, .. } | CExpr::Cast { inner, .. } => {
             visit(inner, 0, path, best);
         }
-        CExpr::Call { args, .. } => {
+        CExpr::Call { args, .. } | CExpr::CallPtr { args, .. } => {
             for (i, a) in args.iter().enumerate() {
                 visit(a, i, path, best);
             }
@@ -906,7 +946,7 @@ fn get_child_mut_by_path<'a>(expr: &'a mut CExpr, path: &[usize]) -> Option<&'a 
             (CExpr::Binary { lhs, .. }, 0) => lhs,
             (CExpr::Binary { rhs, .. }, 1) => rhs,
             (CExpr::Unary { inner, .. } | CExpr::Cast { inner, .. }, 0) => inner,
-            (CExpr::Call { args, .. }, i) => args.get_mut(i)?,
+            (CExpr::Call { args, .. } | CExpr::CallPtr { args, .. }, i) => args.get_mut(i)?,
             (CExpr::Cond { cond, .. }, 0) => cond,
             (CExpr::Cond { t_val, .. }, 1) => t_val,
             (CExpr::Cond { f_val, .. }, 2) => f_val,

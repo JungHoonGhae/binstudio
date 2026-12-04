@@ -202,6 +202,10 @@ fn meet_type(a: &TypeLat, b: &TypeLat) -> TypeLat {
             TypeLat::Ptr(p.clone())
         }
         (TypeLat::FuncPtr, TypeLat::FuncPtr) => TypeLat::FuncPtr,
+        (TypeLat::FuncPtr, TypeLat::Int(64, _) | TypeLat::Int(_, SignHint::Unknown))
+        | (TypeLat::Int(64, _) | TypeLat::Int(_, SignHint::Unknown), TypeLat::FuncPtr) => {
+            TypeLat::FuncPtr
+        }
         (TypeLat::FuncPtr, TypeLat::Ptr(_)) | (TypeLat::Ptr(_), TypeLat::FuncPtr) => {
             TypeLat::FuncPtr
         }
@@ -332,6 +336,11 @@ impl TypeEnv {
                         vd.id.0 as usize,
                         TypeLat::Ptr(Pointee::Int(32, SignHint::Signed)),
                     );
+                }
+                SsaOp::Call {
+                    callee: Some(c), ..
+                } => {
+                    uf.constrain(ssa.resolve(*c).0 as usize, TypeLat::FuncPtr);
                 }
                 SsaOp::Cmp { .. } | SsaOp::FlagCond { .. } => {
                     uf.constrain(vd.id.0 as usize, TypeLat::Bool);

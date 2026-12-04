@@ -11,7 +11,9 @@ use rustc_hash::FxHashSet;
 
 use crate::abi::is_known_noreturn_symbol;
 use crate::low::{LowCond, LowExpr, LowFlagOp, LowFunc, LowInsn, LowInsnKind};
-use crate::types::{ARM64_SP, BinKind, CallTarget, CmpPred, REG_VEC_BASE, UnKind, Width};
+use crate::types::{
+    ARM64_SP, BinKind, CallTarget, CmpPred, REG_CALL_TARGET, REG_VEC_BASE, UnKind, Width,
+};
 
 /// Lifts an ARM64 function byte slice `[start_va, end_va)` into `LowFunc`.
 pub fn lift_arm64_function(
@@ -547,6 +549,15 @@ fn lift_one_arm64(
             return;
         }
         BranchKind::IndirectCall => {
+            if let Some(target) = ops.first() {
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::Assign {
+                        dst: REG_CALL_TARGET,
+                        expr: read_op_expr(target, Width::B64),
+                    },
+                });
+            }
             insns.push(LowInsn {
                 addr: va,
                 kind: LowInsnKind::Call {

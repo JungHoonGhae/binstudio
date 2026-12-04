@@ -208,6 +208,10 @@ pub const X64_WIN64_ARG_REGS: &[u16] = &[X64_RCX, X64_RDX, X64_R8, X64_R9];
 pub const X64_WIN64_CALLEE_SAVED: &[u16] = &[X64_RBX, X64_RBP, X64_RDI, X64_RSI, 12, 13, 14, 15];
 
 pub const REG_FLAGS: u16 = 64;
+/// Pseudo-register the lifters write with an indirect call's target expression just before the
+/// `Call { target: CallTarget::Indirect }`, so SSA lowering keeps what is called (a register, a
+/// function-pointer field, or a vtable slot) instead of only the fact that a call happened.
+pub const REG_CALL_TARGET: u16 = 65;
 pub const REG_VEC_BASE: u16 = 128;
 
 pub const ARM64_FP_ARG_REGS: &[u16] = &[

@@ -680,3 +680,72 @@ int main(int argc, char **argv) {
         );
     }
 }
+
+const INDIRECT_CALL_C: &str = r#"
+struct obj;
+struct vt {
+    long (*m0)(struct obj *);
+    long (*m1)(struct obj *);
+    long (*m2)(struct obj *);
+    long (*m3)(struct obj *);
+    long (*m4)(struct obj *);
+    long (*m5)(struct obj *);
+};
+struct obj { const struct vt *vt; long n; };
+struct ops { long a, b, c; long (*fn)(void *, long); void *ctx; };
+
+__attribute__((noinline)) long call_vslot(struct obj *o) { return o->vt->m5(o) * 3; }
+__attribute__((noinline)) long call_field(struct ops *o, long x) { return o->fn(o->ctx, x + 1) + 1; }
+
+int main(int argc, char **argv) {
+    (void)argv;
+    return (int)(call_vslot((struct obj *)0) + call_field((struct ops *)0, argc));
+}
+"#;
+
+/// An indirect call prints what it calls: the vtable slot (`m5`, byte offset 40) or the
+/// function-pointer field (`fn`, byte offset 24), not an anonymous `indirect_call(...)`.
+#[test]
+fn test_decompile_indirect_calls_keep_their_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("indirect_call.c");
+    std::fs::write(&src, INDIRECT_CALL_C).unwrap();
+    let print_c = std::env::var("BINSTUDIO_PRINT_DEC").is_ok();
+
+    let mut configs: Vec<(&str, String, Vec<&str>)> =
+        vec![("native_o2", "clang".to_string(), vec!["-O2"])];
+    if let Some(cc) = find_x86_64_compiler() {
+        configs.push(("x64_o2_pic", cc, vec!["-O2", "-fPIC"]));
+    }
+
+    for (tag, cc, flags) in configs {
+        let bin = dir.path().join(format!("icall_{tag}"));
+        let st = Command::new(&cc)
+            .args(&flags)
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .status()
+            .expect("compile indirect call fixture");
+        assert!(st.success(), "{cc} {tag} failed");
+        let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+
+        for (name, target_part) in [("call_vslot", " + 40)"), ("call_field", "field_24")] {
+            let dec = decompile_function(&idx, find_func(&idx, name)).unwrap();
+            if print_c {
+                eprintln!("=== {tag} {name} ===\n{}\n", dec.c_code);
+            }
+            assert!(
+                !dec.c_code.contains("indirect_call"),
+                "{tag} {name} lost its call target:\n{}",
+                dec.c_code
+            );
+            assert!(
+                dec.c_code.contains("((int64_t (*)())") && dec.c_code.contains(target_part),
+                "{tag} {name} should call through {target_part:?}:\n{}",
+                dec.c_code
+            );
+            check_clang_syntax(dir.path(), tag, &dec.c_code, name);
+        }
+    }
+}
