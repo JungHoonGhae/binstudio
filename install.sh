@@ -191,8 +191,9 @@ main() {
 
     tar -xzf "$tmp_dir/$archive" -C "$tmp_dir" || die "could not unpack $archive"
     unpacked="$tmp_dir/binstudio-$target"
-    [ -f "$unpacked/binstudio" ] && [ -f "$unpacked/binstudio-app" ] ||
-        die "$archive does not contain binstudio-$target/binstudio and binstudio-app"
+    for file in binstudio binstudio-app; do
+        [ -f "$unpacked/$file" ] || die "$archive does not contain binstudio-$target/$file"
+    done
     mkdir -p "$install_dir" ||
         die "could not create $install_dir. Set BINSTUDIO_INSTALL_DIR to a directory you can write to."
     install_dir=$(cd "$install_dir" && pwd) || die "could not open $install_dir"
