@@ -2130,3 +2130,92 @@ fn test_decompile_zero_and_sign_extension_execute() {
         execute_decompiled_fn(dir.path(), &format!("extensions_{tag}"), &code, &main_body);
     }
 }
+
+/// A reproducer in `tests/fixtures/macho-sweep/` (see its README).
+fn macho_sweep_fixture(rel: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/macho-sweep")
+        .join(rel)
+}
+
+/// Builds a Mach-O reproducer with the host clang, as the fixtures README does.
+fn build_macho_fixture(dir: &std::path::Path, out: &str, args: &[&str]) -> std::path::PathBuf {
+    let bin = dir.join(out);
+    let st = Command::new("clang")
+        .args(args)
+        .arg("-o")
+        .arg(&bin)
+        .status()
+        .expect("run clang");
+    assert!(st.success(), "clang {args:?} failed");
+    bin
+}
+
+/// arm64 pre-indexed loads and stores (`ldr x1, [x0, #16]!`) access the base plus the offset,
+/// which is the address the writeback leaves in the base, not the base plus twice the offset
+/// (#54). The hand-written functions of `preindex/preindex.s` are decompiled, compiled and run;
+/// `keep_next` is the same access in compiled C.
+#[test]
+fn test_decompile_arm64_preindexed_access_execute() {
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        eprintln!("skipping: the pre-index reproducers are arm64 Mach-O code");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let print_c = std::env::var("BINSTUDIO_PRINT_DEC").is_ok();
+    let asm = macho_sweep_fixture("preindex/preindex.s");
+    let src = macho_sweep_fixture("preindex/preindex.c");
+    let bin_s = build_macho_fixture(dir.path(), "preindex_s", &["-O2", asm.to_str().unwrap()]);
+    let bin_c = build_macho_fixture(
+        dir.path(),
+        "preindex_c",
+        &[
+            "-O2",
+            "-Wl,-undefined,dynamic_lookup",
+            src.to_str().unwrap(),
+        ],
+    );
+
+    let idx = BinaryIndex::open(&bin_s, &LoadOptions::default()).unwrap();
+    let mut code = String::new();
+    for name in ["ldr_pre", "str_pre", "ldr_post"] {
+        let dec = decompile_function(&idx, find_func(&idx, name)).unwrap();
+        if print_c {
+            eprintln!("=== {name} ===\n{}\n", dec.c_code);
+        }
+        assert!(dec.warnings.is_empty(), "{name}: {:?}", dec.warnings);
+        code.push_str(&dec.c_code);
+        code.push('\n');
+    }
+    let main_body = "int64_t a[4] = {10, 20, 30, 40};\n\
+         assert(ldr_pre((void *)a) == 30);\n\
+         assert(ldr_post((void *)a) == 10);\n\
+         str_pre((void *)a, 99);\n\
+         assert(a[0] == 10 && a[1] == 99 && a[2] == 30);\n";
+    execute_decompiled_fn(dir.path(), "preindex", &code, main_body);
+
+    // `ldp x1, x2, [x0, #16]!` reads offsets 16 and 24. Its struct is checked by name, not run:
+    // the struct members are printed without the padding before them (#67).
+    let dec = decompile_function(&idx, find_func(&idx, "ldp_pre")).unwrap();
+    if print_c {
+        eprintln!("=== ldp_pre ===\n{}\n", dec.c_code);
+    }
+    assert!(
+        dec.c_code.contains("field_16")
+            && dec.c_code.contains("field_24")
+            && !dec.c_code.contains("field_32"),
+        "ldp_pre reads offsets 16 and 24:\n{}",
+        dec.c_code
+    );
+
+    let idx = BinaryIndex::open(&bin_c, &LoadOptions::default()).unwrap();
+    let dec = decompile_function(&idx, find_func(&idx, "keep_next")).unwrap();
+    if print_c {
+        eprintln!("=== keep_next ===\n{}\n", dec.c_code);
+    }
+    assert!(
+        dec.c_code.contains("arg0[2]") && !dec.c_code.contains("arg0[4]"),
+        "keep_next loads p[2] with `ldr x8, [x19, #16]!`:\n{}",
+        dec.c_code
+    );
+}
