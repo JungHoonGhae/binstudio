@@ -65,7 +65,7 @@ pub fn build_function_cfg(func_id: FuncId, ssa: &SsaFunc, index: &BinaryIndex) -
                     });
                 }
             }
-            Terminator::Ret(_) | Terminator::Trap => {}
+            Terminator::Ret(_) | Terminator::Trap | Terminator::IndirectJump { .. } => {}
         }
     }
 

@@ -187,6 +187,13 @@ pub enum Terminator {
     },
     Ret(Option<ValueId>),
     Trap,
+    /// An indirect jump at `addr` whose targets were not recovered (for example a jump table the
+    /// jump-table pass could not read) and that is not a tail call. Control leaves the decompiled
+    /// code here; `target` is the jump target.
+    IndirectJump {
+        target: ValueId,
+        addr: u64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -363,6 +370,12 @@ pub fn lower_to_ssa(mut low: LowFunc, index: &BinaryIndex) -> SsaFunc {
     simplify::run_simplification_passes_with_cache(&mut ssa, &abi, index, &mut flag_phi_cache);
 
     let call_sp_offsets = resolve_call_sp_offsets(&ssa, &lift_out.call_sp_vals);
+    classify_indirect_jumps(
+        &mut ssa,
+        &lift_out.indirect_jump_calls,
+        &call_sp_offsets,
+        index,
+    );
     promote_stack_slots(&mut ssa, &abi, index, &call_sp_offsets);
 
     simplify::run_simplification_passes_with_cache(&mut ssa, &abi, index, &mut flag_phi_cache);
@@ -744,6 +757,9 @@ struct LiftOutputs {
     call_sp_vals: FxHashMap<ValueId, ValueId>,
     call_fp_args: FxHashMap<ValueId, Vec<ValueId>>,
     ret_fp_vals: FxHashMap<BlockId, ValueId>,
+    /// Indirect jumps not resolved before SSA, lowered as tail calls through their target until
+    /// `classify_indirect_jumps` decides which of them really are tail calls.
+    indirect_jump_calls: Vec<(BlockId, ValueId)>,
 }
 
 fn braun_lift_blocks(
@@ -756,6 +772,7 @@ fn braun_lift_blocks(
     let mut builder = BraunBuilder::new();
     let mut call_sp_vals = FxHashMap::default();
     let mut call_fp_args: FxHashMap<ValueId, Vec<ValueId>> = FxHashMap::default();
+    let mut indirect_jump_calls = Vec::new();
     let mut ret_fp_vals: FxHashMap<BlockId, ValueId> = FxHashMap::default();
     let entry_bb = BlockId(0);
     let entry_va = ssa.start_va;
@@ -1017,7 +1034,37 @@ fn braun_lift_blocks(
                         ret_fp_vals.insert(bb, fp_rv);
                         ssa.blocks[bb.0 as usize].term = Terminator::Ret(Some(rv));
                     }
-                    LowInsnKind::Trap | LowInsnKind::IndirectJump(_) => {
+                    LowInsnKind::IndirectJump(target_expr) => {
+                        // Lowered as a tail call through the target for now: whether it is one
+                        // depends on the stack pointer here, which is known only after
+                        // simplification (`classify_indirect_jumps`).
+                        let callee = emit_low_expr(&mut builder, ssa, bb, term.addr, target_expr);
+                        let sp_at_jump = builder.read_var(abi.sp_reg as u32, bb, ssa, Width::B64);
+                        let mut args = Vec::with_capacity(abi.arg_regs.len());
+                        for &areg in abi.arg_regs {
+                            args.push(builder.read_var(areg as u32, bb, ssa, Width::B64));
+                        }
+                        let mut fp_args = Vec::with_capacity(abi.fp_arg_regs.len());
+                        for &freg in abi.fp_arg_regs {
+                            fp_args.push(builder.read_var(freg as u32, bb, ssa, Width::B256));
+                        }
+                        let call_v = ssa.emit_stmt(
+                            bb,
+                            term.addr,
+                            Width::B64,
+                            SsaOp::Call {
+                                target: CallTarget::Indirect,
+                                callee: Some(callee),
+                                args,
+                                ret_width: Some(Width::B64),
+                            },
+                        );
+                        call_sp_vals.insert(call_v, sp_at_jump);
+                        call_fp_args.insert(call_v, fp_args);
+                        indirect_jump_calls.push((bb, call_v));
+                        ssa.blocks[bb.0 as usize].term = Terminator::Ret(Some(call_v));
+                    }
+                    LowInsnKind::Trap => {
                         ssa.blocks[bb.0 as usize].term = Terminator::Trap;
                     }
                     _ => {}
@@ -1038,6 +1085,7 @@ fn braun_lift_blocks(
         call_sp_vals,
         call_fp_args,
         ret_fp_vals,
+        indirect_jump_calls,
     }
 }
 
@@ -1971,6 +2019,130 @@ fn strip_stack_canary(ssa: &mut SsaFunc, index: &BinaryIndex) {
     }
 }
 
+/// Keeps an unresolved indirect jump as a tail call only where it is one: the stack pointer is
+/// back at its entry value (the frame is gone, so the target returns to this function's caller),
+/// the target is not read from a table indexed by a computed value (a `switch` whose jump table
+/// was not recovered), and the target is neither computed from an address inside this function
+/// nor from constants only (a computed `goto`). A tail call's target is a function pointer read
+/// from data or passed in. Every other unresolved indirect jump becomes
+/// `Terminator::IndirectJump`, which the decompiler prints as an explicit marker with a warning.
+fn classify_indirect_jumps(
+    ssa: &mut SsaFunc,
+    jump_calls: &[(BlockId, ValueId)],
+    call_sp_offsets: &FxHashMap<ValueId, i64>,
+    index: &BinaryIndex,
+) {
+    for &(bb, call_v) in jump_calls {
+        let SsaOp::Call {
+            callee: Some(target),
+            ..
+        } = ssa.values[call_v.0 as usize].op
+        else {
+            continue;
+        };
+        let at_entry_sp = call_sp_offsets.get(&call_v) == Some(&0);
+        if at_entry_sp
+            && !reads_indexed_table(ssa, target, index, 0)
+            && !mentions_own_code(ssa, target, 0)
+            && !is_constant_derived(ssa, target, 0)
+        {
+            continue;
+        }
+        let addr = ssa.values[call_v.0 as usize].addr;
+        let block = &mut ssa.blocks[bb.0 as usize];
+        block.stmts.retain(|&sid| sid != call_v);
+        block.term = Terminator::IndirectJump { target, addr };
+    }
+}
+
+/// Whether `v` is computed from a load at `table + index`, where `table` is an address in the
+/// binary and `index` is not a constant: the shape of a jump-table dispatch.
+fn reads_indexed_table(ssa: &SsaFunc, v: ValueId, index: &BinaryIndex, depth: u8) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    let r = ssa.resolve(v);
+    match &ssa.values[r.0 as usize].op {
+        SsaOp::Load { addr, .. } => {
+            is_table_plus_index(ssa, *addr, index)
+                || reads_indexed_table(ssa, *addr, index, depth + 1)
+        }
+        SsaOp::BinOp { lhs, rhs, .. } => {
+            reads_indexed_table(ssa, *lhs, index, depth + 1)
+                || reads_indexed_table(ssa, *rhs, index, depth + 1)
+        }
+        SsaOp::UnaryOp { val, .. } | SsaOp::BitSlice { val, .. } => {
+            reads_indexed_table(ssa, *val, index, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `v` is computed from a constant address inside this function's own code.
+fn mentions_own_code(ssa: &SsaFunc, v: ValueId, depth: u8) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    let r = ssa.resolve(v);
+    match &ssa.values[r.0 as usize].op {
+        SsaOp::Const(c, _) | SsaOp::GlobalAddr(c) => (ssa.start_va..ssa.end_va).contains(c),
+        SsaOp::Load { addr: x, .. }
+        | SsaOp::UnaryOp { val: x, .. }
+        | SsaOp::BitSlice { val: x, .. } => mentions_own_code(ssa, *x, depth + 1),
+        SsaOp::BinOp { lhs, rhs, .. } => {
+            mentions_own_code(ssa, *lhs, depth + 1) || mentions_own_code(ssa, *rhs, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+/// Whether every value `v` can take comes from constants (through arithmetic and selects).
+fn is_constant_derived(ssa: &SsaFunc, v: ValueId, depth: u8) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    let r = ssa.resolve(v);
+    match &ssa.values[r.0 as usize].op {
+        SsaOp::Const(..) | SsaOp::GlobalAddr(_) => true,
+        SsaOp::BinOp { lhs, rhs, .. } => {
+            is_constant_derived(ssa, *lhs, depth + 1) && is_constant_derived(ssa, *rhs, depth + 1)
+        }
+        SsaOp::Select { t_val, f_val, .. } => {
+            is_constant_derived(ssa, *t_val, depth + 1)
+                && is_constant_derived(ssa, *f_val, depth + 1)
+        }
+        SsaOp::UnaryOp { val, .. } | SsaOp::BitSlice { val, .. } => {
+            is_constant_derived(ssa, *val, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn is_table_plus_index(ssa: &SsaFunc, addr: ValueId, index: &BinaryIndex) -> bool {
+    let r = ssa.resolve(addr);
+    let SsaOp::BinOp {
+        kind: BinKind::Add,
+        lhs,
+        rhs,
+        ..
+    } = &ssa.values[r.0 as usize].op
+    else {
+        return false;
+    };
+    let is_table = |v: ValueId| match ssa.values[ssa.resolve(v).0 as usize].op {
+        SsaOp::GlobalAddr(_) => true,
+        SsaOp::Const(c, _) => index.read_bytes_at_va(c, 1).is_some(),
+        _ => false,
+    };
+    let is_const = |v: ValueId| {
+        matches!(
+            ssa.values[ssa.resolve(v).0 as usize].op,
+            SsaOp::Const(..) | SsaOp::GlobalAddr(_)
+        )
+    };
+    (is_table(*lhs) && !is_const(*rhs)) || (is_table(*rhs) && !is_const(*lhs))
+}
+
 fn resolve_call_sp_offsets(
     ssa: &SsaFunc,
     call_sp_vals: &FxHashMap<ValueId, ValueId>,
@@ -2718,8 +2890,8 @@ fn recover_calls_and_abi(
                 non_ret_uses.insert(ur);
                 non_store_addr_uses.insert(ur);
             }
-            Terminator::Switch { val, .. } => {
-                let ur = ssa.resolve(*val);
+            Terminator::Switch { val: ur, .. } | Terminator::IndirectJump { target: ur, .. } => {
+                let ur = ssa.resolve(*ur);
                 non_ret_uses.insert(ur);
                 non_store_addr_uses.insert(ur);
             }
@@ -2965,7 +3137,7 @@ fn mark_live_values(ssa: &mut SsaFunc) {
                     wl.push_back(c);
                 }
             }
-            Terminator::Switch { val, .. } => {
+            Terminator::Switch { val, .. } | Terminator::IndirectJump { target: val, .. } => {
                 let v = ssa.resolve(*val);
                 if live.insert(v) {
                     wl.push_back(v);

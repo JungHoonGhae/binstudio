@@ -720,7 +720,7 @@ fn enqueue_succ_edges(
                 }
             }
         }
-        Terminator::Ret(_) | Terminator::Trap => {}
+        Terminator::Ret(_) | Terminator::Trap | Terminator::IndirectJump { .. } => {}
     }
 }
 

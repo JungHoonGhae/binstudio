@@ -1238,6 +1238,19 @@ impl StudioBehavior<'_> {
                 ui.separator();
                 match db.decompile_function(func_id) {
                     Ok(dec) => {
+                        if !dec.warnings.is_empty() {
+                            let n = dec.warnings.len();
+                            ui.label(
+                                RichText::new(format!(
+                                    "{n} warning{}: the C is incomplete where it says WARNING",
+                                    if n == 1 { "" } else { "s" }
+                                ))
+                                .strong()
+                                .color(theme::INK_EMPHASIS),
+                            )
+                            .on_hover_text(dec.warnings.join("\n"));
+                            ui.separator();
+                        }
                         for line in &dec.lines {
                             self.pseudocode_lines_out.push(line.text.clone());
                         }

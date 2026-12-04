@@ -1357,6 +1357,7 @@ fn cmd_decompile(
             line_to_rva: Option<Vec<Option<u64>>>,
             c_code: String,
             warnings: &'a [String],
+            warning_count: usize,
             total_count: usize,
             returned_count: usize,
             truncated: bool,
@@ -1373,6 +1374,7 @@ fn cmd_decompile(
             line_to_rva: page_rvas,
             c_code: page_code,
             warnings: &decompiled.warnings,
+            warning_count: decompiled.warnings.len(),
             total_count,
             returned_count: page_lines.len(),
             truncated,
@@ -1380,6 +1382,9 @@ fn cmd_decompile(
         });
     }
 
+    for warning in &decompiled.warnings {
+        outln!("/* WARNING: {warning} */")?;
+    }
     outln!("{page_code}")?;
     Ok(())
 }
@@ -1431,6 +1436,8 @@ fn cmd_decompile_batch(
         signature: String,
         line_count: usize,
         c_bytes: usize,
+        warning_count: usize,
+        warnings: Vec<String>,
     }
 
     let run_batch = || -> Result<(f64, Vec<BatchItem>), CliError> {
@@ -1454,6 +1461,8 @@ fn cmd_decompile_batch(
                     signature: dec.signature.clone(),
                     line_count: dec.lines.len(),
                     c_bytes: dec.c_code.len(),
+                    warning_count: dec.warnings.len(),
+                    warnings: dec.warnings.clone(),
                 })
             })
             .collect::<Result<Vec<_>, CliError>>()?;

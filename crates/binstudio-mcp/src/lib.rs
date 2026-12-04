@@ -957,6 +957,7 @@ impl BinStudioMcp {
                     "c_code": c_code,
                     "line_to_rva": line_to_rva,
                     "warnings": decompiled.warnings,
+                    "warning_count": decompiled.warnings.len(),
                     "total_count": total_count,
                     "returned_count": slice.len(),
                     "truncated": is_truncated,
