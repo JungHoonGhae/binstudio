@@ -752,3 +752,59 @@ fn test_cli_live_session_attach_and_mcp_bridge() {
         handle.shutdown().await.expect("shutdown HTTP server");
     });
 }
+
+#[test]
+fn test_cli_bench_load_parse_only_and_batch_decompile_addrs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin_path = compile_cli_fixture(dir.path());
+    let bin_str = bin_path.to_str().expect("utf8 path");
+
+    let parse_only = run_hexveil_json(&[
+        "bench-load",
+        bin_str,
+        "--runs",
+        "2",
+        "--parse-only",
+        "--json",
+    ]);
+    assert_eq!(parse_only["parse_only"].as_bool(), Some(true));
+    assert_eq!(parse_only["samples"][0]["stage2_ms"].as_f64(), Some(0.0));
+    assert_eq!(parse_only["stats"]["xref_count"].as_u64(), Some(0));
+    assert!(parse_only["stats"]["function_count"].as_u64().unwrap() >= 3);
+
+    let funcs = run_hexveil_json(&["funcs", bin_str, "--sort", "size", "--limit", "2", "--json"]);
+    let f0 = funcs["functions"][0]["rva"].as_str().unwrap().to_string();
+    let f1 = funcs["functions"][1]["rva"].as_str().unwrap().to_string();
+
+    let csv_arg = format!("{f0},{f1}");
+    let batch_csv = run_hexveil_json(&[
+        "decompile",
+        bin_str,
+        "--addrs",
+        &csv_arg,
+        "--threads",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(batch_csv["count"].as_u64(), Some(2));
+    assert_eq!(batch_csv["results"].as_array().unwrap().len(), 2);
+    for item in batch_csv["results"].as_array().unwrap() {
+        assert!(item["line_count"].as_u64().unwrap() >= 1);
+        assert!(item["c_bytes"].as_u64().unwrap() > 0);
+    }
+
+    let addrs_file = dir.path().join("addrs.txt");
+    std::fs::write(&addrs_file, format!("{f0}\n{f1}\n")).unwrap();
+    let file_arg = format!("@{}", addrs_file.display());
+    let batch_file = run_hexveil_json(&[
+        "decompile",
+        bin_str,
+        "--addrs",
+        &file_arg,
+        "--threads",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(batch_file["count"].as_u64(), Some(2));
+    assert_eq!(batch_file["results"].as_array().unwrap().len(), 2);
+}

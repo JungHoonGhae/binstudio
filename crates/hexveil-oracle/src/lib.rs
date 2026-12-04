@@ -1,11 +1,26 @@
-//! Headless decompiler correctness oracle, v0.1 Spec #12 gate evaluator,
-//! and `clang -fsyntax-only` C pseudocode syntax checker.
+//! Headless decompiler correctness oracle, multi-arch corpus builder,
+//! Spec #12 gate evaluator, and `clang -fsyntax-only` C syntax/AST checker.
+
+pub mod builder;
+pub mod ground_truth;
+pub mod scorer;
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use builder::{CorpusToolchains, build_corpus};
+pub use ground_truth::{
+    AstFuncInfo, BinaryGroundTruth, BranchSignKind, CorpusManifest, CorpusManifestEntry,
+    CorpusTarget, FuncGroundTruth, RefBranchTruth, RefCallTruth,
+};
+pub use scorer::{
+    BinaryReportSummary, CorpusOracleReportV1, OptLevelAggregates, OracleAggregates,
+    RegressionEntry, WorstFunctionReport, compare_reports, run_corpus_oracle,
+};
 
 /// Canonical report schema version emitted by `hexveil-oracle`.
 pub const SCHEMA_VERSION_V1: &str = "oracle-report.v1";
@@ -17,11 +32,15 @@ pub enum OptLevel {
     O2,
 }
 
-/// Errors produced while probing C syntax or loading binaries in the oracle CLI.
+/// Errors produced while building corpus fixtures, probing C syntax, or running the oracle.
 #[derive(Debug, Error)]
 pub enum OracleError {
     #[error("failed to invoke C syntax checker `{0}`: {1}")]
     CompilerUnavailable(String, #[source] std::io::Error),
+    #[error("I/O error on {0}: {1}")]
+    Io(PathBuf, #[source] std::io::Error),
+    #[error("oracle build/extract error: {0}")]
+    BuildFailed(String),
     #[error("loader error: {0}")]
     Loader(#[from] hexveil_loader::LoaderError),
     #[error("decompile error: {0}")]
@@ -120,7 +139,7 @@ pub struct OracleGateFailure {
     pub expected: String,
 }
 
-/// Version 1 machine-readable oracle report matching `oracle-report.v1`.
+/// Version 1 single-binary oracle report matching `oracle-report.v1`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OracleReportV1 {
     pub schema_version: String,
@@ -282,6 +301,8 @@ pub fn check_c_syntax_with_clang(c_code: &str) -> Result<bool, OracleError> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     #[test]
@@ -351,6 +372,106 @@ mod tests {
         assert_eq!(
             count_placeholders("int f(void) { /* UNIMPL */ return 0; }"),
             1
+        );
+    }
+
+    #[test]
+    fn test_clang_ast_json_extracts_cyclomatic_and_gotos() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("ast_probe.c");
+        std::fs::write(
+            &src,
+            "#include <stdint.h>\n\
+             int32_t probe(int32_t a, int32_t b) {\n\
+               if (a > 0 && b > 0) return 1;\n\
+               if (a < 0) goto err;\n\
+               return 0;\n\
+             err:\n\
+               return -1;\n\
+             }\n",
+        )
+        .unwrap();
+        let target = if cfg!(target_os = "macos") {
+            CorpusTarget::Arm64MachO
+        } else {
+            CorpusTarget::X86_64Elf
+        };
+        let funcs = ground_truth::extract_clang_ast_truth(&src, target).unwrap();
+        let p = funcs.iter().find(|f| f.name == "probe").expect("probe fn");
+        assert_eq!(p.param_count, 2);
+        assert!(!p.returns_void);
+        assert_eq!(p.source_gotos, 1);
+        assert_eq!(p.source_cyclomatic, 4);
+    }
+
+    #[test]
+    fn test_compare_reports_enforces_max_drop() {
+        let base_m = OracleMetrics::default();
+        let cur_m = OracleMetrics {
+            cfg_edge_recall: 0.995,
+            ..OracleMetrics::default()
+        };
+
+        let mk_report = |m_o0: OracleMetrics, m_o2: OracleMetrics| CorpusOracleReportV1 {
+            schema_version: SCHEMA_VERSION_V1.to_string(),
+            commit: "abc".into(),
+            timestamp_utc: "2026-12-04T00:00:00Z".into(),
+            host_arch: "test".into(),
+            passed: true,
+            aggregates: OracleAggregates {
+                total_binaries: 1,
+                total_functions: 1,
+                by_opt_level: OptLevelAggregates { o0: m_o0, o2: m_o2 },
+                by_target: Default::default(),
+            },
+            failures_o0: Vec::new(),
+            failures_o2: Vec::new(),
+            regressions: Vec::new(),
+            worst_functions: Vec::new(),
+            binaries: Vec::new(),
+        };
+
+        let base = mk_report(base_m.clone(), base_m);
+        let cur = mk_report(cur_m, OracleMetrics::default());
+        let regs = compare_reports(&base, &cur, 0.002);
+        assert_eq!(regs.len(), 1);
+        assert_eq!(regs[0].metric, "cfg_edge_recall");
+        assert_eq!(regs[0].opt_level, OptLevel::O0);
+    }
+
+    #[test]
+    fn test_end_to_end_oracle_build_and_run_mini_fixture() {
+        let dir = tempfile::tempdir().unwrap();
+        let corpus_dir = dir.path().join("corpus");
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir_all(&corpus_dir).unwrap();
+        std::fs::write(
+            corpus_dir.join("mini.c"),
+            "#include <stdint.h>\n\
+             __attribute__((noinline)) int32_t add_pair(int32_t a, int32_t b) { return a + b; }\n\
+             int main(void) { volatile int32_t x = 3; return add_pair(x, 4) == 7 ? 0 : 1; }\n",
+        )
+        .unwrap();
+
+        let tools = CorpusToolchains::discover();
+        let native_target = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            vec![CorpusTarget::Arm64MachO]
+        } else if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && tools.elf_x64_gcc.is_some()
+        {
+            vec![CorpusTarget::X86_64Elf]
+        } else {
+            return;
+        };
+
+        let manifest = build_corpus(&corpus_dir, &out_dir, Some(&native_target)).unwrap();
+        assert_eq!(manifest.entries.len(), 2);
+        let report = run_corpus_oracle(Path::new(&out_dir.join("corpus-manifest.json"))).unwrap();
+        assert_eq!(report.aggregates.total_binaries, 2);
+        assert!(
+            report.aggregates.by_opt_level.o0.c_syntax_validity_rate >= 1.0 - 1e-6,
+            "mini fixture O0 syntax errors: {:?}",
+            report.worst_functions
         );
     }
 }

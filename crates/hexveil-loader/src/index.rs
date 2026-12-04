@@ -242,6 +242,79 @@ impl std::fmt::Debug for BinaryIndex {
 }
 
 impl BinaryIndex {
+    /// Opens, maps, and parses container headers/sections/symbols without instruction scanning.
+    pub fn parse_headers_only(path: &Path, opts: &LoadOptions) -> Result<Self, LoaderError> {
+        let total_t0 = Instant::now();
+        let t0 = Instant::now();
+        let backing = open_backing(path, opts.no_mmap)?;
+        let built = {
+            let raw = backing.as_slice();
+            let parsed = parse_binary(raw, opts.pdb_path.as_deref())?;
+            let stage0_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let t1 = Instant::now();
+            let (functions, string_arena, _) = build_initial_functions(&parsed);
+            let stage1_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            let code_bytes: usize = parsed.exec_sections.iter().map(|s| s.bytes.len()).sum();
+            let total_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
+            let stats = IndexStats {
+                file_bytes: raw.len(),
+                code_bytes,
+                function_count: functions.len(),
+                ..IndexStats::default()
+            };
+            let timings = IndexTimings {
+                stage0_ms,
+                stage1_ms,
+                stage2_ms: 0.0,
+                stage3_ms: 0.0,
+                total_ms,
+            };
+            let ParsedBinary {
+                format,
+                arch,
+                is_arm64e,
+                image_base,
+                entry_va,
+                fat_slices,
+                slice_range,
+                sections,
+                import_stubs,
+                imports_by_got_va,
+                pdb_path,
+                metrics,
+                ..
+            } = parsed;
+            let n_funcs = functions.len();
+            BuiltIndexParts {
+                binary_sha256: [0u8; 32],
+                format,
+                arch,
+                is_arm64e,
+                image_base,
+                entry_va,
+                fat_slices,
+                sections,
+                functions,
+                strings: Vec::new(),
+                xrefs_by_to: Vec::new(),
+                func_out_offsets: vec![0u32; n_funcs + 1],
+                func_out_targets: Vec::new(),
+                func_in_offsets: vec![0u32; n_funcs + 1],
+                func_in_callers: Vec::new(),
+                external_names: Vec::new(),
+                string_arena,
+                import_stubs,
+                imports_by_got_va,
+                pdb_path,
+                metrics,
+                timings,
+                stats,
+                slice_range,
+            }
+        };
+        Ok(built.into_index(backing))
+    }
+
     /// Opens, maps, parses, and parallel-indexes a binary from disk.
     pub fn open(path: &Path, opts: &LoadOptions) -> Result<Self, LoaderError> {
         let total_t0 = Instant::now();
@@ -630,37 +703,40 @@ fn build_index_parts(
     );
     let stage1_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
-    // Stage 2: parallel decode + thread-local xref scanning
+    // Stage 2 & 3: parallel decode + transitive call-target discovery fixpoint (up to 8 passes).
     let t2 = Instant::now();
-    let (batch_xrefs, batch_calls, inst_count, adrp_count, adrp_resolved_count) =
+    let (mut batch_xrefs, mut batch_calls, mut inst_count, mut adrp_count, mut adrp_resolved_count) =
         scan_functions_parallel(&parsed, &functions);
     let stage2_ms = t2.elapsed().as_secs_f64() * 1000.0;
 
-    // Stage 3: discover unseeded call targets, merge + parallel sort xrefs, build forward & reverse CSR
     let t3 = Instant::now();
-    let mut extra_targets = Vec::new();
-    let mut seen_extra = FxHashSet::default();
-    for targets in &batch_calls {
-        for &target in targets {
-            if !existing_starts.contains(&target)
-                && !parsed.import_stubs.contains_key(&target)
-                && parsed.is_exec_va(target)
-                && seen_extra.insert(target)
-            {
-                extra_targets.push(target);
+    let mut existing_starts = existing_starts;
+    let mut discovered_extra_funcs = 0usize;
+    for _pass in 0..8 {
+        let mut new_targets = Vec::new();
+        for targets in &batch_calls {
+            for &target in targets {
+                if !existing_starts.contains(&target)
+                    && !parsed.import_stubs.contains_key(&target)
+                    && parsed.is_exec_va(target)
+                    && existing_starts.insert(target)
+                {
+                    new_targets.push(target);
+                }
             }
         }
-    }
-    let discovered_extra_funcs = extra_targets.len();
-    if !extra_targets.is_empty() {
-        for target in extra_targets {
+        if new_targets.is_empty() {
+            break;
+        }
+        discovered_extra_funcs += new_targets.len();
+        for target in new_targets {
             let name = format!("sub_{target:x}");
             let name_off = string_arena.len() as u32;
             let name_len = name.len() as u32;
             string_arena.extend_from_slice(name.as_bytes());
             functions.push(FunctionRecord {
                 start_va: target,
-                end_va: target + 4,
+                end_va: 0,
                 name_off,
                 name_len,
                 flags: SeedSource::CallTarget as u32,
@@ -669,6 +745,12 @@ fn build_index_parts(
         }
         functions.par_sort_unstable_by_key(|f| f.start_va);
         fill_function_ends(&parsed, &mut functions);
+        let res = scan_functions_parallel(&parsed, &functions);
+        batch_xrefs = res.0;
+        batch_calls = res.1;
+        inst_count = res.2;
+        adrp_count = res.3;
+        adrp_resolved_count = res.4;
     }
 
     let total_xrefs: usize = batch_xrefs.iter().map(Vec::len).sum();

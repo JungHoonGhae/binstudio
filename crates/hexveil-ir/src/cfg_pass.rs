@@ -270,18 +270,24 @@ pub fn recompute_cfg_links(blocks: &mut [LowBlock]) {
 pub fn compute_low_rpo(blocks: &[LowBlock]) -> Vec<usize> {
     let mut visited = vec![false; blocks.len()];
     let mut postorder = Vec::with_capacity(blocks.len());
-    fn dfs(u: usize, blocks: &[LowBlock], visited: &mut [bool], out: &mut Vec<usize>) {
-        if u >= blocks.len() || visited[u] {
-            return;
-        }
-        visited[u] = true;
-        for &s in &blocks[u].succs {
-            dfs(s, blocks, visited, out);
-        }
-        out.push(u);
-    }
     if !blocks.is_empty() {
-        dfs(0, blocks, &mut visited, &mut postorder);
+        let mut stack = vec![(0usize, 0usize)];
+        visited[0] = true;
+        while let Some(&(u, si)) = stack.last() {
+            if si < blocks[u].succs.len() {
+                if let Some(top) = stack.last_mut() {
+                    top.1 = si + 1;
+                }
+                let s = blocks[u].succs[si];
+                if s < blocks.len() && !visited[s] {
+                    visited[s] = true;
+                    stack.push((s, 0));
+                }
+            } else {
+                stack.pop();
+                postorder.push(u);
+            }
+        }
     }
     postorder.reverse();
     postorder
@@ -510,9 +516,19 @@ fn collect_non_page_global_addrs(kind: &LowInsnKind, pages: &mut FxHashSet<u64>)
                 rhs: val,
                 ..
             }
+            | LowExpr::VecUzp2 {
+                lhs: base,
+                rhs: val,
+                ..
+            }
             | LowExpr::VecInsertLane { vec: base, val, .. } => {
                 walk(base, pages);
                 walk(val, pages);
+            }
+            LowExpr::VecDot { acc, lhs, rhs, .. } => {
+                walk(acc, pages);
+                walk(lhs, pages);
+                walk(rhs, pages);
             }
             LowExpr::VecShuffle { lhs, rhs, .. } => {
                 walk(lhs, pages);
@@ -586,7 +602,8 @@ fn rewrite_adrp_uses(
             LowFlagOp::Sub { lhs, rhs, .. }
             | LowFlagOp::Add { lhs, rhs, .. }
             | LowFlagOp::And { lhs, rhs, .. }
-            | LowFlagOp::Ccmp { lhs, rhs, .. } => {
+            | LowFlagOp::Ccmp { lhs, rhs, .. }
+            | LowFlagOp::FloatCmp { lhs, rhs, .. } => {
                 rewrite_adrp_expr(lhs, state, resolved_adrps);
                 rewrite_adrp_expr(rhs, state, resolved_adrps);
             }
@@ -640,9 +657,19 @@ fn rewrite_adrp_expr(
             rhs: val,
             ..
         }
+        | LowExpr::VecUzp2 {
+            lhs: base,
+            rhs: val,
+            ..
+        }
         | LowExpr::VecInsertLane { vec: base, val, .. } => {
             rewrite_adrp_expr(base, state, resolved_adrps);
             rewrite_adrp_expr(val, state, resolved_adrps);
+        }
+        LowExpr::VecDot { acc, lhs, rhs, .. } => {
+            rewrite_adrp_expr(acc, state, resolved_adrps);
+            rewrite_adrp_expr(lhs, state, resolved_adrps);
+            rewrite_adrp_expr(rhs, state, resolved_adrps);
         }
         LowExpr::VecShuffle { lhs, rhs, .. } => {
             rewrite_adrp_expr(lhs, state, resolved_adrps);
@@ -800,33 +827,50 @@ fn low_tarjan_sccs(blocks: &[LowBlock], rpo: &[usize]) -> Vec<Vec<usize>> {
         stack: Vec<usize>,
     }
 
-    fn strongconnect(v: usize, blocks: &[LowBlock], st: &mut State, out: &mut Vec<Vec<usize>>) {
+    fn strongconnect(start: usize, blocks: &[LowBlock], st: &mut State, out: &mut Vec<Vec<usize>>) {
+        let mut frames: Vec<(usize, usize)> = Vec::new();
         let idx = st.next_idx;
         st.next_idx += 1;
-        st.indices[v] = idx;
-        st.lowlink[v] = idx;
-        st.stack.push(v);
-        st.on_stack[v] = true;
+        st.indices[start] = idx;
+        st.lowlink[start] = idx;
+        st.stack.push(start);
+        st.on_stack[start] = true;
+        frames.push((start, 0));
 
-        for &w in &blocks[v].succs {
-            if st.indices[w] == usize::MAX {
-                strongconnect(w, blocks, st, out);
-                st.lowlink[v] = st.lowlink[v].min(st.lowlink[w]);
-            } else if st.on_stack[w] {
-                st.lowlink[v] = st.lowlink[v].min(st.indices[w]);
-            }
-        }
-
-        if st.lowlink[v] == idx {
-            let mut comp = Vec::new();
-            while let Some(w) = st.stack.pop() {
-                st.on_stack[w] = false;
-                comp.push(w);
-                if w == v {
-                    break;
+        while let Some(&(v, si)) = frames.last() {
+            if si < blocks[v].succs.len() {
+                if let Some(top) = frames.last_mut() {
+                    top.1 = si + 1;
+                }
+                let w = blocks[v].succs[si];
+                if st.indices[w] == usize::MAX {
+                    let w_idx = st.next_idx;
+                    st.next_idx += 1;
+                    st.indices[w] = w_idx;
+                    st.lowlink[w] = w_idx;
+                    st.stack.push(w);
+                    st.on_stack[w] = true;
+                    frames.push((w, 0));
+                } else if st.on_stack[w] {
+                    st.lowlink[v] = st.lowlink[v].min(st.indices[w]);
+                }
+            } else {
+                frames.pop();
+                if st.lowlink[v] == st.indices[v] {
+                    let mut comp = Vec::new();
+                    while let Some(w) = st.stack.pop() {
+                        st.on_stack[w] = false;
+                        comp.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    out.push(comp);
+                }
+                if let Some(&(parent, _)) = frames.last() {
+                    st.lowlink[parent] = st.lowlink[parent].min(st.lowlink[v]);
                 }
             }
-            out.push(comp);
         }
     }
 

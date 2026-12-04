@@ -57,6 +57,11 @@ pub enum LowFlagOp {
         width: Width,
         is_add: bool,
     },
+    FloatCmp {
+        lhs: Box<LowExpr>,
+        rhs: Box<LowExpr>,
+        width: Width,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -105,6 +110,19 @@ pub enum LowExpr {
         lhs: Box<LowExpr>,
         rhs: Box<LowExpr>,
         elem: Width,
+        lanes: u8,
+    },
+    VecUzp2 {
+        lhs: Box<LowExpr>,
+        rhs: Box<LowExpr>,
+        elem: Width,
+        lanes: u8,
+    },
+    VecDot {
+        acc: Box<LowExpr>,
+        lhs: Box<LowExpr>,
+        rhs: Box<LowExpr>,
+        signed: bool,
         lanes: u8,
     },
     VecShuffle {

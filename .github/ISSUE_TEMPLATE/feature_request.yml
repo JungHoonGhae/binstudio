@@ -1,0 +1,33 @@
+name: Feature request
+description: Propose a new capability, architecture target, MCP tool, or UI improvement
+title: '[feature]: '
+labels: ['needs-triage']
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to accomplish, and what blocks or slows you down today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the desired behavior from a user or AI-agent perspective.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing CLI/MCP workarounds or design trade-offs you explored.
+
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution
+      options:
+        - label: I am willing to open a pull request for this (following MIT OR Apache-2.0)

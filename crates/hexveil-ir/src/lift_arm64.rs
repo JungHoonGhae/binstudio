@@ -149,7 +149,7 @@ fn vec_arrangement(rop: &RegOperand) -> Option<(Width, u8)> {
 
 fn read_gp_slice(id: u16, rw: Width, target_w: Width) -> LowExpr {
     if id >= REG_VEC_BASE {
-        return LowExpr::Reg(id, rw);
+        return LowExpr::Reg(id, target_w);
     }
     let raw = if rw == Width::B64 {
         LowExpr::Reg(id, Width::B64)
@@ -292,6 +292,24 @@ fn read_op_expr(op: &Operand, width: Width) -> LowExpr {
                 }
             }
             LowExpr::Const((v as u64) & width.mask(), width)
+        }
+        Operand::FpImm {
+            value,
+            width: fp_w,
+            bits,
+        } => {
+            let raw = if width == Width::B32 {
+                if *fp_w == 32 && *bits != 0 {
+                    *bits & 0xffff_ffff
+                } else {
+                    (*value as f32).to_bits() as u64
+                }
+            } else if *fp_w == 64 && *bits != 0 {
+                *bits
+            } else {
+                value.to_bits()
+            };
+            LowExpr::Const(raw, width)
         }
         Operand::Label { .. } => LowExpr::Const(0, width),
         other => LowExpr::Intrinsic(format!("{other:?}")),
@@ -786,6 +804,368 @@ fn lift_one_arm64(
                         },
                     },
                 });
+            }
+        }
+        Mnemonic::Uzp2 => {
+            if let (Some(Operand::Reg(rd)), Some(Operand::Reg(rn)), Some(Operand::Reg(rm))) =
+                (ops.first(), ops.get(1), ops.get(2))
+                && let Some((rd_id, _, _)) = reg_to_id_width(rd.reg)
+                && let Some((rn_id, _, _)) = reg_to_id_width(rn.reg)
+                && let Some((rm_id, _, _)) = reg_to_id_width(rm.reg)
+                && let Some((elem, lanes)) = vec_arrangement(rd)
+            {
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::Assign {
+                        dst: rd_id,
+                        expr: LowExpr::VecUzp2 {
+                            lhs: Box::new(LowExpr::Reg(rn_id, Width::B128)),
+                            rhs: Box::new(LowExpr::Reg(rm_id, Width::B128)),
+                            elem,
+                            lanes,
+                        },
+                    },
+                });
+            }
+        }
+        Mnemonic::Cnt => {
+            if let (Some(Operand::Reg(rd)), Some(Operand::Reg(rn))) = (ops.first(), ops.get(1))
+                && let Some((rd_id, _, _)) = reg_to_id_width(rd.reg)
+                && let Some((rn_id, _, _)) = reg_to_id_width(rn.reg)
+            {
+                let ext = LowExpr::VecExtractLane {
+                    vec: Box::new(LowExpr::Reg(rn_id, Width::B128)),
+                    lane: 0,
+                    elem: Width::B64,
+                };
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::Assign {
+                        dst: rd_id,
+                        expr: LowExpr::UnaryOp(UnKind::Popcount, Box::new(ext), Width::B64),
+                    },
+                });
+            }
+        }
+        Mnemonic::Sxtl | Mnemonic::Uxtl => {
+            if let (Some(Operand::Reg(rd)), Some(Operand::Reg(rn))) = (ops.first(), ops.get(1))
+                && let Some((rd_id, _, _)) = reg_to_id_width(rd.reg)
+                && let Some((rn_id, _, _)) = reg_to_id_width(rn.reg)
+                && let Some((dst_elem, dst_lanes)) = vec_arrangement(rd)
+            {
+                let src_elem = vec_arrangement(rn)
+                    .map(|(e, _)| e)
+                    .unwrap_or(match dst_elem {
+                        Width::B64 => Width::B32,
+                        Width::B32 => Width::B16,
+                        _ => Width::B8,
+                    });
+                let ext = LowExpr::VecExtractLane {
+                    vec: Box::new(LowExpr::Reg(rn_id, Width::B128)),
+                    lane: 0,
+                    elem: src_elem,
+                };
+                let uk = if mn == Mnemonic::Sxtl {
+                    UnKind::Sext
+                } else {
+                    UnKind::Zext
+                };
+                let widened = LowExpr::UnaryOp(uk, Box::new(ext), dst_elem);
+                let zvec = LowExpr::VecSplat {
+                    val: Box::new(LowExpr::Const(0, dst_elem)),
+                    elem: dst_elem,
+                    lanes: dst_lanes,
+                };
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::Assign {
+                        dst: rd_id,
+                        expr: LowExpr::VecInsertLane {
+                            vec: Box::new(zvec),
+                            val: Box::new(widened),
+                            lane: 0,
+                            elem: dst_elem,
+                            lanes: dst_lanes,
+                        },
+                    },
+                });
+            }
+        }
+        Mnemonic::Udot | Mnemonic::Sdot => {
+            if let (Some(Operand::Reg(rd)), Some(Operand::Reg(rn)), Some(Operand::Reg(rm))) =
+                (ops.first(), ops.get(1), ops.get(2))
+                && let Some((rd_id, _, _)) = reg_to_id_width(rd.reg)
+                && let Some((rn_id, _, _)) = reg_to_id_width(rn.reg)
+                && let Some((rm_id, _, _)) = reg_to_id_width(rm.reg)
+            {
+                let lanes = vec_arrangement(rd).map(|(_, l)| l).unwrap_or(4);
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::Assign {
+                        dst: rd_id,
+                        expr: LowExpr::VecDot {
+                            acc: Box::new(LowExpr::Reg(rd_id, Width::B128)),
+                            lhs: Box::new(LowExpr::Reg(rn_id, Width::B128)),
+                            rhs: Box::new(LowExpr::Reg(rm_id, Width::B128)),
+                            signed: mn == Mnemonic::Sdot,
+                            lanes,
+                        },
+                    },
+                });
+            }
+        }
+        Mnemonic::Ld2 => {
+            if let (Some(Operand::List(list)), Some(Operand::Mem(m))) = (ops.first(), ops.get(1))
+                && list.len >= 2
+                && let (Some((r1_id, _, _)), Some((r2_id, _, _))) =
+                    (reg_to_id_width(list.regs[0]), reg_to_id_width(list.regs[1]))
+            {
+                let (elem, lanes) = list
+                    .arrangement
+                    .map(|a| {
+                        (
+                            elem_width_to_width(a.element_width()),
+                            a.lanes().unwrap_or(16),
+                        )
+                    })
+                    .unwrap_or((Width::B8, 16));
+                let total_bytes = 2 * elem.bytes() * u32::from(lanes);
+                let (addr_expr, _, wb) = lift_mem_addr(m, adrp_pages);
+                if m.writeback == Writeback::Pre
+                    && let Some((base_id, off)) = wb
+                {
+                    emit_mem_writeback(va, base_id, off, frame, insns);
+                }
+                let base1 = if m.writeback == Writeback::Post {
+                    LowExpr::Reg(
+                        reg_to_id_width(m.base).map(|x| x.0).unwrap_or(ARM64_SP),
+                        Width::B64,
+                    )
+                } else {
+                    addr_expr
+                };
+                let lo = LowExpr::Load(Box::new(base1.clone()), Width::B128);
+                let uzp_lanes = ((128 / elem.bits()).max(1)) as u8;
+                let hi = if total_bytes > 16 {
+                    let base2 = LowExpr::BinOp(
+                        BinKind::Add,
+                        Box::new(base1),
+                        Box::new(LowExpr::Const(16, Width::B64)),
+                        Width::B64,
+                    );
+                    LowExpr::Load(Box::new(base2), Width::B128)
+                } else {
+                    LowExpr::VecSplat {
+                        val: Box::new(LowExpr::Const(0, elem)),
+                        elem,
+                        lanes: uzp_lanes,
+                    }
+                };
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::Assign {
+                        dst: r1_id,
+                        expr: LowExpr::VecUzp1 {
+                            lhs: Box::new(lo.clone()),
+                            rhs: Box::new(hi.clone()),
+                            elem,
+                            lanes: uzp_lanes,
+                        },
+                    },
+                });
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::Assign {
+                        dst: r2_id,
+                        expr: LowExpr::VecUzp2 {
+                            lhs: Box::new(lo),
+                            rhs: Box::new(hi),
+                            elem,
+                            lanes: uzp_lanes,
+                        },
+                    },
+                });
+                if m.writeback == Writeback::Post
+                    && let Some((base_id, off)) = wb
+                {
+                    emit_mem_writeback(va, base_id, off, frame, insns);
+                }
+            }
+        }
+        Mnemonic::Fadd | Mnemonic::Fsub | Mnemonic::Fmul | Mnemonic::Fdiv => {
+            if let (Some(Operand::Reg(rd)), Some(Operand::Reg(rn)), Some(Operand::Reg(rm))) =
+                (ops.first(), ops.get(1), ops.get(2))
+                && let Some((elem, lanes)) = vec_arrangement(rd)
+                && let (Some((rd_id, _, _)), Some((rn_id, _, _)), Some((rm_id, _, _))) = (
+                    reg_to_id_width(rd.reg),
+                    reg_to_id_width(rn.reg),
+                    reg_to_id_width(rm.reg),
+                )
+            {
+                let kind = match mn {
+                    Mnemonic::Fadd => BinKind::FAdd,
+                    Mnemonic::Fsub => BinKind::FSub,
+                    Mnemonic::Fmul => BinKind::FMul,
+                    Mnemonic::Fdiv => BinKind::FDiv,
+                    _ => unreachable!(),
+                };
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::Assign {
+                        dst: rd_id,
+                        expr: LowExpr::VecBinOp {
+                            kind,
+                            lhs: Box::new(LowExpr::Reg(rn_id, Width::B128)),
+                            rhs: Box::new(LowExpr::Reg(rm_id, Width::B128)),
+                            elem,
+                            lanes,
+                        },
+                    },
+                });
+                return;
+            }
+            if let (Some(a), Some(b)) = (ops.get(1), ops.get(2)) {
+                let kind = match mn {
+                    Mnemonic::Fadd => BinKind::FAdd,
+                    Mnemonic::Fsub => BinKind::FSub,
+                    Mnemonic::Fmul => BinKind::FMul,
+                    Mnemonic::Fdiv => BinKind::FDiv,
+                    _ => unreachable!(),
+                };
+                let expr = LowExpr::BinOp(
+                    kind,
+                    Box::new(read_op_expr(a, dst_w)),
+                    Box::new(read_op_expr(b, dst_w)),
+                    dst_w,
+                );
+                emit_assign(ops.first(), expr, va, adrp_pages, insns);
+            }
+        }
+        Mnemonic::Fmadd | Mnemonic::Fmsub | Mnemonic::Fnmadd | Mnemonic::Fnmsub => {
+            if let (Some(a), Some(b), Some(c)) = (ops.get(1), ops.get(2), ops.get(3)) {
+                let prod = LowExpr::BinOp(
+                    BinKind::FMul,
+                    Box::new(read_op_expr(a, dst_w)),
+                    Box::new(read_op_expr(b, dst_w)),
+                    dst_w,
+                );
+                let c_expr = read_op_expr(c, dst_w);
+                let expr = match mn {
+                    Mnemonic::Fmadd => {
+                        LowExpr::BinOp(BinKind::FAdd, Box::new(c_expr), Box::new(prod), dst_w)
+                    }
+                    Mnemonic::Fmsub => {
+                        LowExpr::BinOp(BinKind::FSub, Box::new(c_expr), Box::new(prod), dst_w)
+                    }
+                    Mnemonic::Fnmsub => {
+                        LowExpr::BinOp(BinKind::FSub, Box::new(prod), Box::new(c_expr), dst_w)
+                    }
+                    Mnemonic::Fnmadd => LowExpr::UnaryOp(
+                        UnKind::FNeg,
+                        Box::new(LowExpr::BinOp(
+                            BinKind::FAdd,
+                            Box::new(c_expr),
+                            Box::new(prod),
+                            dst_w,
+                        )),
+                        dst_w,
+                    ),
+                    _ => unreachable!(),
+                };
+                emit_assign(ops.first(), expr, va, adrp_pages, insns);
+            }
+        }
+        Mnemonic::Fneg | Mnemonic::Fabs => {
+            if let Some(a) = ops.get(1) {
+                let uk = if mn == Mnemonic::Fneg {
+                    UnKind::FNeg
+                } else {
+                    UnKind::FAbs
+                };
+                let expr = LowExpr::UnaryOp(uk, Box::new(read_op_expr(a, dst_w)), dst_w);
+                emit_assign(ops.first(), expr, va, adrp_pages, insns);
+            }
+        }
+        Mnemonic::Scvtf | Mnemonic::Ucvtf => {
+            if let Some(Operand::Reg(rn)) = ops.get(1)
+                && let Some((rn_id, rn_w, _)) = reg_to_id_width(rn.reg)
+            {
+                let uk = if mn == Mnemonic::Scvtf {
+                    UnKind::IntToFloat
+                } else {
+                    UnKind::UintToFloat
+                };
+                let src_expr = if rn_id >= REG_VEC_BASE {
+                    LowExpr::VecExtractLane {
+                        vec: Box::new(LowExpr::Reg(rn_id, Width::B128)),
+                        lane: 0,
+                        elem: rn_w,
+                    }
+                } else {
+                    read_reg_expr(rn, Some(rn_w))
+                };
+                let expr = LowExpr::UnaryOp(uk, Box::new(src_expr), dst_w);
+                emit_assign(ops.first(), expr, va, adrp_pages, insns);
+            }
+        }
+        Mnemonic::Fcvtzs
+        | Mnemonic::Fcvtzu
+        | Mnemonic::Fcvtns
+        | Mnemonic::Fcvtms
+        | Mnemonic::Fcvtps
+        | Mnemonic::Fcvtas => {
+            if let Some(Operand::Reg(rn)) = ops.get(1)
+                && let Some((_, rn_w, _)) = reg_to_id_width(rn.reg)
+            {
+                let uk = if matches!(mn, Mnemonic::Fcvtzu) {
+                    UnKind::FloatToUint
+                } else {
+                    UnKind::FloatToInt
+                };
+                let expr = LowExpr::UnaryOp(uk, Box::new(read_reg_expr(rn, Some(rn_w))), dst_w);
+                emit_assign(ops.first(), expr, va, adrp_pages, insns);
+            }
+        }
+        Mnemonic::Fcvt => {
+            if let Some(Operand::Reg(rn)) = ops.get(1)
+                && let Some((_, rn_w, _)) = reg_to_id_width(rn.reg)
+            {
+                let expr = LowExpr::UnaryOp(
+                    UnKind::FloatCast,
+                    Box::new(read_reg_expr(rn, Some(rn_w))),
+                    dst_w,
+                );
+                emit_assign(ops.first(), expr, va, adrp_pages, insns);
+            }
+        }
+        Mnemonic::Fcmp | Mnemonic::Fcmpe => {
+            if let (Some(a), Some(b)) = (ops.first(), ops.get(1)) {
+                let w = match a {
+                    Operand::Reg(r) => reg_to_id_width(r.reg).map(|x| x.1).unwrap_or(Width::B64),
+                    _ => Width::B64,
+                };
+                let lhs = read_op_expr(a, w);
+                let rhs = read_op_expr(b, w);
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::SetFlags(LowFlagOp::FloatCmp {
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                        width: w,
+                    }),
+                });
+            }
+        }
+        Mnemonic::Fcsel => {
+            if let (Some(a), Some(b), Some(Operand::Cond(c))) = (ops.get(1), ops.get(2), ops.get(3))
+            {
+                let expr = LowExpr::Select {
+                    cond: LowCond::Flag(cond_to_pred(*c)),
+                    t_val: Box::new(read_op_expr(a, dst_w)),
+                    f_val: Box::new(read_op_expr(b, dst_w)),
+                    width: dst_w,
+                };
+                emit_assign(ops.first(), expr, va, adrp_pages, insns);
             }
         }
         Mnemonic::Ins => {

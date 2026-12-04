@@ -559,3 +559,124 @@ fn test_decompile_switch10_magic_div_and_struct_fields() {
         check_clang_syntax(dir.path(), tag, &dec_sp.c_code, "sum_struct_pair");
     }
 }
+
+#[test]
+fn test_decompile_fp_linked_list_and_switch_convergence() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("convergence.c");
+    std::fs::write(
+        &src,
+        r#"
+#include <stdint.h>
+
+__attribute__((noinline))
+double clamp_d(double x, double lo, double hi) {
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+
+struct Node {
+    int64_t val;
+    struct Node *next;
+};
+
+__attribute__((noinline))
+int64_t sum_list(const struct Node *head) {
+    int64_t s = 0;
+    while (head) {
+        s += head->val;
+        head = head->next;
+    }
+    return s;
+}
+
+__attribute__((noinline))
+int64_t dispatch_8(int x) {
+    switch (x) {
+        case 10: return 101;
+        case 20: return 203;
+        case 35: return 307;
+        case 50: return 409;
+        case 75: return 521;
+        case 90: return 631;
+        case 120: return 743;
+        case 200: return 857;
+        default: return -1;
+    }
+}
+
+int main(int argc, char **argv) {
+    (void)argv;
+    struct Node b = { 7, 0 };
+    struct Node a = { 5, &b };
+    double d = clamp_d((double)argc, 1.0, 4.0);
+    return (int)(d + (double)sum_list(&a) + (double)dispatch_8(argc * 10));
+}
+"#,
+    )
+    .unwrap();
+
+    for (opt_idx, opt) in ["-O0", "-O2"].iter().enumerate() {
+        let bin = dir.path().join(format!("conv_{opt_idx}"));
+        let st = Command::new("clang")
+            .args([opt, "-g"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .status()
+            .expect("run clang");
+        assert!(st.success(), "clang {opt} failed");
+
+        let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+
+        let clamp_id = find_func(&idx, "clamp_d");
+        let dec_clamp = decompile_function(&idx, clamp_id).unwrap();
+        assert!(
+            dec_clamp.c_code.contains("double"),
+            "expected double type in {opt} clamp_d:\n{}",
+            dec_clamp.c_code
+        );
+        assert!(
+            !dec_clamp.c_code.contains("TODO")
+                && !dec_clamp.c_code.contains("UNIMPL")
+                && !dec_clamp.c_code.contains("???"),
+            "placeholder in {opt} clamp_d:\n{}",
+            dec_clamp.c_code
+        );
+        check_clang_syntax(
+            dir.path(),
+            &format!("conv_{opt_idx}"),
+            &dec_clamp.c_code,
+            "clamp_d",
+        );
+
+        let sum_id = find_func(&idx, "sum_list");
+        let dec_sum = decompile_function(&idx, sum_id).unwrap();
+        assert!(
+            dec_sum.c_code.contains("->field_"),
+            "expected synthetic linked-list struct field access in {opt} sum_list:\n{}",
+            dec_sum.c_code
+        );
+        check_clang_syntax(
+            dir.path(),
+            &format!("conv_{opt_idx}"),
+            &dec_sum.c_code,
+            "sum_list",
+        );
+
+        let disp_id = find_func(&idx, "dispatch_8");
+        let dec_disp = decompile_function(&idx, disp_id).unwrap();
+        assert!(
+            !dec_disp.c_code.contains("goto "),
+            "unexpected goto in {opt} dispatch_8:\n{}",
+            dec_disp.c_code
+        );
+        check_clang_syntax(
+            dir.path(),
+            &format!("conv_{opt_idx}"),
+            &dec_disp.c_code,
+            "dispatch_8",
+        );
+    }
+}
