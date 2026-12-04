@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::fs::File;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use exarmo_aarch64::{
@@ -229,6 +230,7 @@ pub struct BinaryIndex {
     backing: BackingData,
     slice_range: Range<usize>,
     demangle_cache: RwLock<FxHashMap<FuncId, String>>,
+    noreturn_import_vas: OnceLock<FxHashSet<u64>>,
 }
 
 impl std::fmt::Debug for BinaryIndex {
@@ -378,6 +380,26 @@ impl BinaryIndex {
     pub fn slice_bytes(&self) -> &[u8] {
         let raw = self.backing.as_slice();
         raw.get(self.slice_range.clone()).unwrap_or(raw)
+    }
+
+    /// The import stubs and GOT slots whose symbol `is_noreturn` accepts. The set depends only on
+    /// the binary, so it is computed on the first call and kept; every call must pass the same
+    /// predicate. Decompiling a function asks for it, and scanning every import each time made
+    /// the decompile time grow with the number of imports (#76).
+    pub fn noreturn_import_vas(&self, is_noreturn: fn(&str) -> bool) -> &FxHashSet<u64> {
+        self.noreturn_import_vas.get_or_init(|| {
+            let stubs = self
+                .import_stubs
+                .iter()
+                .filter(|(_, stub)| is_noreturn(&stub.symbol_name))
+                .map(|(&va, _)| va);
+            let got = self
+                .imports_by_got_va
+                .iter()
+                .filter(|(_, sym)| is_noreturn(sym))
+                .map(|(&va, _)| va);
+            stubs.chain(got).collect()
+        })
     }
 
     /// Raw (undemangled) symbol name stored in `string_arena`.
@@ -685,6 +707,7 @@ impl BuiltIndexParts {
             backing,
             slice_range: self.slice_range,
             demangle_cache: RwLock::new(FxHashMap::default()),
+            noreturn_import_vas: OnceLock::new(),
         }
     }
 }

@@ -73,17 +73,7 @@ pub fn compute_noreturn_set_from_va(index: &BinaryIndex, root_va: u64) -> FxHash
 }
 
 fn compute_noreturn_over(index: &BinaryIndex, nodes: &[FuncId]) -> FxHashSet<u64> {
-    let mut noreturn_vas = FxHashSet::default();
-    for (&stub_va, stub) in &index.import_stubs {
-        if is_known_noreturn_symbol(&stub.symbol_name) {
-            noreturn_vas.insert(stub_va);
-        }
-    }
-    for (&got_va, sym) in &index.imports_by_got_va {
-        if is_known_noreturn_symbol(sym) {
-            noreturn_vas.insert(got_va);
-        }
-    }
+    let mut noreturn_vas = index.noreturn_import_vas(is_known_noreturn_symbol).clone();
 
     // Tarjan's strongly connected components over `nodes` yields SCCs in reverse
     // topological order (callees before callers).

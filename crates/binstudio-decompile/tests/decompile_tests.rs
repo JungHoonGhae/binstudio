@@ -2138,7 +2138,7 @@ fn macho_sweep_fixture(rel: &str) -> std::path::PathBuf {
         .join(rel)
 }
 
-/// Builds a Mach-O reproducer with the host clang, as the fixtures README does.
+/// Builds a reproducer with the host clang, as the fixtures README does.
 fn build_macho_fixture(dir: &std::path::Path, out: &str, args: &[&str]) -> std::path::PathBuf {
     let bin = dir.join(out);
     let st = Command::new("clang")
@@ -2474,6 +2474,142 @@ fn test_decompile_arm64_macho_chained_fixups_applied() {
             "{tag}: the __objc_stubs entry sends `count` through objc_msgSend:\n{}\n{:?}",
             stub.c_code,
             stub.warnings
+        );
+    }
+}
+
+/// The reproducer of #76: `lib_<n>.c` defines `n` functions, and `calls_<n>.c` has `n / 10`
+/// functions `get<i>`, each calling ten of them, so the program has `n` imports.
+fn write_import_calls_sources(
+    dir: &std::path::Path,
+    n: usize,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let lib: String = (0..n)
+        .map(|i| format!("long f{i}(long x) {{ return x + {i}; }}\n"))
+        .collect();
+    let mut calls: String = (0..n).map(|i| format!("long f{i}(long x);\n")).collect();
+    for g in 0..n / 10 {
+        let body: String = (0..10)
+            .map(|k| format!(" x = f{}(x);", g * 10 + k))
+            .collect();
+        calls.push_str(&format!("long get{g}(long x) {{{body} return x; }}\n"));
+    }
+    calls.push_str("int main(void) { return 0; }\n");
+    let lib_c = dir.join(format!("lib_{n}.c"));
+    let calls_c = dir.join(format!("calls_{n}.c"));
+    std::fs::write(&lib_c, lib).unwrap();
+    std::fs::write(&calls_c, calls).unwrap();
+    (lib_c, calls_c)
+}
+
+/// The other reproducer of #76: `imports_<n>.c` has `n` imported data symbols, read ten at a time
+/// by `n / 10` functions `get<i>`.
+fn write_import_data_source(dir: &std::path::Path, n: usize) -> std::path::PathBuf {
+    let mut src: String = (0..n).map(|i| format!("extern long d{i};\n")).collect();
+    for g in 0..n / 10 {
+        let terms: Vec<String> = (0..10).map(|k| format!("d{}", g * 10 + k)).collect();
+        src.push_str(&format!(
+            "long get{g}(void) {{ return {}; }}\n",
+            terms.join(" + ")
+        ));
+    }
+    src.push_str("int main(void) { return 0; }\n");
+    let path = dir.join(format!("imports_{n}.c"));
+    std::fs::write(&path, src).unwrap();
+    path
+}
+
+/// The least time, over three rounds, to decompile `get0` to `get49` of `bin`. The first round
+/// also pays for whatever the index computes once.
+fn time_decompiling_get_functions(bin: &std::path::Path) -> std::time::Duration {
+    let idx = BinaryIndex::open(bin, &LoadOptions::default()).unwrap();
+    let ids: Vec<u32> = (0..50)
+        .map(|g| find_func(&idx, &format!("get{g}")))
+        .collect();
+    (0..3)
+        .map(|_| {
+            let t0 = std::time::Instant::now();
+            for &id in &ids {
+                decompile_function(&idx, id).unwrap();
+            }
+            t0.elapsed()
+        })
+        .min()
+        .unwrap()
+}
+
+/// Builds a reproducer of #76 with `n` imports: the library calls with the host clang (ELF on
+/// Linux, Mach-O with chained fixups on macOS), or the data imports as an x86_64 Mach-O whose GOT
+/// is bound with `LC_DYLD_INFO_ONLY` opcodes.
+fn build_import_count_reproducer(
+    dir: &std::path::Path,
+    data_imports: bool,
+    n: usize,
+) -> std::path::PathBuf {
+    if data_imports {
+        let src = write_import_data_source(dir, n);
+        return build_macho_fixture(
+            dir,
+            &format!("imports_{n}"),
+            &[
+                "-O1",
+                "-arch",
+                "x86_64",
+                "-mmacosx-version-min=10.15",
+                "-Wl,-undefined,dynamic_lookup",
+                src.to_str().unwrap(),
+            ],
+        );
+    }
+    let (lib_c, calls_c) = write_import_calls_sources(dir, n);
+    let (lib_file, lib_args) = if cfg!(target_os = "macos") {
+        (format!("libimp_{n}.dylib"), vec!["-dynamiclib"])
+    } else {
+        (format!("libimp_{n}.so"), vec!["-shared", "-fPIC"])
+    };
+    let mut args = vec!["-O1"];
+    args.extend(lib_args);
+    args.push(lib_c.to_str().unwrap());
+    build_macho_fixture(dir, &lib_file, &args);
+    let search = format!("-L{}", dir.display());
+    let link = format!("-limp_{n}");
+    build_macho_fixture(
+        dir,
+        &format!("calls_{n}"),
+        &["-O1", calls_c.to_str().unwrap(), &search, &link],
+    )
+}
+
+/// Decompiling a function takes no longer in a binary with more imports (#76). The set of
+/// imports that do not return is computed once per binary; computed for every function, it
+/// scanned every import stub and GOT slot twice per function, so the same 50 functions took 6
+/// to 12 times as long with 8,000 imports as with 500.
+#[test]
+fn test_decompile_time_does_not_grow_with_import_count() {
+    let macos = cfg!(target_os = "macos");
+    if !macos && !cfg!(target_os = "linux") {
+        eprintln!("skipping: the reproducers are built with clang for ELF or Mach-O");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let variants: &[(&str, bool)] = if macos {
+        &[("calls to a library", false), ("x86_64 data imports", true)]
+    } else {
+        &[("calls to a library", false)]
+    };
+    for &(variant, data_imports) in variants {
+        let time = |n| {
+            time_decompiling_get_functions(&build_import_count_reproducer(
+                dir.path(),
+                data_imports,
+                n,
+            ))
+        };
+        let (small, large) = (time(500), time(8000));
+        assert!(
+            large < small * 3,
+            "{variant}: the same 50 functions took {large:?} to decompile with 8,000 imports \
+             and {small:?} with 500"
         );
     }
 }
