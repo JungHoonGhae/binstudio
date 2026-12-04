@@ -1507,3 +1507,165 @@ fn test_callgraph_independent_gp_fp_return_summary() {
     assert!(summary.returns_fp, "expected FP return on addsd xmm0, xmm1");
     assert_eq!(summary.arg_count, 0, "expected 0 GP args for pure FP leaf");
 }
+
+#[test]
+fn test_arm64_unscaled_and_ordered_loads_stores_are_memory_accesses() {
+    // Each of these was lifted as an opaque intrinsic, so what it loaded or stored was lost.
+    let words: [u32; 13] = [
+        0x385f_e001, // ldurb  w1, [x0, #-0x2]
+        0x38df_b002, // ldursb w2, [x0, #-0x5]
+        0x785f_a003, // ldurh  w3, [x0, #-0x6]
+        0x789f_8004, // ldursh x4, [x0, #-0x8]
+        0xb89f_4005, // ldursw x5, [x0, #-0xc]
+        0x381f_f001, // sturb  w1, [x0, #-0x1]
+        0x781f_d003, // sturh  w3, [x0, #-0x3]
+        0x88df_fc06, // ldar   w6, [x0]
+        0x08df_fc07, // ldarb  w7, [x0]
+        0xf8bf_c008, // ldapr  x8, [x0]
+        0x889f_fc06, // stlr   w6, [x0]
+        0x089f_fc07, // stlrb  w7, [x0]
+        0xd65f_03c0, // ret
+    ];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let index = make_elf64(183, 0, &code, &[]);
+    let end = 0x401000 + code.len() as u64;
+    let low = lift_arm64_function(&index, "ldur", 0x401000, end, &code);
+
+    // (destination register, loaded width, sign-extended)
+    fn load_of(e: &LowExpr, sext: bool) -> Option<(Width, bool)> {
+        match e {
+            LowExpr::Load(_, w) => Some((*w, sext)),
+            LowExpr::UnaryOp(UnKind::Sext, inner, _) => load_of(inner, true),
+            LowExpr::UnaryOp(_, inner, _) => load_of(inner, sext),
+            _ => None,
+        }
+    }
+    let mut loads = Vec::new();
+    let mut stores = Vec::new();
+    for insn in &low.insns {
+        match &insn.kind {
+            LowInsnKind::Assign { dst, expr } => {
+                if let Some((w, sext)) = load_of(expr, false) {
+                    loads.push((*dst, w, sext));
+                }
+            }
+            LowInsnKind::Store { width, .. } => stores.push(*width),
+            LowInsnKind::Intrinsic(text) => panic!("not lifted: {text}"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        loads,
+        vec![
+            (1, Width::B8, false),
+            (2, Width::B8, true),
+            (3, Width::B16, false),
+            (4, Width::B16, true),
+            (5, Width::B32, true),
+            (6, Width::B32, false),
+            (7, Width::B8, false),
+            (8, Width::B64, false),
+        ]
+    );
+    assert_eq!(stores, vec![Width::B8, Width::B16, Width::B32, Width::B8]);
+}
+
+#[test]
+fn test_arm64_conditional_aliases_and_rotates_are_lifted() {
+    // Each of these was lifted as an opaque intrinsic, so its result was lost.
+    let words: [u32; 7] = [
+        0x7100_0c1f, // cmp  w0, #0x3
+        0x1a82_0441, // cinc w1, w2, ne
+        0xda84_a483, // cneg x3, x4, lt
+        0x5a86_10c5, // cinv w5, w6, eq
+        0x1388_1507, // ror  w7, w8, #0x5
+        0x9acb_2d49, // ror  x9, x10, x11
+        0xd65f_03c0, // ret
+    ];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let index = make_elf64(183, 0, &code, &[]);
+    let end = 0x401000 + code.len() as u64;
+    let low = lift_arm64_function(&index, "aliases", 0x401000, end, &code);
+
+    let mut assigned = std::collections::HashMap::new();
+    for insn in &low.insns {
+        match &insn.kind {
+            LowInsnKind::Assign { dst, expr } => {
+                // A 32-bit destination zero-extends into the 64-bit register.
+                let e = match expr {
+                    LowExpr::UnaryOp(UnKind::Zext, inner, Width::B64) => inner.as_ref(),
+                    e => e,
+                };
+                assigned.insert(*dst, format!("{e:?}"));
+            }
+            LowInsnKind::Intrinsic(text) => panic!("not lifted: {text}"),
+            _ => {}
+        }
+    }
+    // `LowExpr` has no `PartialEq`; its `Debug` text is compared instead.
+    let shape = |e: LowExpr| format!("{e:?}");
+    // A `w` register reads the low half of the `x` register.
+    let reg = |r: u16, w: Width| match w {
+        Width::B64 => LowExpr::Reg(r, w),
+        _ => LowExpr::BitSlice {
+            base: Box::new(LowExpr::Reg(r, Width::B64)),
+            lsb: 0,
+            width: w,
+        },
+    };
+    let select = |pred: CmpPred, t: LowExpr, f: LowExpr, w: Width| LowExpr::Select {
+        cond: LowCond::Flag(pred),
+        t_val: Box::new(t),
+        f_val: Box::new(f),
+        width: w,
+    };
+    let add1 = LowExpr::BinOp(
+        BinKind::Add,
+        Box::new(reg(2, Width::B32)),
+        Box::new(LowExpr::Const(1, Width::B32)),
+        Width::B32,
+    );
+    assert_eq!(
+        assigned[&1],
+        shape(select(CmpPred::Ne, add1, reg(2, Width::B32), Width::B32))
+    );
+    let neg = LowExpr::UnaryOp(UnKind::Neg, Box::new(reg(4, Width::B64)), Width::B64);
+    assert_eq!(
+        assigned[&3],
+        shape(select(CmpPred::Slt, neg, reg(4, Width::B64), Width::B64))
+    );
+    let not = LowExpr::UnaryOp(UnKind::Not, Box::new(reg(6, Width::B32)), Width::B32);
+    assert_eq!(
+        assigned[&5],
+        shape(select(CmpPred::Eq, not, reg(6, Width::B32), Width::B32))
+    );
+    for (dst, src, amount, w) in [
+        (7, 8, LowExpr::Const(5, Width::B32), Width::B32),
+        (9, 10, reg(11, Width::B64), Width::B64),
+    ] {
+        let m = LowExpr::Const(u64::from(w.bits()) - 1, w);
+        let and = |e: LowExpr| LowExpr::BinOp(BinKind::And, Box::new(e), Box::new(m.clone()), w);
+        let right = LowExpr::BinOp(
+            BinKind::Lshr,
+            Box::new(reg(src, w)),
+            Box::new(and(amount.clone())),
+            w,
+        );
+        let left = LowExpr::BinOp(
+            BinKind::Shl,
+            Box::new(reg(src, w)),
+            Box::new(and(LowExpr::UnaryOp(UnKind::Neg, Box::new(amount), w))),
+            w,
+        );
+        assert_eq!(
+            assigned[&dst],
+            shape(LowExpr::BinOp(
+                BinKind::Or,
+                Box::new(right),
+                Box::new(left),
+                w
+            )),
+            "ror into x{dst}"
+        );
+    }
+}
