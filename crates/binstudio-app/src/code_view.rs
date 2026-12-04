@@ -488,12 +488,12 @@ impl CodeView {
             let is_active = content.rva.is_some() && sync.active_rva == content.rva;
             let is_hovered = content.rva.is_some() && sync.hovered_rva == content.rva;
             if is_active {
-                painter.rect_filled(row_rect, 0.0, theme::ACCENT_BG);
+                painter.rect_filled(row_rect, 0.0, theme::BG_ACTIVE_ROW);
                 let bar_rect = Rect::from_min_size(
                     pos2(viewport_rect.min.x, row_y),
-                    vec2(2.5, self.row_height),
+                    vec2(2.0, self.row_height),
                 );
-                painter.rect_filled(bar_rect, 0.0, theme::ACCENT);
+                painter.rect_filled(bar_rect, 0.0, theme::INK_PRIMARY);
             } else if is_hovered {
                 painter.rect_filled(row_rect, 0.0, theme::BG_ELEVATED);
             }

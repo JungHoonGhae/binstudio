@@ -174,9 +174,9 @@ impl CfgCanvas {
                 TextFormat {
                     font_id: header_font.clone(),
                     color: if bb.id == cfg.entry_block {
-                        theme::ACCENT
-                    } else {
                         theme::INK_PRIMARY
+                    } else {
+                        theme::INK_EMPHASIS
                     },
                     ..Default::default()
                 },
@@ -193,7 +193,7 @@ impl CfgCanvas {
                     0.0,
                     TextFormat {
                         font_id: insn_font.clone(),
-                        color: theme::ACCENT_SOFT,
+                        color: theme::INK_SECONDARY,
                         ..Default::default()
                     },
                 );
@@ -241,7 +241,7 @@ impl CfgCanvas {
                     TextFormat {
                         font_id: insn_font.clone(),
                         color: if is_named_call {
-                            theme::ACCENT_SOFT
+                            theme::INK_EMPHASIS
                         } else {
                             theme::INK_CODE
                         },
@@ -254,7 +254,7 @@ impl CfgCanvas {
                         0.0,
                         TextFormat {
                             font_id: insn_font.clone(),
-                            color: theme::ACCENT_SOFT,
+                            color: theme::INK_SECONDARY,
                             ..Default::default()
                         },
                     );
@@ -395,7 +395,7 @@ impl CfgCanvas {
                     complexity_guard_message: Some(msg.clone()),
                     ..Default::default()
                 };
-                ui.colored_label(theme::ACCENT_SOFT, msg);
+                ui.colored_label(theme::INK_SECONDARY, msg);
                 return;
             }
         };
@@ -431,6 +431,13 @@ impl CfgCanvas {
 
         let mut clicked_rva: Option<Rva> = None;
         let mut hovered_rva: Option<Rva> = None;
+        let active_block_id = sync.active_rva.and_then(|r| {
+            entry
+                .block_meta
+                .iter()
+                .find(|(_, m)| r >= m.start_va && r < m.end_va)
+                .map(|(id, _)| *id)
+        });
 
         let panel_rect = ui.available_rect_before_wrap();
         egui::Scene::new()
@@ -460,18 +467,19 @@ impl CfgCanvas {
                 for e_idx in layout.visible_edge_indices(view_world) {
                     self.snapshot.visible_edges += 1;
                     let edge = &layout.edges[e_idx];
-                    let color = if edge.is_back_edge || edge.kind == EdgeKind::BackEdge {
-                        theme::ACCENT_SOFT
+                    let is_highlighted = active_block_id
+                        .is_some_and(|id| id == edge.from || id == edge.to)
+                        || edge.kind == EdgeKind::ConditionalTrue;
+                    let (color, width) = if is_highlighted {
+                        (theme::EDGE_HIGHLIGHT, 1.7)
+                    } else if edge.is_back_edge || edge.kind == EdgeKind::BackEdge {
+                        (theme::EDGE_BACK, 1.5)
+                    } else if edge.kind == EdgeKind::ConditionalFalse {
+                        (theme::EDGE_COND_FALSE, 1.5)
                     } else {
-                        match edge.kind {
-                            EdgeKind::ConditionalTrue => theme::ACCENT,
-                            EdgeKind::ConditionalFalse => theme::EDGE_COND_FALSE,
-                            EdgeKind::Fallthrough
-                            | EdgeKind::Unconditional
-                            | EdgeKind::BackEdge => theme::EDGE_UNCOND,
-                        }
+                        (theme::EDGE_UNCOND, 1.5)
                     };
-                    let stroke = Stroke::new(1.6, color);
+                    let stroke = Stroke::new(width, color);
                     for win in edge.points.windows(2) {
                         painter.line_segment(
                             [pos2(win[0].x, win[0].y), pos2(win[1].x, win[1].y)],
@@ -518,21 +526,23 @@ impl CfgCanvas {
                         .is_some_and(|r| r >= meta.start_va && r < meta.end_va);
 
                     let fill = if active_in_block {
-                        theme::ACCENT_BG
+                        theme::BG_SELECTION
                     } else if hovered_in_block {
-                        theme::BG_ELEVATED
+                        theme::BG_HOVER
                     } else {
                         theme::BG_SURFACE
                     };
                     let border_color = if active_in_block {
-                        theme::ACCENT
+                        theme::BORDER_ACTIVE
+                    } else if hovered_in_block {
+                        theme::BORDER_HOVER
                     } else {
-                        theme::BORDER_HAIRLINE
+                        theme::BORDER_STRONG
                     };
 
                     painter.rect(
                         rect,
-                        5.0,
+                        6.0,
                         fill,
                         Stroke::new(if active_in_block { 1.5 } else { 1.0 }, border_color),
                         StrokeKind::Inside,
@@ -549,9 +559,9 @@ impl CfgCanvas {
                         }
                         LodTier::CompactHeaders => {
                             let header_color = if meta.title.starts_with("loc_") {
-                                theme::INK_PRIMARY
+                                theme::INK_EMPHASIS
                             } else {
-                                theme::ACCENT
+                                theme::INK_PRIMARY
                             };
                             painter.text(
                                 pos2(rect.min.x + 8.0, rect.min.y + 6.0),
@@ -566,7 +576,7 @@ impl CfgCanvas {
                                     pos2(rect.min.x + 10.0, sy),
                                     vec2((rect.width() - 28.0).max(20.0), 4.0),
                                 );
-                                painter.rect_filled(bar, 1.5, theme::BORDER_HAIRLINE);
+                                painter.rect_filled(bar, 1.5, theme::BORDER_STRONG);
                                 sy += 12.0;
                             }
                         }
@@ -611,9 +621,9 @@ impl CfgCanvas {
             let mm_painter = ui.painter_at(mm_rect);
             mm_painter.rect(
                 mm_rect,
-                4.0,
+                6.0,
                 theme::minimap_fill(),
-                Stroke::new(1.0, theme::BORDER_HAIRLINE),
+                Stroke::new(1.0, theme::BORDER_STRONG),
                 StrokeKind::Inside,
             );
             let cb = layout.content_bounds;
@@ -639,7 +649,7 @@ impl CfgCanvas {
             mm_painter.rect_stroke(
                 Rect::from_min_max(vp0, vp1).intersect(mm_rect),
                 1.0,
-                Stroke::new(1.5, theme::ACCENT),
+                Stroke::new(1.5, theme::INK_EMPHASIS),
                 StrokeKind::Inside,
             );
             if (mm_resp.clicked() || mm_resp.dragged())

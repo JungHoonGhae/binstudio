@@ -133,7 +133,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             fonts::install_system_fonts(&cc.egui_ctx);
-            theme::apply_urban_dark_theme(&cc.egui_ctx);
+            theme::apply_monotone_dark_theme(&cc.egui_ctx);
             let mut app = BinStudioApp::with_context(db, &cc.egui_ctx);
             if let Some(label) = binary_label {
                 app.set_binary_label(label);

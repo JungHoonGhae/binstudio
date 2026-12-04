@@ -132,7 +132,7 @@ fn main() {
     let ctx = egui::Context::default();
     ctx.set_pixels_per_point(PIXELS_PER_POINT);
     install_system_fonts(&ctx);
-    theme::apply_urban_dark_theme(&ctx);
+    theme::apply_monotone_dark_theme(&ctx);
 
     let mut app = BinStudioApp::with_context(Some(db.clone()), &ctx);
     let bin_label = binary_path

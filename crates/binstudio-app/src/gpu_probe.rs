@@ -225,9 +225,9 @@ where
                     resolve_target: None,
                     ops: Operations {
                         load: LoadOp::Clear(wgpu::Color {
-                            r: 0.003,
-                            g: 0.004,
-                            b: 0.006,
+                            r: 0.0027,
+                            g: 0.0027,
+                            b: 0.0033,
                             a: 1.0,
                         }),
                         store: StoreOp::Store,
