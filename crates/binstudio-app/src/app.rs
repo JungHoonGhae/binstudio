@@ -8,7 +8,11 @@ use binstudio_db::{
     BinDb, CommentKind, CommitAuthor, DbEvent, FuncId, OverlayOp, OverlaySnapshot, Rva,
 };
 use binstudio_loader::{BinaryArch, BinaryIndex, DecodedInsn, disassemble_slice};
-use egui::{Color32, HighlightState, RichText, Stroke, Ui, WidgetText};
+use egui::text::LayoutJob;
+use egui::{
+    Color32, FontId, HighlightState, Rect, RichText, Sense, Stroke, StrokeKind, TextFormat, Ui,
+    WidgetText, pos2, vec2,
+};
 use egui_tiles::{Behavior, TileId, Tiles, Tree, UiResponse};
 use tokio::sync::broadcast;
 
@@ -287,7 +291,7 @@ impl BinStudioApp {
     /// Construct a new studio shell and eagerly bind `ctx` fonts, theme + `repaint_hook`.
     pub fn with_context(db: Option<Arc<BinDb>>, ctx: &egui::Context) -> Self {
         fonts::install_system_fonts(ctx);
-        theme::apply_urban_dark_theme(ctx);
+        theme::apply_monotone_dark_theme(ctx);
         let mut app = Self::new(db);
         app.theme_applied = true;
         app.install_repaint_hook(ctx);
@@ -486,7 +490,7 @@ impl BinStudioApp {
     pub fn render_ui(&mut self, ui: &mut egui::Ui) {
         fonts::install_system_fonts(ui.ctx());
         if !self.theme_applied {
-            theme::apply_urban_dark_theme(ui.ctx());
+            theme::apply_monotone_dark_theme(ui.ctx());
             self.theme_applied = true;
         }
         self.install_repaint_hook(ui.ctx());
@@ -525,19 +529,31 @@ impl BinStudioApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let (mark_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(10.0, 12.0), egui::Sense::hover());
+                        ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
                     let p = ui.painter();
-                    p.rect_stroke(
-                        egui::Rect::from_center_size(mark_rect.center(), egui::vec2(9.0, 9.0)),
-                        1.5,
-                        Stroke::new(1.5, theme::ACCENT),
-                        egui::StrokeKind::Inside,
+                    p.rect(
+                        mark_rect,
+                        3.5,
+                        theme::BG_ELEVATED,
+                        Stroke::new(1.0, theme::BORDER_STRONG),
+                        StrokeKind::Inside,
                     );
+                    let ox = mark_rect.min.x;
+                    let oy = mark_rect.min.y;
                     p.rect_filled(
-                        egui::Rect::from_center_size(mark_rect.center(), egui::vec2(3.5, 3.5)),
+                        Rect::from_min_max(pos2(ox + 4.0, oy + 4.0), pos2(ox + 7.0, oy + 12.0)),
                         0.5,
                         theme::INK_PRIMARY,
                     );
+                    p.add(egui::Shape::convex_polygon(
+                        vec![
+                            pos2(ox + 8.5, oy + 4.0),
+                            pos2(ox + 12.5, oy + 8.0),
+                            pos2(ox + 8.5, oy + 12.0),
+                        ],
+                        theme::INK_EMPHASIS,
+                        Stroke::NONE,
+                    ));
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("BinStudio")
@@ -562,18 +578,25 @@ impl BinStudioApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if self.mcp_endpoint_label.is_some() {
                                 egui::Frame::NONE
-                                    .fill(theme::ACCENT_BG)
-                                    .stroke(Stroke::new(1.0, theme::ACCENT_BORDER))
-                                    .corner_radius(4.0)
+                                    .fill(theme::BG_ELEVATED)
+                                    .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                                    .corner_radius(6.0)
                                     .inner_margin(egui::Margin::symmetric(8, 2))
                                     .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(format!("MCP LIVE · rev {}", snap.revision))
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            paint_live_dot(ui);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "MCP LIVE · rev {}",
+                                                    snap.revision
+                                                ))
                                                 .small()
                                                 .strong()
                                                 .monospace()
-                                                .color(theme::ACCENT),
-                                        );
+                                                .color(theme::INK_EMPHASIS),
+                                            );
+                                        });
                                     });
                             }
                             if self.show_top_undo_redo {
@@ -601,7 +624,7 @@ impl BinStudioApp {
                                 }
                             }
                             if let Some(ref msg) = self.status_message {
-                                ui.label(RichText::new(msg).small().color(theme::ACCENT_SOFT));
+                                ui.label(RichText::new(msg).small().color(theme::INK_EMPHASIS));
                             }
                         });
                     } else {
@@ -615,13 +638,6 @@ impl BinStudioApp {
             });
 
         // Bottom MCP Activity Bar (Edge-to-edge for clear storytelling & live status)
-        let banner_accent = self.mcp_banner.as_ref().is_some_and(|b| b.active_accent)
-            || self.last_mcp_activity.is_some();
-        let bottom_stroke = if banner_accent {
-            theme::ACCENT_BORDER
-        } else {
-            theme::BORDER_HAIRLINE
-        };
         let bottom_margin = if self.mcp_banner.is_some() {
             egui::Margin::symmetric(12, 8)
         } else {
@@ -632,32 +648,32 @@ impl BinStudioApp {
                 egui::Frame::NONE
                     .fill(theme::BG_SURFACE)
                     .inner_margin(bottom_margin)
-                    .stroke(Stroke::new(1.0, bottom_stroke)),
+                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE)),
             )
             .show(ui, |ui| {
                 if let Some(ref banner) = self.mcp_banner {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             let pill_fill = if banner.active_accent {
-                                theme::ACCENT_BG
+                                theme::INK_PRIMARY
                             } else {
                                 theme::BG_ELEVATED
                             };
                             let pill_stroke = if banner.active_accent {
-                                theme::ACCENT
+                                theme::INK_PRIMARY
                             } else {
-                                theme::BORDER_HAIRLINE
+                                theme::BORDER_STRONG
                             };
                             let pill_fg = if banner.active_accent {
-                                theme::ACCENT
+                                theme::INK_ON_ACCENT
                             } else {
-                                theme::INK_SECONDARY
+                                theme::INK_CODE
                             };
                             egui::Frame::NONE
                                 .fill(pill_fill)
                                 .stroke(Stroke::new(1.0, pill_stroke))
-                                .corner_radius(4.0)
-                                .inner_margin(egui::Margin::symmetric(7, 2))
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::symmetric(8, 2))
                                 .show(ui, |ui| {
                                     ui.label(
                                         RichText::new(&banner.badge)
@@ -681,7 +697,7 @@ impl BinStudioApp {
                                 .size(11.8)
                                 .monospace()
                                 .color(if banner.active_accent {
-                                    theme::ACCENT_SOFT
+                                    theme::INK_CODE
                                 } else {
                                     theme::INK_SECONDARY
                                 }),
@@ -708,32 +724,40 @@ impl BinStudioApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if let Some((rev, ref agent, ref summary)) = self.last_mcp_activity {
                                 egui::Frame::NONE
-                                    .fill(theme::ACCENT_BG)
-                                    .stroke(Stroke::new(1.0, theme::ACCENT_BORDER))
-                                    .corner_radius(4.0)
+                                    .fill(theme::BG_SELECTION)
+                                    .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                                    .corner_radius(6.0)
                                     .inner_margin(egui::Margin::symmetric(8, 2))
                                     .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "MCP SYNC (1 frame) · rev {rev} · {agent}: {summary}"
-                                            ))
-                                            .small()
-                                            .strong()
-                                            .color(theme::ACCENT),
-                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            paint_live_dot(ui);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "MCP SYNC (1 frame) · rev {rev} · {agent}: {summary}"
+                                                ))
+                                                .small()
+                                                .strong()
+                                                .color(theme::INK_PRIMARY),
+                                            );
+                                        });
                                     });
                             } else if self.mcp_endpoint_label.is_some() {
                                 egui::Frame::NONE
                                     .fill(theme::BG_ELEVATED)
-                                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
-                                    .corner_radius(4.0)
+                                    .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                                    .corner_radius(6.0)
                                     .inner_margin(egui::Margin::symmetric(8, 2))
                                     .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new("MCP LIVE · waiting for agent call")
-                                                .small()
-                                                .color(theme::INK_SECONDARY),
-                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            paint_live_dot(ui);
+                                            ui.label(
+                                                RichText::new("MCP LIVE · waiting for agent call")
+                                                    .small()
+                                                    .color(theme::INK_SECONDARY),
+                                            );
+                                        });
                                     });
                             }
                         });
@@ -753,9 +777,22 @@ impl BinStudioApp {
             .resizable(true)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.sidebar_tab, SidebarTab::Functions, "Functions");
-                    ui.selectable_value(&mut self.sidebar_tab, SidebarTab::Strings, "Strings");
+                    if monotone_tab_button(
+                        ui,
+                        self.sidebar_tab == SidebarTab::Functions,
+                        "Functions",
+                    )
+                    .clicked()
+                    {
+                        self.sidebar_tab = SidebarTab::Functions;
+                    }
+                    if monotone_tab_button(ui, self.sidebar_tab == SidebarTab::Strings, "Strings")
+                        .clicked()
+                    {
+                        self.sidebar_tab = SidebarTab::Strings;
+                    }
                 });
+                ui.add_space(2.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.symbol_filter)
                         .id(egui::Id::unique("symbol_filter_input"))
@@ -787,20 +824,12 @@ impl BinStudioApp {
                                     for idx in range {
                                         let (id, rva, ref name) = self.sidebar_func_rows[idx];
                                         let selected = self.sync.active_func == Some(id);
-                                        let label = if self.show_sidebar_editors {
-                                            format!("{rva:#x}  {name}")
+                                        let addr = if self.show_sidebar_editors {
+                                            format!("{rva:#x}  ")
                                         } else {
-                                            format!("{:x}  {name}", rva & 0xffff_ffff)
+                                            format!("{:x}  ", rva & 0xffff_ffff)
                                         };
-                                        let text = RichText::new(label)
-                                            .monospace()
-                                            .size(11.6)
-                                            .color(if selected {
-                                                theme::ACCENT
-                                            } else {
-                                                theme::INK_CODE
-                                            });
-                                        if ui.selectable_label(selected, text).clicked() {
+                                        if render_sidebar_row(ui, &addr, name, selected) {
                                             clicked_func = Some((id, rva));
                                         }
                                     }
@@ -825,16 +854,9 @@ impl BinStudioApp {
                                         let (rva, ref val) = self.sidebar_string_rows[idx];
                                         let selected = self.sync.active_rva == Some(rva);
                                         let preview: String = val.chars().take(36).collect();
-                                        let label = format!("{rva:#x}  {preview:?}");
-                                        let text = RichText::new(label)
-                                            .monospace()
-                                            .size(11.6)
-                                            .color(if selected {
-                                                theme::ACCENT
-                                            } else {
-                                                theme::INK_CODE
-                                            });
-                                        if ui.selectable_label(selected, text).clicked() {
+                                        let addr = format!("{rva:#x}  ");
+                                        let display = format!("{preview:?}");
+                                        if render_sidebar_row(ui, &addr, &display, selected) {
                                             clicked_str = Some(rva);
                                         }
                                     }
@@ -1020,7 +1042,7 @@ impl Behavior<StudioPane> for StudioBehavior<'_> {
         state: &egui_tiles::TabState,
     ) -> Stroke {
         if state.active {
-            Stroke::new(1.0, theme::BORDER_HAIRLINE)
+            Stroke::new(1.0, theme::BORDER_STRONG)
         } else {
             Stroke::NONE
         }
@@ -1098,8 +1120,24 @@ impl StudioBehavior<'_> {
             }
             StudioPane::Disasm => {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(self.disasm_mode, DisasmMode::Function, "Function");
-                    ui.selectable_value(self.disasm_mode, DisasmMode::Linear, "Linear Stream");
+                    if monotone_tab_button(
+                        ui,
+                        *self.disasm_mode == DisasmMode::Function,
+                        "Function",
+                    )
+                    .clicked()
+                    {
+                        *self.disasm_mode = DisasmMode::Function;
+                    }
+                    if monotone_tab_button(
+                        ui,
+                        *self.disasm_mode == DisasmMode::Linear,
+                        "Linear Stream",
+                    )
+                    .clicked()
+                    {
+                        *self.disasm_mode = DisasmMode::Linear;
+                    }
                     if *self.disasm_mode == DisasmMode::Linear
                         && let Some(lin) = self.linear_index
                     {
@@ -1187,14 +1225,14 @@ impl StudioBehavior<'_> {
                     ui.label(
                         RichText::new("C Pseudocode")
                             .strong()
-                            .color(theme::INK_PRIMARY),
+                            .color(theme::INK_SECONDARY),
                     );
                     ui.label(RichText::new("·").color(theme::INK_MUTED));
                     ui.label(
                         RichText::new(fn_name.as_ref())
                             .monospace()
                             .strong()
-                            .color(theme::ACCENT),
+                            .color(theme::INK_PRIMARY),
                     );
                 });
                 ui.separator();
@@ -1227,6 +1265,87 @@ impl StudioBehavior<'_> {
     }
 }
 
+fn paint_live_dot(ui: &mut Ui) {
+    let (dot_rect, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
+    ui.painter()
+        .circle_filled(dot_rect.center(), 3.0, theme::STATUS_LIVE_DOT);
+}
+
+fn monotone_tab_button(ui: &mut Ui, active: bool, label: &str) -> egui::Response {
+    let text = if active {
+        RichText::new(label)
+            .size(12.0)
+            .strong()
+            .color(theme::INK_ON_ACCENT)
+    } else {
+        RichText::new(label).size(12.0).color(theme::INK_SECONDARY)
+    };
+    let fill = if active {
+        theme::INK_PRIMARY
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if active {
+        Stroke::new(1.0, theme::INK_PRIMARY)
+    } else {
+        Stroke::NONE
+    };
+    ui.add(
+        egui::Button::new(text)
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(6.0),
+    )
+}
+
+fn render_sidebar_row(ui: &mut Ui, addr_prefix: &str, name: &str, selected: bool) -> bool {
+    let row_w = ui.available_width().max(80.0);
+    let (row_rect, resp) = ui.allocate_exact_size(vec2(row_w, 20.0), Sense::click());
+    let row_painter = ui.painter_at(row_rect);
+
+    if selected {
+        row_painter.rect_filled(row_rect, 4.0, theme::BG_SELECTION);
+        let edge_rect = Rect::from_min_size(row_rect.min, vec2(2.0, row_rect.height()));
+        row_painter.rect_filled(edge_rect, 0.0, theme::BORDER_ACTIVE);
+    } else if resp.hovered() {
+        row_painter.rect_filled(row_rect, 4.0, theme::BG_HOVER);
+    }
+
+    let font = FontId::monospace(11.6);
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    job.append(
+        addr_prefix,
+        0.0,
+        TextFormat {
+            font_id: font.clone(),
+            color: if selected {
+                theme::INK_SECONDARY
+            } else {
+                theme::INK_MUTED
+            },
+            ..Default::default()
+        },
+    );
+    job.append(
+        name,
+        0.0,
+        TextFormat {
+            font_id: font,
+            color: if selected {
+                theme::INK_PRIMARY
+            } else {
+                theme::INK_CODE
+            },
+            ..Default::default()
+        },
+    );
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let text_y = row_rect.min.y + ((row_rect.height() - galley.size().y) * 0.5).max(0.0);
+    row_painter.galley(pos2(row_rect.min.x + 8.0, text_y), galley, theme::INK_CODE);
+    resp.clicked()
+}
+
 fn format_func_header_row(
     base: &BinaryIndex,
     snap: &OverlaySnapshot,
@@ -1245,7 +1364,7 @@ fn format_func_header_row(
         },
         StyledSpan {
             text: format!("fn {fn_name}"),
-            color: theme::ACCENT,
+            color: theme::INK_PRIMARY,
         },
     ];
     if let Some(cmt) = plate {
@@ -1253,7 +1372,7 @@ fn format_func_header_row(
         plain_text.push_str(&suffix);
         spans.push(StyledSpan {
             text: suffix,
-            color: theme::ACCENT_SOFT,
+            color: theme::INK_SECONDARY,
         });
     }
     CodeRowContent {
@@ -1300,7 +1419,7 @@ fn format_insn_row(
         StyledSpan {
             text: operands,
             color: if is_named_call {
-                theme::ACCENT_SOFT
+                theme::INK_EMPHASIS
             } else {
                 theme::INK_CODE
             },
@@ -1311,7 +1430,7 @@ fn format_insn_row(
         plain_text.push_str(&suffix);
         spans.push(StyledSpan {
             text: suffix,
-            color: theme::ACCENT_SOFT,
+            color: theme::INK_SECONDARY,
         });
     }
 
@@ -1320,6 +1439,157 @@ fn format_insn_row(
         plain_text,
         spans,
         double_click_target: insn.call_target.or(insn.branch_target),
+    }
+}
+
+fn push_colored_span(spans: &mut Vec<StyledSpan>, text: &str, color: Color32) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = spans.last_mut()
+        && last.color == color
+    {
+        last.text.push_str(text);
+        return;
+    }
+    spans.push(StyledSpan {
+        text: text.to_string(),
+        color,
+    });
+}
+
+fn find_line_comment_start(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut in_quote: Option<u8> = None;
+    while i + 1 < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes[i + 1] == b'/' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_c_control_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "if" | "else"
+            | "while"
+            | "for"
+            | "do"
+            | "switch"
+            | "case"
+            | "default"
+            | "return"
+            | "break"
+            | "continue"
+            | "goto"
+    )
+}
+
+fn is_c_type_or_qualifier(ident: &str) -> bool {
+    matches!(
+        ident,
+        "void"
+            | "bool"
+            | "char"
+            | "short"
+            | "int"
+            | "long"
+            | "float"
+            | "double"
+            | "signed"
+            | "unsigned"
+            | "const"
+            | "volatile"
+            | "static"
+            | "extern"
+            | "struct"
+            | "union"
+            | "enum"
+            | "typedef"
+            | "size_t"
+            | "ssize_t"
+            | "int8_t"
+            | "int16_t"
+            | "int32_t"
+            | "int64_t"
+            | "uint8_t"
+            | "uint16_t"
+            | "uint32_t"
+            | "uint64_t"
+            | "intptr_t"
+            | "uintptr_t"
+            | "sqlite3"
+    ) || ident.ends_with("_t")
+}
+
+fn append_monochrome_c_tokens(spans: &mut Vec<StyledSpan>, code: &str) {
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                let ch = bytes[i];
+                i += 1;
+                if ch == q {
+                    break;
+                }
+            }
+            push_colored_span(spans, &code[start..i], theme::INK_CODE);
+        } else if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &code[start..i];
+            let color = if is_c_control_keyword(ident) {
+                theme::INK_PRIMARY
+            } else if is_c_type_or_qualifier(ident) {
+                theme::INK_SECONDARY
+            } else {
+                theme::INK_CODE
+            };
+            push_colored_span(spans, ident, color);
+        } else {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                let nb = bytes[i];
+                if nb == b'"' || nb == b'\'' || nb.is_ascii_alphabetic() || nb == b'_' {
+                    break;
+                }
+                i += 1;
+            }
+            push_colored_span(spans, &code[start..i], theme::INK_CODE);
+        }
     }
 }
 
@@ -1335,32 +1605,24 @@ fn format_pseudocode_row(idx: usize, rva: Option<Rva>, text: &str) -> CodeRowCon
         && !trimmed.starts_with("while ")
         && !trimmed.starts_with("for ")
         && !trimmed.starts_with("do ");
-    let code_color = if is_signature {
-        theme::INK_PRIMARY
-    } else {
-        theme::INK_CODE
-    };
 
     if trimmed.starts_with("//") {
-        spans.push(StyledSpan {
-            text: text.to_string(),
-            color: theme::ACCENT_SOFT,
-        });
-    } else if let Some(cmt_pos) = text.find(" // ") {
-        spans.push(StyledSpan {
-            text: text[..cmt_pos].to_string(),
-            color: code_color,
-        });
-        spans.push(StyledSpan {
-            text: text[cmt_pos..].to_string(),
-            color: theme::ACCENT_SOFT,
-        });
+        push_colored_span(&mut spans, text, theme::INK_SECONDARY);
     } else {
-        spans.push(StyledSpan {
-            text: text.to_string(),
-            color: code_color,
-        });
+        let (code_part, cmt_part) = match find_line_comment_start(text) {
+            Some(pos) => (&text[..pos], Some(&text[pos..])),
+            None => (text, None),
+        };
+        if is_signature {
+            push_colored_span(&mut spans, code_part, theme::INK_PRIMARY);
+        } else {
+            append_monochrome_c_tokens(&mut spans, code_part);
+        }
+        if let Some(cmt) = cmt_part {
+            push_colored_span(&mut spans, cmt, theme::INK_SECONDARY);
+        }
     }
+
     CodeRowContent {
         rva,
         plain_text: text.to_string(),
