@@ -272,6 +272,14 @@ fn function_may_return(
         .enumerate()
         .map(|(i, insn)| (insn.addr, i))
         .collect();
+    // Code the walk cannot see may return: a target inside the range that is not an
+    // instruction, or control that leaves the range (a function whose recorded end is too
+    // early, or a jump to a part of it placed elsewhere), unless it enters a function known
+    // not to return.
+    let leaves_to_may_return = |va: u64| {
+        (start_va..end_va).contains(&va)
+            || !target_is_noreturn(index, &CallTarget::Direct(va), known_noreturn, scc_vas)
+    };
     let mut visited = vec![false; low.insns.len()];
     let mut wl = vec![0usize];
 
@@ -286,16 +294,20 @@ fn function_may_return(
             LowInsnKind::Jump(t) => {
                 if let Some(&ti) = va_to_idx.get(t) {
                     wl.push(ti);
-                } else {
+                } else if leaves_to_may_return(*t) {
                     return true;
                 }
             }
             LowInsnKind::BranchCond { target, .. } => {
                 if let Some(&ti) = va_to_idx.get(target) {
                     wl.push(ti);
+                } else if leaves_to_may_return(*target) {
+                    return true;
                 }
                 if pos + 1 < low.insns.len() {
                     wl.push(pos + 1);
+                } else if leaves_to_may_return(end_va) {
+                    return true;
                 }
             }
             LowInsnKind::TailCall {
@@ -321,6 +333,8 @@ fn function_may_return(
             _ => {
                 if pos + 1 < low.insns.len() {
                     wl.push(pos + 1);
+                } else if leaves_to_may_return(end_va) {
+                    return true;
                 }
             }
         }

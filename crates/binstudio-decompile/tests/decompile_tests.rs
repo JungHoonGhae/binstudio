@@ -1899,3 +1899,113 @@ fn test_decompile_control_flow_execute() {
     }
     assert!(failed.is_empty(), "decompiled C is wrong for {failed:?}");
 }
+
+const SPLIT_CALLEE_C: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#define NI __attribute__((noinline))
+
+/* clamp_scaled laid out as GCC lays out a function with a cold path: the unlikely path is a
+   separate function with its own unwind entry, and it jumps back into the middle of
+   clamp_scaled. ccache's to_string calls such a function. */
+__asm__(
+    ".text\n"
+    ".globl clamp_scaled\n"
+    ".type clamp_scaled, @function\n"
+    "clamp_scaled:\n"
+    ".cfi_startproc\n"
+    "    test %rdi, %rdi\n"
+    "    js clamp_scaled_cold\n"
+    ".Lclamp_scaled_rejoin:\n"
+    "    imul %rsi, %rdi\n"
+    "    mov $1000, %eax\n"
+    "    cmp %rax, %rdi\n"
+    "    cmovg %rax, %rdi\n"
+    "    lea (%rdi,%rsi,1), %rax\n"
+    "    ret\n"
+    ".cfi_endproc\n"
+    ".size clamp_scaled, .-clamp_scaled\n"
+    ".type clamp_scaled_cold, @function\n"
+    "clamp_scaled_cold:\n"
+    ".cfi_startproc\n"
+    "    neg %rdi\n"
+    "    jmp .Lclamp_scaled_rejoin\n"
+    ".cfi_endproc\n"
+    ".size clamp_scaled_cold, .-clamp_scaled_cold\n");
+
+int64_t clamp_scaled(int64_t v, int64_t k);
+
+NI int64_t total_times_three(int64_t v, int64_t k) { return clamp_scaled(v, k) * 3 + 1; }
+
+NI void die(const char *why) {
+    fprintf(stderr, "%s\n", why);
+    exit(2);
+}
+
+NI int64_t checked_ratio(int64_t a, int64_t b) {
+    if (b == 0) die("division by zero");
+    return a / b;
+}
+
+int main(int argc, char **argv) {
+    (void)argv;
+    return (int)(total_times_three(argc - 3, 5) + checked_ratio(10, argc));
+}
+"#;
+
+/// A call is treated as one that does not return only when every path through the callee is
+/// seen to end without returning. ccache's `to_string` calls a function whose recorded end is
+/// too early (the index splits it where its cold part jumps back in), so the walk over the
+/// callee met a branch out of its range and fell off its end, took both as "does not return",
+/// and the caller was printed as stopping at the call with `abort()`.
+#[test]
+fn test_decompile_call_into_truncated_callee_returns() {
+    let Some(cc) = find_x86_64_compiler() else {
+        eprintln!("skipping: no x86_64 compiler");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("split_callee.c");
+    std::fs::write(&src, SPLIT_CALLEE_C).unwrap();
+    let bin = dir.path().join("split_callee");
+    let st = Command::new(&cc)
+        .args(["-O2", "-fno-pie", "-no-pie"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .status()
+        .expect("compile split callee fixture");
+    assert!(st.success(), "{cc} failed");
+    let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+    let print_c = std::env::var("BINSTUDIO_PRINT_DEC").is_ok();
+
+    // The case under test: the index ends clamp_scaled where the cold part jumps back in.
+    let clamp = *idx.function_by_id(find_func(&idx, "clamp_scaled")).unwrap();
+    assert!(
+        clamp.end_va - clamp.start_va < 8,
+        "the fixture should leave clamp_scaled cut short in the index: {clamp:?}"
+    );
+
+    let dec = decompile_function(&idx, find_func(&idx, "total_times_three")).unwrap();
+    if print_c {
+        eprintln!("=== total_times_three ===\n{}\n", dec.c_code);
+    }
+    assert!(
+        dec.c_code.contains("clamp_scaled(") && !dec.c_code.contains("abort()"),
+        "the call to clamp_scaled returns, so it must not end the function:\n{}",
+        dec.c_code
+    );
+
+    // A callee that does not return is still recognized: die calls exit on every path.
+    let dec = decompile_function(&idx, find_func(&idx, "checked_ratio")).unwrap();
+    if print_c {
+        eprintln!("=== checked_ratio ===\n{}\n", dec.c_code);
+    }
+    assert!(
+        dec.c_code.contains("die(") && dec.c_code.contains("abort()"),
+        "die does not return:\n{}",
+        dec.c_code
+    );
+}
