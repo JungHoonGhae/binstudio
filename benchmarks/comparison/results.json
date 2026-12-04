@@ -306,7 +306,7 @@
     }
   },
   "timing": {
-    "generated_at": "2026-12-04T07:28:44+00:00",
+    "generated_at": "2026-12-04T07:53:40+00:00",
     "machine": {
       "os": "macOS-26.5.2-arm64-arm-64bit-Mach-O",
       "machine": "arm64",
@@ -1290,62 +1290,62 @@
         "binary": "rg-linux-musl",
         "tool": "binstudio",
         "functions": 1,
-        "median_wall_ms": 26.5,
-        "max_peak_rss_mib": 26.7,
+        "median_wall_ms": 64.1,
+        "max_peak_rss_mib": 27.2,
         "trials": [
           {
             "status": "ok",
-            "wall_ms": 25.6,
+            "wall_ms": 31.7,
+            "peak_rss_mib": 27.2,
+            "load_before": [
+              8.2,
+              66.34,
+              86.42
+            ],
+            "load_after": [
+              8.2,
+              66.34,
+              86.42
+            ],
+            "decompiled": "1/1",
+            "load_ms": 14.8,
+            "decompile_only_ms": 0.6
+          },
+          {
+            "status": "ok",
+            "wall_ms": 64.1,
             "peak_rss_mib": 25.7,
             "load_before": [
-              7.05,
-              5.98,
-              5.82
+              8.2,
+              66.34,
+              86.42
             ],
             "load_after": [
-              7.05,
-              5.98,
-              5.82
+              8.2,
+              66.34,
+              86.42
             ],
             "decompiled": "1/1",
-            "load_ms": 12.6,
-            "decompile_only_ms": 0.6
+            "load_ms": 24.7,
+            "decompile_only_ms": 0.7
           },
           {
             "status": "ok",
-            "wall_ms": 30.1,
-            "peak_rss_mib": 25.5,
+            "wall_ms": 77.5,
+            "peak_rss_mib": 26.9,
             "load_before": [
-              7.05,
-              5.98,
-              5.82
+              8.2,
+              66.34,
+              86.42
             ],
             "load_after": [
-              7.05,
-              5.98,
-              5.82
+              7.78,
+              65.29,
+              85.93
             ],
             "decompiled": "1/1",
-            "load_ms": 12.5,
+            "load_ms": 31.5,
             "decompile_only_ms": 0.6
-          },
-          {
-            "status": "ok",
-            "wall_ms": 26.5,
-            "peak_rss_mib": 26.7,
-            "load_before": [
-              7.05,
-              5.98,
-              5.82
-            ],
-            "load_after": [
-              7.05,
-              5.98,
-              5.82
-            ],
-            "decompiled": "1/1",
-            "load_ms": 12.5,
-            "decompile_only_ms": 0.5
           }
         ]
       },
@@ -1353,59 +1353,59 @@
         "binary": "rg-linux-musl",
         "tool": "ghidra",
         "functions": 1,
-        "median_wall_ms": 99896.8,
-        "max_peak_rss_mib": 3482.0,
+        "median_wall_ms": 106861.2,
+        "max_peak_rss_mib": 3379.6,
         "trials": [
           {
             "status": "ok",
-            "wall_ms": 98864.0,
-            "peak_rss_mib": 3482.0,
+            "wall_ms": 107485.6,
+            "peak_rss_mib": 3302.7,
             "load_before": [
-              5.95,
-              6.04,
-              5.88
+              7.69,
+              48.36,
+              76.9
             ],
             "load_after": [
-              6.74,
-              5.97,
-              5.84
+              7.59,
+              36.11,
+              68.64
             ],
             "decompiled": "1/1",
-            "decompile_only_ms": 12.197
+            "decompile_only_ms": 12.8
           },
           {
             "status": "ok",
-            "wall_ms": 99896.8,
-            "peak_rss_mib": 3348.7,
+            "wall_ms": 106861.2,
+            "peak_rss_mib": 3379.6,
             "load_before": [
-              6.74,
-              5.97,
-              5.84
+              7.59,
+              36.11,
+              68.64
             ],
             "load_after": [
-              6.73,
-              6.16,
-              5.93
+              8.2,
+              27.83,
+              61.62
             ],
             "decompiled": "1/1",
-            "decompile_only_ms": 13.667
+            "decompile_only_ms": 13.198
           },
           {
             "status": "ok",
-            "wall_ms": 166612.3,
-            "peak_rss_mib": 3332.8,
+            "wall_ms": 104772.2,
+            "peak_rss_mib": 3254.0,
             "load_before": [
-              6.73,
-              6.16,
-              5.93
+              8.2,
+              27.83,
+              61.62
             ],
             "load_after": [
-              88.71,
-              40.14,
-              19.81
+              7.22,
+              21.95,
+              55.41
             ],
             "decompiled": "1/1",
-            "decompile_only_ms": 25.736
+            "decompile_only_ms": 12.859
           }
         ]
       },
@@ -1413,59 +1413,59 @@
         "binary": "rg-linux-musl",
         "tool": "ghidra-noanalysis",
         "functions": 1,
-        "median_wall_ms": 5921.5,
-        "max_peak_rss_mib": 662.4,
+        "median_wall_ms": 3174.4,
+        "max_peak_rss_mib": 677.1,
         "trials": [
           {
             "status": "ok",
-            "wall_ms": 5921.5,
-            "peak_rss_mib": 575.8,
+            "wall_ms": 3188.7,
+            "peak_rss_mib": 669.1,
             "load_before": [
-              88.17,
-              40.84,
-              20.18
+              7.52,
+              21.77,
+              55.15
             ],
             "load_after": [
-              92.16,
-              42.45,
-              20.87
+              7.52,
+              21.77,
+              55.15
             ],
             "decompiled": "1/1",
-            "decompile_only_ms": 65.719
+            "decompile_only_ms": 30.202
           },
           {
             "status": "ok",
-            "wall_ms": 5784.6,
-            "peak_rss_mib": 645.1,
+            "wall_ms": 3174.4,
+            "peak_rss_mib": 677.1,
             "load_before": [
-              92.16,
-              42.45,
-              20.87
+              7.52,
+              21.77,
+              55.15
             ],
             "load_after": [
-              95.78,
-              44.88,
-              21.99
+              7.16,
+              21.46,
+              54.85
             ],
             "decompiled": "1/1",
-            "decompile_only_ms": 55.505
+            "decompile_only_ms": 25.523
           },
           {
             "status": "ok",
-            "wall_ms": 6031.3,
-            "peak_rss_mib": 662.4,
+            "wall_ms": 3110.4,
+            "peak_rss_mib": 671.9,
             "load_before": [
-              95.78,
-              44.88,
-              21.99
+              7.16,
+              21.46,
+              54.85
             ],
             "load_after": [
-              98.92,
-              46.38,
-              22.65
+              6.74,
+              21.14,
+              54.54
             ],
             "decompiled": "1/1",
-            "decompile_only_ms": 69.91
+            "decompile_only_ms": 29.399
           }
         ]
       },
@@ -1473,54 +1473,54 @@
         "binary": "rg-linux-musl",
         "tool": "kuna",
         "functions": 1,
-        "median_wall_ms": 139.8,
-        "max_peak_rss_mib": 106.2,
+        "median_wall_ms": 117.0,
+        "max_peak_rss_mib": 104.8,
         "trials": [
           {
             "status": "ok",
-            "wall_ms": 157.4,
-            "peak_rss_mib": 105.4,
+            "wall_ms": 120.6,
+            "peak_rss_mib": 103.7,
             "load_before": [
-              98.92,
-              46.38,
-              22.65
+              6.74,
+              21.14,
+              54.54
             ],
             "load_after": [
-              98.92,
-              46.38,
-              22.65
+              6.74,
+              21.14,
+              54.54
             ],
             "decompiled": "1/1"
           },
           {
             "status": "ok",
-            "wall_ms": 123.4,
-            "peak_rss_mib": 103.9,
+            "wall_ms": 99.0,
+            "peak_rss_mib": 103.6,
             "load_before": [
-              98.92,
-              46.38,
-              22.65
+              6.74,
+              21.14,
+              54.54
             ],
             "load_after": [
-              98.92,
-              46.38,
-              22.65
+              6.74,
+              21.14,
+              54.54
             ],
             "decompiled": "1/1"
           },
           {
             "status": "ok",
-            "wall_ms": 139.8,
-            "peak_rss_mib": 106.2,
+            "wall_ms": 117.0,
+            "peak_rss_mib": 104.8,
             "load_before": [
-              98.92,
-              46.38,
-              22.65
+              6.74,
+              21.14,
+              54.54
             ],
             "load_after": [
-              98.92,
-              46.38,
-              22.65
+              6.74,
+              21.14,
+              54.54
             ],
             "decompiled": "1/1"
           }

@@ -533,6 +533,10 @@ def cmd_time(args: argparse.Namespace) -> None:
             print(f"[ok] {b['id']} {tool}: median {rows[-1]['median_wall_ms']} ms, peak {rows[-1]['max_peak_rss_mib']} MiB")
 
     merged = json.loads(RESULTS_PATH.read_text()) if RESULTS_PATH.exists() else {}
+    if args.only:  # keep the rows of the binaries that were not re-run, in cases.json order
+        order = [b["id"] for b in cases["binaries"]]
+        kept = [r for r in merged.get("timing", {}).get("rows", []) if r["binary"] not in args.only]
+        rows = sorted(kept + rows, key=lambda r: order.index(r["binary"]))
     merged["timing"] = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "machine": machine_info(),
