@@ -1,0 +1,34 @@
+[package]
+name = "binstudio-loader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Read-only Mach-O, ELF, and PE binary parser, unwind function seeder, string extractor, and xref indexer"
+
+[dependencies]
+cpp_demangle.workspace = true
+exarmo-aarch64.workspace = true
+gimli.workspace = true
+iced-x86.workspace = true
+macho-unwind-info.workspace = true
+memchr.workspace = true
+memmap2.workspace = true
+msvc-demangler.workspace = true
+object.workspace = true
+parking_lot.workspace = true
+pdb2.workspace = true
+rayon.workspace = true
+rustc-demangle.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+sha2.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

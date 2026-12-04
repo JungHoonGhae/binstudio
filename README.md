@@ -3,44 +3,138 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
-  <img alt="hexveil: Zero-Java GPU reverse engineering studio for humans and AI" src="assets/banner-light.svg" width="100%" />
+  <img alt="BinStudio: Zero-Java GPU reverse engineering workbench for humans and AI" src="assets/banner-light.svg" width="100%" />
 </picture>
 
-# Zero-Java GPU reverse engineering studio<br>where humans and AI read binaries live
+# Zero-Java GPU reverse engineering workbench<br>where humans and AI read binaries live
 
-Turn compiled Mach-O, ELF, and PE binaries without source code into readable C in under a second.
-Explore them in a free (`MIT OR Apache-2.0`) 60fps desktop studio, or connect Claude Code, Codex,
-or Cursor over MCP so you and an AI agent work on the exact same screen live in one frame.
+Open compiled ARM64 and x86_64 Mach-O, ELF, and PE binaries in milliseconds, inspect structured C alongside an interactive CFG and disassembly in a 60fps `wgpu` desktop app, and connect Claude Code, Codex, or Cursor over MCP so every rename, variable type, and comment updates your screen in 1 frame.
 
 > Private v0.1 release candidate (`rust-toolchain.toml` = `1.95.0`). Repository stays private until owner sign-off.
 
 </div>
 
-## What you can do with hexveil
+<p align="center">
+  <img src="assets/studio-mcp-live.gif" alt="BinStudio live GPU workbench syncing with Claude Code over MCP in 1 frame on /usr/bin/sqlite3" width="100%" />
+</p>
 
-- **Audit an unknown binary or third-party SDK in seconds.** Drop in a vendor library, CLI tool, or unfamiliar executable on macOS, Linux, or Windows and inspect its functions, strings, cross-references, and readable C immediately without waiting minutes for a JVM startup or buying a commercial seat.
-- **Let AI coding agents read compiled binaries live.** Connect Claude Code, Codex, or Cursor over MCP so an agent can trace call graphs, explain logic, rename variables, and write comments while the 60fps desktop window updates live in one frame.
-- **Debug crashes and legacy native binaries when source code is gone.** Inspect stripped production executables, C/C++/Rust extensions, or archived vendor deliverables using structured C pseudocode alongside synchronized disassembly and an interactive control-flow graph.
-- **Automate binary inspection in CI or over SSH.** Run the exact same engine as a single headless, zero-GPU binary (`hexveil ... --json` or `export-c`) inside Docker containers, CI checks, or remote shells.
+<p align="center">
+  <sub>Real <code>binstudio-app</code> GPU session opening <code>/usr/bin/sqlite3</code> (<code>arm64e</code>, 3,321 functions) and receiving live authenticated <code>binstudio-mcp</code> mutations (<code>rename_function</code> and atomic <code>apply_patch_plan</code>) with all panels updating in 1 frame.</sub>
+</p>
 
-## Why hexveil
+## What you can do with BinStudio
 
-- **Zero-Java, pure Rust speed.** No JVM heap tuning or C++ decompiler daemon: indexes a `134.82 MiB` single-arch `clang-arm64` binary (`142,371` functions) in `220.20 ms` on 16 threads (`700.87 ms` single-threaded).
-- **60fps GPU-native 3-panel desktop studio.** Built on `eframe`/`egui 0.38` and `wgpu 30` with OS system fonts (Unicode, CJK, and IME text input), smooth orthogonal CFG navigation, and virtualized `f64` code views kept synchronized to a single cursor.
-- **Human + AI collaboration backed by `.hxv` WAL.** Source binaries open strictly read-only; renames, types, comments, and atomic undo history append to `.hxv` JSONL logs over wait-free snapshots (`14` bounded MCP tools).
-- **Honest v0.1 scope.** Clean-room ARM64/x86_64 C decompilation is verified by an automated `42`-binary (`366`-function) C regression oracle across `-O0` and `-O2`; v0.1 does not claim feature parity with 20-year mature decompilers on complex C++ class hierarchies or heavy obfuscation.
+- **Open unfamiliar binaries without waiting on a JVM or license server.** Drop in a vendor library, CLI tool, or stripped service binary on macOS, Linux, or Windows and inspect functions, strings, cross-references, and C pseudocode in sub-second time (`MIT OR Apache-2.0`).
+- **Share a live reverse-engineering session with AI coding agents.** Run `binstudio-app` on your desktop and attach Claude Code, Codex, or Cursor via `binstudio mcp-bridge --latest`. When the agent renames a function, retypes a parameter, or adds a note, your sidebar, CFG blocks, disassembly, and C view refresh in 1 frame.
+- **Keep source binaries untouched with `.bst` WAL logs.** Target executables open strictly read-only (`memmap2` or `--no-mmap`). Human and AI edits append atomically to a separate `.bst` JSONL Write-Ahead Log with full undo/redo and SHA-256 verification.
+- **Run the exact same engine headlessly in CI or over SSH.** Use `binstudio` (`inspect`, `funcs`, `strings`, `xrefs`, `disasm`, `decompile`, `export-c`, `mcp --stdio`) with zero GPU crate dependencies.
+
+## 30-second AI Agent Setup
+
+### 1. Install the built-in agent skill
+
+`binstudio` ships with `skills/binstudio/SKILL.md` embedded directly in the binary:
+
+```sh
+# Install for Claude Code, Codex, and Cursor at once (~/.claude, ~/.codex, ~/.cursor)
+binstudio install-skill --agent all
+
+# Or target one agent, a project-local directory, preview changes, or print to stdout
+binstudio install-skill --agent claude
+binstudio install-skill --agent codex --dir .
+binstudio install-skill --agent all --dry-run
+binstudio install-skill --print
+```
+
+### 2. Configure MCP in Claude Code, Codex, or Cursor
+
+Pick **Live Workbench Bridge** when collaborating inside an open `binstudio-app` window (recommended for interactive analysis), or **Headless Stdio MCP** when running without a GUI.
+
+<details open>
+<summary><b>Claude Code (`claude mcp add` or `.mcp.json`)</b></summary>
+
+```sh
+# Live collaboration with a running binstudio-app window:
+claude mcp add binstudio -- binstudio mcp-bridge --latest
+
+# Or standalone headless stdio server scoped to a workspace:
+claude mcp add binstudio -- binstudio mcp /path/to/binary --workspace-root . --stdio
+```
+
+Or in `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "binstudio": {
+      "command": "binstudio",
+      "args": ["mcp-bridge", "--latest"]
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary><b>Codex (`~/.codex/config.toml`)</b></summary>
+
+```toml
+# Live collaboration with a running binstudio-app window:
+[mcp_servers.binstudio]
+command = "binstudio"
+args = ["mcp-bridge", "--latest"]
+
+# For standalone headless stdio mode instead, use:
+# args = ["mcp", "/path/to/binary", "--workspace-root", "/allowed/dir", "--stdio"]
+```
+
+</details>
+
+<details>
+<summary><b>Cursor (`.cursor/mcp.json` or `~/.cursor/mcp.json`)</b></summary>
+
+```json
+{
+  "mcpServers": {
+    "binstudio": {
+      "command": "binstudio",
+      "args": ["mcp-bridge", "--latest"]
+    }
+  }
+}
+```
+
+</details>
+
+### 3. Ready-to-use prompts
+
+Once connected, launch `binstudio-app /path/to/binary --wal analysis.bst` and try prompts like:
+
+> "Attach to my live BinStudio session, inspect `list_functions` sorted by `xrefs`, decompile the top network or SQLite entry function, and apply an `apply_patch_plan` with clean function/variable names, C types, and short comments."
+
+> "Search strings for `sqlite_` or `http`, trace incoming `get_xrefs`, and map the 2-hop callgraph around the main dispatcher without modifying anything yet."
+
+> "Review `sub_100003670`, explain what each loop does in disassembly and C pseudocode, and annotate the return codes on the branch instructions."
+
+## Using with REA or Ghidra?
+
+BinStudio is designed to complement existing reverse-engineering stacks rather than claim blanket replacement in v0.1:
+
+- **With REA**: REA excels at headless, cross-ecosystem agent workflows spanning JavaScript bundles, Android APKs, web targets, and broad firmware pipelines. **BinStudio** is the zero-Java, sub-second native Rust workbench (`60fps` `wgpu` desktop UI + headless CLI/MCP) built specifically for compiled Mach-O, ELF, and PE binaries where a human analyst and an AI coding agent share one live binary view and MCP renames/annotations appear in 1 frame.
+- **With Ghidra**: Ghidra brings decades of processor modules, deep C++ RTTI/vtable tooling, and mature community scripts. **BinStudio** focuses tightly on fast cold indexing, low memory footprint, and clean ARM64/x86_64 C recovery (verified on `42` stripped `-O0`/`-O2` binaries across `366` functions; v0.1 does not claim parity on complex C++ class hierarchies or heavy obfuscation).
 
 ## Performance at a glance
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks-light.svg" />
-  <img alt="hexveil vs Ghidra 12.2 and radare2 6.1.6 benchmark multipliers on Apple M4 Max" src="assets/benchmarks-light.svg" width="100%" />
+  <img alt="BinStudio vs Ghidra 12.2 and radare2 6.1.6 benchmark multipliers on Apple M4 Max" src="assets/benchmarks-light.svg" width="100%" />
 </picture>
 
 Measured on an Apple M4 Max (`16` logical CPUs, `64.0 GiB` RAM, ARM64 Mach-O targets) across `1` warmup + `5` timed trials with 20 ms PGID RSS sampling including child processes:
 
-| Workload | `hexveil` | Baseline | Measured gain |
+| Workload | `BinStudio` (`binstudio`) | Baseline | Measured gain |
 | :--- | :--- | :--- | :--- |
 | Cold parse (`clang-arm64`, `134.8 MiB`) | `66.1 ms` (`221 MiB`) | `Ghidra 12.2`: `18.85 s` (`r2`: `9.27 s`) | **`285.3x` faster** (`140.2x` vs `r2`) |
 | Full index (`cargo-clippy`, `1.08 MiB`) | `32.2 ms · 6.8 MiB` (`16T`) | `Ghidra 12.2 (2G)`: `6.31 s · 874 MiB` | **`196.1x` faster · `128.9x` less RAM** |
@@ -56,27 +150,27 @@ Measured on an Apple M4 Max (`16` logical CPUs, `64.0 GiB` RAM, ARM64 Mach-O tar
 
 | Target (ARM64 Mach-O) | Tool / Config | B1: Parse Only | B2: Full Analysis | B3: Top-50 Decompile | Peak PGID RSS (Max) |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| **`cargo-clippy`** (`1.08 MiB`, 163 fns) | `hexveil` (16T) | 33.45 ms | 32.19 ms | 416.46 ms | 90.39 MiB (B2: 6.78 MiB) |
-| | `hexveil` (1T) | 33.45 ms | 37.13 ms | 1,570.30 ms | 51.38 MiB (B2: 6.30 MiB) |
+| **`cargo-clippy`** (`1.08 MiB`, 163 fns) | `binstudio` (16T) | 33.45 ms | 32.19 ms | 416.46 ms | 90.39 MiB (B2: 6.78 MiB) |
+| | `binstudio` (1T) | 33.45 ms | 37.13 ms | 1,570.30 ms | 51.38 MiB (B2: 6.30 MiB) |
 | | `Ghidra 12.2` (2G / 8G) | 2,808.60 / 2,851.54 ms | 6,310.97 / 6,420.98 ms | 7,689.55 / 7,772.59 ms | 1,112.78 / 1,252.14 MiB |
 | | `radare2 6.1.6` | 115.40 ms | `aa` 348.20 ms / `aaa` 723.01 ms | `pdc` 672.27 ms | 38.56 MiB |
-| **`cargo`** (`29.79 MiB`, 35,440 fns) | `hexveil` (16T) | 26.59 ms | 67.02 ms | 1,740.33 ms | 436.98 MiB (B2: 125.28 MiB) |
-| | `hexveil` (1T) | 26.59 ms | 220.52 ms | 12,638.23 ms | 325.22 MiB (B2: 122.42 MiB) |
+| **`cargo`** (`29.79 MiB`, 35,440 fns) | `binstudio` (16T) | 26.59 ms | 67.02 ms | 1,740.33 ms | 436.98 MiB (B2: 125.28 MiB) |
+| | `binstudio` (1T) | 26.59 ms | 220.52 ms | 12,638.23 ms | 325.22 MiB (B2: 122.42 MiB) |
 | | `Ghidra 12.2` (2G / 8G) | 5,934.78 / 5,865.18 ms | timeout (>180s) | skipped | 17,231.36 / 14,623.00 MiB |
 | | `radare2 6.1.6` | 849.67 ms | `aa` 75.44s / `aaa` 114.85s | `pdc` 82.07s | 1,514.08 MiB |
-| **`mise`** (`81.04 MiB`, 99,637 fns) | `hexveil` (16T) | 33.94 ms | 172.83 ms | 2,028.45 ms | 785.36 MiB (B2: 325.31 MiB) |
-| | `hexveil` (1T) | 33.94 ms | 544.17 ms | 16,361.34 ms | 701.48 MiB (B2: 318.17 MiB) |
+| **`mise`** (`81.04 MiB`, 99,637 fns) | `binstudio` (16T) | 33.94 ms | 172.83 ms | 2,028.45 ms | 785.36 MiB (B2: 325.31 MiB) |
+| | `binstudio` (1T) | 33.94 ms | 544.17 ms | 16,361.34 ms | 701.48 MiB (B2: 318.17 MiB) |
 | | `Ghidra 12.2` (2G / 8G) | 8,043.52 / 8,100.27 ms | timeout (>300s) | skipped | 20,400.86 / 20,177.84 MiB |
 | | `radare2 6.1.6` | 7,057.56 ms | `aa` 188.01s / `aaa` 296.35s | `pdc` 208.83s | 3,904.50 MiB |
-| **`clang-arm64`** (`134.82 MiB`, 142,371 fns) | `hexveil` (16T) | 66.08 ms | 220.20 ms | 7,635.49 ms | 1,981.52 MiB (B2: 435.66 MiB) |
-| | `hexveil` (1T) | 66.08 ms | 700.87 ms | 36,872.96 ms | 1,579.80 MiB (B2: 429.80 MiB) |
+| **`clang-arm64`** (`134.82 MiB`, 142,371 fns) | `binstudio` (16T) | 66.08 ms | 220.20 ms | 7,635.49 ms | 1,981.52 MiB (B2: 435.66 MiB) |
+| | `binstudio` (1T) | 66.08 ms | 700.87 ms | 36,872.96 ms | 1,579.80 MiB (B2: 429.80 MiB) |
 | | `Ghidra 12.2` (2G / 8G) | 18,851.92 / 19,108.16 ms | timeout (>300s) | skipped | 17,033.95 / 18,745.23 MiB |
 | | `radare2 6.1.6` | 9,265.57 ms | `aa`/`aaa` timeout (>300s) | `pdc` timeout (>300s) | 4,727.69 MiB |
 
 Methodology notes:
 - `Ghidra 12.2` ran via `analyzeHeadless` with OpenJDK `25.0.5.0.3` and stock default analyzers (no selective analyzer pruning). Universal `clang` was thin-sliced with `lipo -thin arm64`.
 - `radare2 6.1.6` `B3` runs `aa` plus `af; pdc`; `pdc` produces non-SSA pseudo-disassembly rather than SSA C pseudocode.
-- `hexveil` B3 peak RSS on `clang-arm64` reflects materializing `176.67 MiB` (`185,256,846 B`) of C output across its 50 largest functions. See [benchmarks/README.md](benchmarks/README.md) to reproduce locally.
+- `binstudio` B3 peak RSS on `clang-arm64` reflects materializing `176.67 MiB` (`185,256,846 B`) of C output across its 50 largest functions. See [benchmarks/README.md](benchmarks/README.md) to reproduce locally.
 
 ### Linux ARM64 ELF `cgroup v2` Peak Memory (`rust:1.95` Docker)
 
@@ -90,7 +184,7 @@ Measured via `/sys/fs/cgroup/memory.peak` across 1 warmup + 3 timed trials:
 
 ### Automated Decompiler Quality Oracle ([benchmarks/oracle-report.v1.json](benchmarks/oracle-report.v1.json))
 
-Scored by `hexveil-oracle` against `42` stripped binaries (`366` functions across `arm64-macho`, `x86_64-elf`, `x86_64-pe` in [bench/oracle/corpus/](bench/oracle/corpus/)) against DWARF (`gimli`), PDB (`pdb2`), `clang -Xclang -ast-dump=json`, and `clang -fsyntax-only`:
+Scored by `binstudio-oracle` against `42` stripped binaries (`366` functions across `arm64-macho`, `x86_64-elf`, `x86_64-pe` in [bench/oracle/corpus/](bench/oracle/corpus/)) against DWARF (`gimli`), PDB (`pdb2`), `clang -Xclang -ast-dump=json`, and `clang -fsyntax-only`:
 
 | Metric | `-O0` Gate | `-O0` Measured | `-O2` Gate | `-O2` Measured |
 | :--- | ---: | ---: | ---: | ---: |
@@ -106,10 +200,10 @@ Scored by `hexveil-oracle` against `42` stripped binaries (`366` functions acros
 | `placeholder_failures` | 0 | **0** | 0 | **0** |
 
 ```sh
-cargo build --release -p hexveil-oracle -p hexveil-cli --locked
-./target/release/hexveil-oracle build --out target/oracle-bin --manifest target/oracle-bin/corpus-manifest.json
-./target/release/hexveil-oracle run --manifest target/oracle-bin/corpus-manifest.json --out target/oracle-bin/oracle-report.v1.json
-./target/release/hexveil-oracle compare benchmarks/oracle-report.v1.json target/oracle-bin/oracle-report.v1.json --max-drop 0.002
+cargo build --release -p binstudio-oracle -p binstudio-cli --locked
+./target/release/binstudio-oracle build --corpus bench/oracle/corpus --out target/oracle-bin
+./target/release/binstudio-oracle run --manifest target/oracle-bin/corpus-manifest.json --out target/oracle-bin/oracle-report.v1.json
+./target/release/binstudio-oracle compare benchmarks/oracle-report.v1.json target/oracle-bin/oracle-report.v1.json --max-drop 0.002
 ```
 
 </details>
@@ -122,30 +216,31 @@ Requirements: Rust `1.95.0` (managed by `rust-toolchain.toml`).
 cargo build --release --workspace --locked
 ```
 
-### Launch the GPU desktop studio
+### Launch the GPU desktop workbench (`binstudio-app`)
 
 ```sh
-cargo run --release -p hexveil-ui -- /path/to/binary --wal sample.hxv
+cargo run --release -p binstudio-app -- /path/to/binary --wal sample.bst
 ```
 
-By default, `hexveil-studio` starts an embedded authenticated loopback MCP server and writes a `0600` discovery file under `~/.hexveil/sessions/<pid>.json` so any AI coding agent can attach to the open session live. Pass `--no-mcp` to disable the listener.
+By default, `binstudio-app` starts an embedded authenticated loopback MCP server and writes a `0600` discovery file under `~/.binstudio/sessions/<pid>.json` so any AI coding agent can attach to the open session live. Pass `--no-mcp` to disable the listener.
 
-### Run the headless CLI or connect an MCP agent
+### Run the headless CLI (`binstudio`)
 
 ```sh
-# Inspect functions, search strings, or decompile into C
-./target/release/hexveil funcs /path/to/binary --sort size --limit 25
-./target/release/hexveil strings /path/to/binary --query "http" --limit 25
-./target/release/hexveil decompile /path/to/binary 0x100001000 --project sample.hxv
+# Inspect binaries, search strings, or decompile into C
+./target/release/binstudio inspect /path/to/binary
+./target/release/binstudio funcs /path/to/binary --sort size --limit 25
+./target/release/binstudio strings /path/to/binary --query "http" --limit 25
+./target/release/binstudio decompile /path/to/binary 0x100001000 --project sample.bst
 
-# Annotate functions and export clean C + types header
-./target/release/hexveil --project sample.hxv overlay rename-fn /path/to/binary 0x100001000 parse_header
-./target/release/hexveil --project sample.hxv export-c /path/to/binary -o ./out_c
+# Annotate functions and export clean C + binstudio_types.h header
+./target/release/binstudio --project sample.bst overlay rename-fn /path/to/binary 0x100001000 parse_header
+./target/release/binstudio --project sample.bst export-c /path/to/binary -o ./out_c
 
-# Connect Claude Code, Codex, or Cursor over stdio MCP (or bridge to a running studio window)
-./target/release/hexveil mcp /path/to/binary --workspace-root /allowed/dir --stdio
-./target/release/hexveil mcp-bridge --latest
-./target/release/hexveil attach --latest --list-tools
+# Bridge to a running BinStudio window or run standalone stdio MCP
+./target/release/binstudio mcp-bridge --latest
+./target/release/binstudio attach --latest --list-tools
+./target/release/binstudio mcp /path/to/binary --workspace-root /allowed/dir --stdio
 ```
 
 <details>
@@ -153,24 +248,24 @@ By default, `hexveil-studio` starts an embedded authenticated loopback MCP serve
 
 ### 9-crate architecture
 
-`hexveil-ui` is the sole crate permitted to depend on `wgpu`, `eframe`, `egui`, or `winit`; the other eight crates stay 100% headless (`spikes/` holds archived prototypes excluded from builds):
+`binstudio-app` is the sole crate permitted to depend on `wgpu`, `eframe`, `egui`, or `winit`; the other eight crates stay 100% headless (`spikes/` holds archived prototypes excluded from builds):
 
 | Crate | Kind | Responsibility |
 | :--- | :--- | :--- |
-| `crates/hexveil-loader` | Headless lib | Read-only mmap/file loading, Mach-O/ELF/PE parsing, `.eh_frame`/compact-unwind/SEH function seeding, string & parallel xref indexing |
-| `crates/hexveil-ir` | Headless lib | ARM64 & x86_64 lifting, iterative Tarjan SCC `noreturn` propagation, jump tables, Braun SSA, stack slot promotion, ABI & flag folding |
-| `crates/hexveil-decompile` | Headless lib | TIE/Union-Find type inference, SAILR-style CFG structuring, C complexity budgets, C pseudocode & line-to-RVA provenance |
-| `crates/hexveil-db` | Headless lib | `HexDb` reactive store, wait-free `ArcSwap<OverlaySnapshot>`, `.hxv` JSONL WAL undo/redo/compaction, SHA-256 identity guard |
-| `crates/hexveil-cfg-layout` | Headless lib | Pure-Rust deterministic Sugiyama orthogonal CFG node/edge routing and LOD metrics |
-| `crates/hexveil-mcp` | Headless lib | `rmcp 3.12.1` server (`stdio` + loopback Streamable HTTP), 14 bounded tools, 256-bit Bearer auth, `Origin`/`Host` & symlink-safe path guards |
-| `crates/hexveil-cli` | Headless bin (`hexveil`) | Subcommands with 1:1 MCP tool parity, `--json` mode, batch parallel decompile, `mcp`, `mcp-bridge`, `attach`, and `bench-load` |
-| `crates/hexveil-oracle` | Headless bin (`hexveil-oracle`) | Multi-arch `-O0`/`-O2` corpus builder, DWARF/PDB/AST ground-truth extractor, regression scorer, and `clang -fsyntax-only` validator |
-| `crates/hexveil-ui` | GPU bin (`hexveil-studio`) | Native `wgpu` 3-panel UI with OS system fonts, IME/CJK support, live `.hxv` reactivity, and embedded authenticated MCP HTTP server |
+| `crates/binstudio-loader` | Headless lib | Read-only mmap/file loading, Mach-O/ELF/PE parsing, `.eh_frame`/compact-unwind/SEH function seeding, string & parallel xref indexing |
+| `crates/binstudio-ir` | Headless lib | ARM64 & x86_64 lifting, iterative Tarjan SCC `noreturn` propagation, jump tables, Braun SSA, stack slot promotion, ABI & flag folding |
+| `crates/binstudio-decompile` | Headless lib | TIE/Union-Find type inference, SAILR-style CFG structuring, C complexity budgets, C pseudocode & line-to-RVA provenance |
+| `crates/binstudio-db` | Headless lib | `BinDb` reactive store, wait-free `ArcSwap<OverlaySnapshot>`, `.bst` JSONL WAL undo/redo/compaction, SHA-256 identity guard |
+| `crates/binstudio-cfg-layout` | Headless lib | Pure-Rust deterministic Sugiyama orthogonal CFG node/edge routing and LOD metrics |
+| `crates/binstudio-mcp` | Headless lib | `rmcp 3.12.1` server (`stdio` + loopback Streamable HTTP), 14 bounded tools, 256-bit Bearer auth, `Origin`/`Host` & symlink-safe path guards |
+| `crates/binstudio-cli` | Headless bin (`binstudio`) | Subcommands with 1:1 MCP tool parity, `--json` mode, batch parallel decompile, `mcp`, `mcp-bridge`, `attach`, `install-skill`, and `bench-load` |
+| `crates/binstudio-oracle` | Headless bin (`binstudio-oracle`) | Multi-arch `-O0`/`-O2` corpus builder, DWARF/PDB/AST ground-truth extractor, regression scorer, and `clang -fsyntax-only` validator |
+| `crates/binstudio-app` | GPU bin (`binstudio-app`) | Native `wgpu` 3-panel UI with OS system fonts, IME/CJK support, live `.bst` reactivity, and embedded authenticated MCP HTTP server |
 
 ### 14 bounded MCP tools (`32 KiB` response cap, cursor paginated)
 
 - **Read**: `open_binary`, `list_functions`, `search_strings`, `get_xrefs`, `get_disasm`, `decompile_function`, `get_callgraph`, `get_overlay_status`
-- **Write (atomic `.hxv` WAL)**: `rename_function`, `rename_variable`, `set_variable_type`, `set_comment`, `apply_patch_plan`, `export_c_project`
+- **Write (atomic `.bst` WAL)**: `rename_function`, `rename_variable`, `set_variable_type`, `set_comment`, `apply_patch_plan`, `export_c_project`
 
 </details>
 
@@ -180,25 +275,25 @@ By default, `hexveil-studio` starts an embedded authenticated loopback MCP serve
 | :--- | :--- |
 | Language & Parallelism | Rust `1.95.0` (Edition `2024`) · `rayon` · `memmap2` |
 | Binary Parsing & Disassembly | `object` · `gimli` · `pdb2` · `macho-unwind-info` · `exarmo-aarch64` · `iced-x86` |
-| Reactive State & Overlay | `arc-swap` · `parking_lot` · `serde_json` (`.hxv` JSONL WAL) |
-| GPU Studio Desktop UI | `eframe` / `egui 0.38` · `wgpu 30` · `egui_tiles` · `egui_system_font_provider` |
+| Reactive State & Overlay | `arc-swap` · `parking_lot` · `serde_json` (`.bst` JSONL WAL) |
+| GPU Desktop Workbench | `eframe` / `egui 0.38` · `wgpu 30` · `egui_tiles` · `egui_system_font_provider` |
 | AI Protocol & HTTP | `rmcp 3.12` · `axum 0.8` · `tokio` · `schemars` |
 
 ## Contributing
 
-Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) before starting (covers Rust `1.95.0`, the headless/GPU separation invariant, `hexveil-oracle` parity checks, and Conventional Commits PR titles). Participation follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) before starting (covers Rust `1.95.0`, the headless/GPU separation invariant, `binstudio-oracle` parity checks, and Conventional Commits PR titles). Participation follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 
-Browse [`good first issue`](https://github.com/JungHoonGhae/hexveil/labels/good%20first%20issue) or join [GitHub Discussions](https://github.com/JungHoonGhae/hexveil/discussions) to propose larger changes first.
+Browse [`good first issue`](https://github.com/JungHoonGhae/binstudio/labels/good%20first%20issue) or join [GitHub Discussions](https://github.com/JungHoonGhae/binstudio/discussions) to propose larger changes first.
 
-<a href="https://github.com/JungHoonGhae/hexveil/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=JungHoonGhae/hexveil&columns=20" alt="Contributors" />
+<a href="https://github.com/JungHoonGhae/binstudio/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=JungHoonGhae/binstudio&columns=20" alt="Contributors" />
 </a>
 
 ## Security
 
 Source executables open read-only (`memmap2` / `std::fs::read`) and never get patched on disk. Embedded MCP HTTP binds strictly to `127.0.0.1`, enforces a 256-bit constant-time `Authorization: Bearer` header, validates `Origin`/`Host` headers against DNS rebinding, restricts paths with symlink-safe `--workspace-root`, and writes session discovery files with `0600` permissions on Unix.
 
-Found a vulnerability? Report it privately through [GitHub Security Advisories](https://github.com/JungHoonGhae/hexveil/security/advisories/new) instead of opening a public issue. See [SECURITY.md](SECURITY.md) for scope and untrusted-binary guidance.
+Found a vulnerability? Report it privately through [GitHub Security Advisories](https://github.com/JungHoonGhae/binstudio/security/advisories/new) instead of opening a public issue. See [SECURITY.md](SECURITY.md) for scope and untrusted-binary guidance.
 
 ## License
 

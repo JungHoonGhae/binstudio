@@ -1,8 +1,8 @@
-# hexveil: Agent Guide
+# BinStudio: Agent Guide
 
 ## Mission
 
-`hexveil` is a zero-Java, pure-Rust, GPU-native binary decompiler and AI-first reverse engineering studio targeting ARM64 Mach-O (macOS), x86_64/ARM64 ELF (Linux), and x86_64 PE (Windows), with sub-second load/indexing on large binaries, clean C pseudocode output, a fast CLI/MCP server, and a 60fps 3-panel native desktop UI.
+`BinStudio` is a zero-Java, pure-Rust, GPU-native binary decompiler and AI-first reverse engineering workbench targeting ARM64 Mach-O (macOS), x86_64/ARM64 ELF (Linux), and x86_64 PE (Windows), with sub-second load/indexing on large binaries, clean C pseudocode output, a fast CLI/MCP server, and a 60fps 3-panel native desktop UI.
 
 ## Licensing
 
@@ -12,7 +12,7 @@ Dual-licensed under `MIT OR Apache-2.0`. Every direct and transitive runtime dep
 
 ### Issue tracker
 
-Issues, specs, and Wayfinder maps live as GitHub Issues in `JungHoonGhae/hexveil`. See `docs/agents/issue-tracker.md`.
+Issues, specs, and Wayfinder maps live as GitHub Issues in `JungHoonGhae/binstudio`. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

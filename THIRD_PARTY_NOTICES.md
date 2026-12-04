@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-`hexveil` is dual-licensed under `MIT OR Apache-2.0`.
+`BinStudio` is dual-licensed under `MIT OR Apache-2.0`.
 
 This document summarizes the third-party crate license audit generated from
 `cargo metadata --locked --format-version 1` over `Cargo.lock` on branch
@@ -17,12 +17,12 @@ This document summarizes the third-party crate license audit generated from
 ## Disjunctive `OR` License Elections
 
 The following two crates publish disjunctive `OR` license expressions that
-include a permissive option alongside a copyleft option. `hexveil` elects the
+include a permissive option alongside a copyleft option. BinStudio elects the
 permissive option under SPDX `OR` rules:
 
-1. **`self_cell` `1.3.0`** — declared `Apache-2.0 OR GPL-2.0-only` (transitive via `harfrust` / `fontique` / `egui_system_font_provider`)
+1. **`self_cell` `1.3.0`** - declared `Apache-2.0 OR GPL-2.0-only` (transitive via `harfrust` / `fontique` / `egui_system_font_provider`)
    - **Elected license**: `Apache-2.0`
-2. **`r-efi` `6.0.0`** — declared `MIT OR Apache-2.0 OR LGPL-2.1-or-later` (target-gated under `getrandom` for `*-uefi` targets; unused on macOS/Linux/Windows)
+2. **`r-efi` `6.0.0`** - declared `MIT OR Apache-2.0 OR LGPL-2.1-or-later` (target-gated under `getrandom` for `*-uefi` targets; unused on macOS/Linux/Windows)
    - **Elected license**: `MIT OR Apache-2.0`
 
 ## Permissive License Breakdown (`518` external crates)

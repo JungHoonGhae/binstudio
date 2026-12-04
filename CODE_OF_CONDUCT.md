@@ -36,7 +36,7 @@ This Code of Conduct applies within all community spaces, and also applies when 
 
 ## Enforcement
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be reported privately to the repository maintainer (`@JungHoonGhae`) via GitHub private reporting at <https://github.com/JungHoonGhae/hexveil/security/advisories/new>.
+Instances of abusive, harassing, or otherwise unacceptable behavior may be reported privately to the repository maintainer (`@JungHoonGhae`) via GitHub private reporting at <https://github.com/JungHoonGhae/binstudio/security/advisories/new>.
 
 All complaints will be reviewed and investigated promptly and fairly. Maintainers are obligated to respect the privacy and security of the reporter of any incident.
 

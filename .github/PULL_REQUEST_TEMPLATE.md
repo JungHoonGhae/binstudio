@@ -23,9 +23,9 @@ Allowed types: feat, improvement, fix, docs, refactor, perf, test, build, ci, ch
 - [ ] `cargo test --workspace --locked` passes
 - [ ] All 8 headless crates stay free of `wgpu`, `eframe`, `egui`, and `winit`
 - [ ] `epaint_default_fonts` is absent from `Cargo.lock` and `parlance` remains pinned to `0.1.1`
-- [ ] `hexveil-oracle compare benchmarks/oracle-report.v1.json ... --max-drop 0.002` passes (if loader, IR, or decompiler changed)
+- [ ] `binstudio-oracle compare benchmarks/oracle-report.v1.json ... --max-drop 0.002` passes (if loader, IR, or decompiler changed)
 - [ ] Docs updated where user-facing behavior changed (`README.md`, `CONTRIBUTING.md`, or `docs/`)
 
 ## Screenshots
 
-<!-- For hexveil-ui changes, include before and after screenshots. -->
+<!-- For binstudio-app changes, include before and after screenshots. -->

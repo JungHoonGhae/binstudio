@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible 3-tier x 4-stage benchmark runner for hexveil vs Ghidra 12.2 and radare2 6.1.6."""
+"""Reproducible 3-tier x 4-stage benchmark runner for binstudio vs Ghidra 12.2 and radare2 6.1.6."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ BIN_CACHE_DIR = REPO_ROOT / "target" / "bench-bins"
 GHIDRA_SCRIPTS_DIR = BENCH_DIR / "ghidra_scripts"
 MANIFEST_PATH = BENCH_DIR / "bench-manifest.json"
 
-DEFAULT_HEXVEIL_BIN = REPO_ROOT / "target" / "release" / "hexveil"
+DEFAULT_BINSTUDIO_BIN = REPO_ROOT / "target" / "release" / "binstudio"
 DEFAULT_GHIDRA_HEADLESS = Path("/opt/homebrew/Cellar/ghidra/12.2/libexec/support/analyzeHeadless")
 DEFAULT_JAVA_HOME = Path("/opt/homebrew/opt/openjdk@25/libexec/openjdk.jdk/Contents/Home")
 DEFAULT_R2_BIN = Path("/opt/homebrew/bin/r2")
@@ -120,7 +120,7 @@ def resolve_toolchain_bin(name: str) -> Path:
     return Path(res.stdout.strip())
 
 
-def prepare_targets(hexveil_bin: Path, selected: set[str] | None) -> list[dict[str, Any]]:
+def prepare_targets(binstudio_bin: Path, selected: set[str] | None) -> list[dict[str, Any]]:
     BIN_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     clippy_path = resolve_toolchain_bin("cargo-clippy")
     cargo_path = resolve_toolchain_bin("cargo")
@@ -158,7 +158,7 @@ def prepare_targets(hexveil_bin: Path, selected: set[str] | None) -> list[dict[s
         size_bytes = bin_path.stat().st_size
 
         funcs_res = subprocess.run(
-            [str(hexveil_bin), "--json", "funcs", str(bin_path), "--sort", "size", "--limit", "50"],
+            [str(binstudio_bin), "--json", "funcs", str(bin_path), "--sort", "size", "--limit", "50"],
             capture_output=True,
             text=True,
             check=True,
@@ -178,7 +178,7 @@ def prepare_targets(hexveil_bin: Path, selected: set[str] | None) -> list[dict[s
         r2_script_path.write_text("\n".join(r2_lines) + "\n", encoding="utf-8")
 
         info_res = subprocess.run(
-            [str(hexveil_bin), "--json", "info", str(bin_path)],
+            [str(binstudio_bin), "--json", "info", str(bin_path)],
             capture_output=True,
             text=True,
             check=True,
@@ -196,7 +196,7 @@ def prepare_targets(hexveil_bin: Path, selected: set[str] | None) -> list[dict[s
                 "sha256": sha256_file(bin_path),
                 "file_type": file_desc,
                 "image_base": info_json.get("image_base"),
-                "hexveil_function_count": funcs_json.get("total_count"),
+                "binstudio_function_count": funcs_json.get("total_count"),
                 "top50_path": str(top50_path),
                 "top50_count": len(top50_vas),
                 "r2_pdc_script": str(r2_script_path),
@@ -224,8 +224,8 @@ def _compact_trial(res: dict[str, Any], extra: dict[str, Any] | None = None) -> 
     return out
 
 
-def run_hexveil_suite(
-    hexveil_bin: Path, target: dict[str, Any], *, warmup: int, runs: int
+def run_binstudio_suite(
+    binstudio_bin: Path, target: dict[str, Any], *, warmup: int, runs: int
 ) -> dict[str, Any]:
     bin_path = target["path"]
     top50_path = target["top50_path"]
@@ -234,7 +234,7 @@ def run_hexveil_suite(
     # B1: Cold Load & Parse (--parse-only)
     b1_trials: list[dict[str, Any]] = []
     for i in range(warmup + runs):
-        res = run_measured([str(hexveil_bin), "--json", "bench-load", bin_path, "--runs", "1", "--parse-only"])
+        res = run_measured([str(binstudio_bin), "--json", "bench-load", bin_path, "--runs", "1", "--parse-only"])
         if i < warmup:
             continue
         extra: dict[str, Any] = {}
@@ -252,7 +252,7 @@ def run_hexveil_suite(
     for threads in (1, 16):
         b2_trials: list[dict[str, Any]] = []
         for i in range(warmup + runs):
-            res = run_measured([str(hexveil_bin), "--json", "index", bin_path, "--threads", str(threads)])
+            res = run_measured([str(binstudio_bin), "--json", "index", bin_path, "--threads", str(threads)])
             if i < warmup:
                 continue
             extra = {}
@@ -270,7 +270,7 @@ def run_hexveil_suite(
         for i in range(warmup + runs):
             res = run_measured(
                 [
-                    str(hexveil_bin),
+                    str(binstudio_bin),
                     "--json",
                     "decompile",
                     bin_path,
@@ -381,7 +381,7 @@ def run_ghidra_suite(
     results["B1_parse_only"] = _mask_ghidra_footprint(summarize_trials(b1_trials))
 
     # B2: full default auto-analysis + DumpStats.java (no analyzer cherry-picking)
-    stats_re = re.compile(r"HEXVEIL_GHIDRA_STATS\s+functions=(\d+)\s+instructions=(\d+)")
+    stats_re = re.compile(r"BINSTUDIO_GHIDRA_STATS\s+functions=(\d+)\s+instructions=(\d+)")
 
     def run_b2() -> dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="hv_gh_b2_") as tmp:
@@ -429,7 +429,7 @@ def run_ghidra_suite(
         return results
 
     top50_re = re.compile(
-        r"HEXVEIL_GHIDRA_TOP50\s+ok=(\d+)\s+missing=(\d+)\s+total=(\d+)\s+c_bytes=(\d+)\s+setup_ms=([0-9.]+)\s+decompile_ms=([0-9.]+)"
+        r"BINSTUDIO_GHIDRA_TOP50\s+ok=(\d+)\s+missing=(\d+)\s+total=(\d+)\s+c_bytes=(\d+)\s+setup_ms=([0-9.]+)\s+decompile_ms=([0-9.]+)"
     )
     with tempfile.TemporaryDirectory(prefix="hv_gh_b3_") as proj_dir:
         prep = run_measured(
@@ -555,7 +555,7 @@ def run_r2_suite(
     return results
 
 
-def collect_host_info(hexveil_bin: Path, ghidra_headless: Path, java_home: Path, r2_bin: Path) -> dict[str, Any]:
+def collect_host_info(binstudio_bin: Path, ghidra_headless: Path, java_home: Path, r2_bin: Path) -> dict[str, Any]:
     def out(cmd: list[str], env: dict[str, str] | None = None) -> str:
         e = os.environ.copy()
         if env:
@@ -567,7 +567,7 @@ def collect_host_info(hexveil_bin: Path, ghidra_headless: Path, java_home: Path,
     ncpu = int(out(["sysctl", "-n", "hw.ncpu"]) or os.cpu_count() or 1)
     mem_bytes = int(out(["sysctl", "-n", "hw.memsize"]) or 0)
     sw_vers = out(["sw_vers"]).replace("\n", ", ")
-    hv_ver = out([str(hexveil_bin), "--version"])
+    hv_ver = out([str(binstudio_bin), "--version"])
     r2_ver = out([str(r2_bin), "-v"]).splitlines()[0] if r2_bin.exists() else "missing"
     java_ver = out([str(java_home / "bin" / "java"), "-version"]).splitlines()[0]
     ghidra_props = ""
@@ -586,7 +586,7 @@ def collect_host_info(hexveil_bin: Path, ghidra_headless: Path, java_home: Path,
         "os": sw_vers,
         "arch": platform.machine(),
         "tools": {
-            "hexveil": hv_ver,
+            "binstudio": hv_ver,
             "ghidra": f"Ghidra {ghidra_props or '12.2'} ({ghidra_headless})",
             "java": java_ver,
             "radare2": r2_ver,
@@ -596,7 +596,7 @@ def collect_host_info(hexveil_bin: Path, ghidra_headless: Path, java_home: Path,
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run 3-tier hexveil vs Ghidra vs radare2 benchmarks.")
+    parser = argparse.ArgumentParser(description="Run 3-tier binstudio vs Ghidra vs radare2 benchmarks.")
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--tiers", type=str, default="", help="Comma-separated tier ids to run")
@@ -611,9 +611,9 @@ def main() -> int:
         print(f"Merged {args.merge_linux} into {args.out}")
         return 0
 
-    hexveil_bin = DEFAULT_HEXVEIL_BIN
-    if not hexveil_bin.exists():
-        raise FileNotFoundError(f"Build release binary first: {hexveil_bin}")
+    binstudio_bin = DEFAULT_BINSTUDIO_BIN
+    if not binstudio_bin.exists():
+        raise FileNotFoundError(f"Build release binary first: {binstudio_bin}")
 
     existing_linux = None
     if args.out.exists():
@@ -624,7 +624,7 @@ def main() -> int:
             pass
 
     selected = {s.strip() for s in args.tiers.split(",") if s.strip()} or None
-    targets = prepare_targets(hexveil_bin, selected)
+    targets = prepare_targets(binstudio_bin, selected)
     commit = subprocess.run(
         ["git", "rev-parse", "--short=8", "HEAD"], capture_output=True, text=True, cwd=REPO_ROOT, check=True
     ).stdout.strip()
@@ -635,7 +635,7 @@ def main() -> int:
         "commit": commit,
         "warmup": args.warmup,
         "runs": args.runs,
-        "host": collect_host_info(hexveil_bin, DEFAULT_GHIDRA_HEADLESS, DEFAULT_JAVA_HOME, DEFAULT_R2_BIN),
+        "host": collect_host_info(binstudio_bin, DEFAULT_GHIDRA_HEADLESS, DEFAULT_JAVA_HOME, DEFAULT_R2_BIN),
         "targets": [],
         "results": {},
     }
@@ -651,8 +651,8 @@ def main() -> int:
         manifest["targets"].append(target)
         tier_res: dict[str, Any] = {}
 
-        print("  -> hexveil (1T & 16T)...", flush=True)
-        tier_res["hexveil"] = run_hexveil_suite(hexveil_bin, target, warmup=args.warmup, runs=args.runs)
+        print("  -> binstudio (1T & 16T)...", flush=True)
+        tier_res["binstudio"] = run_binstudio_suite(binstudio_bin, target, warmup=args.warmup, runs=args.runs)
 
         print("  -> Ghidra 12.2 (2G default)...", flush=True)
         tier_res["ghidra_2g"] = run_ghidra_suite(

@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360" role="img" aria-label="hexveil: Zero-Java GPU reverse engineering studio for humans and AI">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360" role="img" aria-label="BinStudio: Zero-Java GPU reverse engineering workbench for humans and AI">
   <defs>
     <linearGradient id="bgDark" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0d1117" />
@@ -21,7 +21,7 @@
   <rect width="1200" height="360" rx="18" fill="url(#bgDark)" stroke="#30363d" stroke-width="1.5" />
   <rect width="1200" height="360" rx="18" fill="url(#gridDark)" opacity="0.65" />
 
-  <!-- Geometric hexagonal veil mark -->
+  <!-- Geometric BinStudio binary-prism mark -->
   <g transform="translate(52, 46)">
     <polygon points="40,4 74,23 74,61 40,80 6,61 6,23" fill="#161b22" stroke="url(#accentDark)" stroke-width="3" />
     <polygon points="40,14 65,28 65,56 40,70 15,56 15,28" fill="url(#accentDark)" fill-opacity="0.18" stroke="#818cf8" stroke-width="1.2" />
@@ -30,14 +30,14 @@
     <circle cx="40" cy="46" r="4" fill="#0d1117" stroke="#f0f6fc" stroke-width="1.5" />
   </g>
 
-  <!-- Brand title + tagline -->
-  <text x="148" y="102" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="54" font-weight="800" fill="#f8fafc" letter-spacing="-1.5">hexveil</text>
-  <rect x="336" y="69" width="214" height="28" rx="14" fill="#1e1b4b" stroke="#4f46e5" stroke-width="1" />
-  <text x="443" y="88" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="13" font-weight="600" fill="#c7d2fe" text-anchor="middle">v0.1 · MIT OR Apache-2.0</text>
+  <!-- Brand title + badge + tagline -->
+  <text x="148" y="100" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="50" font-weight="800" fill="#f8fafc" letter-spacing="-1.2">BinStudio</text>
+  <rect x="412" y="69" width="224" height="28" rx="14" fill="#1e1b4b" stroke="#4f46e5" stroke-width="1" />
+  <text x="524" y="87.5" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="13" font-weight="600" fill="#c7d2fe" text-anchor="middle">v0.1 · MIT OR Apache-2.0</text>
 
-  <text x="54" y="168" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="25" font-weight="700" fill="#f1f5f9">Zero-Java GPU Reverse Engineering Studio</text>
-  <text x="54" y="200" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="500" fill="#94a3b8">Turn compiled Mach-O, ELF, and PE binaries into readable C under 1s</text>
-  <text x="54" y="224" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="500" fill="#94a3b8">and collaborate live with AI coding agents on the same screen.</text>
+  <text x="54" y="166" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="25" font-weight="700" fill="#f1f5f9">Zero-Java GPU Reverse Engineering Workbench</text>
+  <text x="54" y="198" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16.5" font-weight="500" fill="#94a3b8">Turn compiled Mach-O, ELF, and PE binaries into readable C under 1s</text>
+  <text x="54" y="222" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16.5" font-weight="500" fill="#94a3b8">and collaborate live with AI coding agents on the same screen.</text>
 
   <!-- Key metric pills -->
   <g transform="translate(54, 256)">
@@ -51,7 +51,7 @@
 
     <rect x="416" y="0" width="212" height="58" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2" />
     <text x="430" y="25" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="18" font-weight="700" fill="#6ee7b7">14 MCP Tools</text>
-    <text x="430" y="45" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#94a3b8">Live 1-frame .hxv WAL sync</text>
+    <text x="430" y="45" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#94a3b8">Live 1-frame .bst WAL sync</text>
   </g>
 
   <!-- Right-side stylized 3-panel UI schematic -->
@@ -64,7 +64,7 @@
     <circle cx="18" cy="17" r="4.5" fill="#f87171" />
     <circle cx="33" cy="17" r="4.5" fill="#fbbf24" />
     <circle cx="48" cy="17" r="4.5" fill="#34d399" />
-    <text x="66" y="21" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="11.5" font-weight="600" fill="#cbd5e1">hexveil-studio  main @ 0x100001000</text>
+    <text x="66" y="21" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="11.5" font-weight="600" fill="#cbd5e1">BinStudio  parse_hdr @ 0x100001000</text>
     <rect x="352" y="8" width="76" height="18" rx="9" fill="url(#emeraldDark)" />
     <text x="390" y="20.5" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="700" fill="#06281e" text-anchor="middle">MCP LIVE</text>
 
@@ -116,6 +116,6 @@
     <text x="268" y="206" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.8" fill="#e2e8f0">  return h == pkt->tag;</text>
     <text x="268" y="222" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.8" fill="#e2e8f0">}</text>
     <rect x="268" y="242" width="154" height="24" rx="4" fill="#064e3b" stroke="#059669" stroke-width="1" />
-    <text x="275" y="258" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" font-weight="600" fill="#a7f3d0">.hxv WAL rev 12 synced</text>
+    <text x="275" y="258" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" font-weight="600" fill="#a7f3d0">.bst WAL rev 12 synced</text>
   </g>
 </svg>

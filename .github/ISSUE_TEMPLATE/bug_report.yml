@@ -32,11 +32,11 @@ body:
     attributes:
       label: Component
       options:
-        - hexveil-cli (headless CLI)
-        - hexveil-studio / hexveil-ui (desktop studio)
-        - hexveil-mcp (MCP server / live attach)
-        - Decompiler / SSA IR / Loader (`hexveil-loader`, `hexveil-ir`, `hexveil-decompile`)
-        - hexveil-oracle / Benchmarks
+        - binstudio-cli (headless CLI)
+        - binstudio-app (GPU desktop workbench)
+        - binstudio-mcp (MCP server / live attach)
+        - Decompiler / SSA IR / Loader (`binstudio-loader`, `binstudio-ir`, `binstudio-decompile`)
+        - binstudio-oracle / Benchmarks
         - Other
     validations:
       required: true
@@ -72,7 +72,7 @@ body:
     id: version
     attributes:
       label: Commit SHA or release version
-      description: Output of `hexveil --version` or `git rev-parse --short HEAD`.
+      description: Output of `binstudio --version` or `git rev-parse --short HEAD`.
     validations:
       required: true
 

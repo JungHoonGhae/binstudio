@@ -30,14 +30,14 @@ def docker_run(sh_cmd: str, *, mount_repo: bool = True) -> subprocess.CompletedP
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Benchmark hexveil inside Docker rust:1.95 with cgroup v2 memory.peak.")
+    parser = argparse.ArgumentParser(description="Benchmark binstudio inside Docker rust:1.95 with cgroup v2 memory.peak.")
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--runs", type=int, default=3)
     args = parser.parse_args()
 
     WORK_TARGET.mkdir(parents=True, exist_ok=True)
     print("[1/3] Building Linux release binary inside rust:1.95...", flush=True)
-    build = docker_run("CARGO_TARGET_DIR=/work/target/linux-bench cargo build --release --locked -p hexveil-cli")
+    build = docker_run("CARGO_TARGET_DIR=/work/target/linux-bench cargo build --release --locked -p binstudio-cli")
     if build.returncode != 0:
         raise RuntimeError(f"Docker cargo build failed:\n{build.stderr}")
 
@@ -73,7 +73,7 @@ def main() -> int:
         path, sz = ln.rsplit(None, 1)
         size_map[path.strip()] = int(sz)
 
-    hv = "/work/target/linux-bench/release/hexveil"
+    hv = "/work/target/linux-bench/release/binstudio"
     results: dict[str, Any] = {
         "docker_image": DOCKER_IMAGE,
         "cgroup_metric": "/sys/fs/cgroup/memory.peak (fallback memory.max_usage_in_bytes)",
@@ -101,7 +101,7 @@ def main() -> int:
                 "size_bytes": sz,
                 "size_mib": round(sz / (1024.0 * 1024.0), 2),
                 "sha256": sha_map.get(bin_path),
-                "hexveil_function_count": funcs_data.get("total_count"),
+                "binstudio_function_count": funcs_data.get("total_count"),
                 "top50_count": len(top50_rvas),
             }
         )
@@ -122,7 +122,7 @@ def main() -> int:
                     f"{inner_cmd} > /tmp/hv_out.json; RC=$?; "
                     "T1=$(date +%s%N); "
                     "MEM=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes 2>/dev/null || echo 0); "
-                    "echo \"HEXVEIL_CGROUP wall_ns=$((T1-T0)) memory_peak_bytes=$MEM rc=$RC\"; "
+                    "echo \"BINSTUDIO_CGROUP wall_ns=$((T1-T0)) memory_peak_bytes=$MEM rc=$RC\"; "
                     "cat /tmp/hv_out.json; "
                     "exit $RC"
                 )

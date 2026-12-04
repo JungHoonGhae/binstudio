@@ -1,0 +1,21 @@
+[package]
+name = "binstudio-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "ARM64 and x86_64 lifter, iterative SCC noreturn callgraph, jump-table recovery, and Braun SSA IR"
+
+[dependencies]
+exarmo-aarch64.workspace = true
+binstudio-loader.workspace = true
+iced-x86.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

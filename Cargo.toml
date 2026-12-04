@@ -2,15 +2,15 @@
 resolver = "2"
 exclude = ["spikes", "spikes/*"]
 members = [
-    "crates/hexveil-loader",
-    "crates/hexveil-ir",
-    "crates/hexveil-decompile",
-    "crates/hexveil-db",
-    "crates/hexveil-cfg-layout",
-    "crates/hexveil-mcp",
-    "crates/hexveil-cli",
-    "crates/hexveil-ui",
-    "crates/hexveil-oracle",
+    "crates/binstudio-loader",
+    "crates/binstudio-ir",
+    "crates/binstudio-decompile",
+    "crates/binstudio-db",
+    "crates/binstudio-cfg-layout",
+    "crates/binstudio-mcp",
+    "crates/binstudio-cli",
+    "crates/binstudio-app",
+    "crates/binstudio-oracle",
 ]
 
 [workspace.package]
@@ -18,17 +18,21 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95.0"
-repository = "https://github.com/JungHoonGhae/hexveil"
+repository = "https://github.com/JungHoonGhae/binstudio"
+homepage = "https://github.com/JungHoonGhae/binstudio"
+description = "Zero-Java pure-Rust binary decompiler, AI-first MCP server, and 60fps GPU reverse engineering workbench"
+keywords = ["decompiler", "reverse-engineering", "disassembler", "mcp", "binary-analysis"]
+categories = ["development-tools::debugging", "command-line-utilities"]
 
 [workspace.dependencies]
 # Internal workspace crates
-hexveil-loader = { version = "0.1.0", path = "crates/hexveil-loader" }
-hexveil-ir = { version = "0.1.0", path = "crates/hexveil-ir" }
-hexveil-decompile = { version = "0.1.0", path = "crates/hexveil-decompile" }
-hexveil-db = { version = "0.1.0", path = "crates/hexveil-db" }
-hexveil-cfg-layout = { version = "0.1.0", path = "crates/hexveil-cfg-layout" }
-hexveil-mcp = { version = "0.1.0", path = "crates/hexveil-mcp" }
-hexveil-oracle = { version = "0.1.0", path = "crates/hexveil-oracle" }
+binstudio-loader = { version = "0.1.0", path = "crates/binstudio-loader" }
+binstudio-ir = { version = "0.1.0", path = "crates/binstudio-ir" }
+binstudio-decompile = { version = "0.1.0", path = "crates/binstudio-decompile" }
+binstudio-db = { version = "0.1.0", path = "crates/binstudio-db" }
+binstudio-cfg-layout = { version = "0.1.0", path = "crates/binstudio-cfg-layout" }
+binstudio-mcp = { version = "0.1.0", path = "crates/binstudio-mcp" }
+binstudio-oracle = { version = "0.1.0", path = "crates/binstudio-oracle" }
 
 # Loader / IR / Decompiler
 memmap2 = "0.9.12"
@@ -62,7 +66,7 @@ http = "1"
 rmcp = { version = "3.12.1", default-features = false, features = ["server", "macros", "schemars", "transport-io", "transport-streamable-http-server"] }
 schemars = "1.2"
 
-# UI (hexveil-ui ONLY — strictly excluded from all headless crates)
+# UI (binstudio-app ONLY - strictly excluded from all headless crates)
 eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "links", "system_fonts", "wayland", "wgpu", "x11"] }
 egui = { version = "0.38.0", default-features = false }
 egui-wgpu = "0.38.0"
