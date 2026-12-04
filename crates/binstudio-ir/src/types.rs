@@ -69,6 +69,12 @@ pub enum BinKind {
     FSub,
     FMul,
     FDiv,
+    /// The high half of the full product of two unsigned values: `umulh`, or the `rdx` of a
+    /// 64-bit `mul`.
+    UMulHi,
+    /// The high half of the full product of two signed values: `smulh`, or the `rdx` of a
+    /// 64-bit one-operand `imul`.
+    SMulHi,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -216,6 +222,12 @@ pub const REG_CALL_TARGET: u16 = 65;
 /// jump table, with the `switch` index. The index is computed from the registers as they are at
 /// that point; by the jump itself the code has usually overwritten them with the table entry.
 pub const REG_SWITCH_INDEX: u16 = 66;
+/// Pseudo-registers a lifter writes with the results of an instruction that has two outputs
+/// (`div` writes a quotient and a remainder, `xchg` both operands) before it writes the
+/// destinations, so that neither result is computed from a register the instruction has already
+/// overwritten.
+pub const REG_TMP0: u16 = 67;
+pub const REG_TMP1: u16 = 68;
 pub const REG_VEC_BASE: u16 = 128;
 
 pub const ARM64_FP_ARG_REGS: &[u16] = &[

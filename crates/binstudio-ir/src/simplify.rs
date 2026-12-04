@@ -66,6 +66,7 @@ pub(crate) fn run_simplification_passes_with_cache(
                     simplify_binop(ssa, kind, l, r, w)
                         .or_else(|| simplify_binop_alloc(ssa, kind, l, r, w))
                         .or_else(|| try_recover_magic_div_or_mod(ssa, kind, l, r, w))
+                        .or_else(|| try_recover_div_by_const_64(ssa, kind, l, r, w))
                 }
                 SsaOp::UnaryOp {
                     kind,
@@ -753,6 +754,14 @@ fn eval_const_binop(kind: BinKind, lv: u64, rv: u64, w: Width) -> Option<u64> {
         BinKind::Ashr => {
             let sa = sign_extend_u64(a, w.bits());
             Some((sa.wrapping_shr((b & 63) as u32) as u64) & mask)
+        }
+        BinKind::UMulHi if w.bits() <= 64 => {
+            Some(((u128::from(a) * u128::from(b)) >> w.bits()) as u64 & mask)
+        }
+        BinKind::SMulHi if w.bits() <= 64 => {
+            let sa = i128::from(sign_extend_u64(a, w.bits()));
+            let sb = i128::from(sign_extend_u64(b, w.bits()));
+            Some(((sa * sb) >> w.bits()) as u64 & mask)
         }
         _ => None,
     }
@@ -2195,6 +2204,218 @@ fn simplify_binop_alloc(
     }
 
     None
+}
+
+/// 64-bit division by a constant, which compilers emit as a high multiply and a shift, and the
+/// remainder computed from it:
+/// - `umulh(x, m) >> s` is `x / d` for every 64-bit `x` when `2^(64+s) <= m*d <= 2^(64+s) + 2^s`
+///   (Granlund and Montgomery 1994, theorem 4.2); `d` is the only candidate near `2^(64+s) / m`.
+/// - `(h >> s) - (x >> 63)` and `(h >> s) + (h >>> 63)`, with `h` the signed high product of `x`
+///   and `m` (plus `x` when `m` needs 64 bits), are `x / d`; see `signed_magic_divisor`.
+/// - `x - (x / d) * d` is `x % d`.
+fn try_recover_div_by_const_64(
+    ssa: &mut SsaFunc,
+    kind: BinKind,
+    l: ValueId,
+    r: ValueId,
+    w: Width,
+) -> Option<SsaOp> {
+    if w != Width::B64 {
+        return None;
+    }
+    let const_of = |ssa: &SsaFunc, v: ValueId| match ssa.values[ssa.resolve(v).0 as usize].op {
+        SsaOp::Const(c, _) => Some(c),
+        _ => None,
+    };
+    match kind {
+        BinKind::Lshr => {
+            let s = const_of(ssa, r).filter(|&s| s < 64)?;
+            let SsaOp::BinOp {
+                kind: BinKind::UMulHi,
+                lhs,
+                rhs,
+                ..
+            } = ssa.values[l.0 as usize].op
+            else {
+                return None;
+            };
+            let (x, m) = match (const_of(ssa, lhs), const_of(ssa, rhs)) {
+                (_, Some(m)) => (ssa.resolve(lhs), m),
+                (Some(m), None) => (ssa.resolve(rhs), m),
+                (None, None) => return None,
+            };
+            let n = 1u128 << (64 + s);
+            let d0 = n / u128::from(m.max(1));
+            let d = [d0, d0 + 1].into_iter().find(|&d| {
+                let md = u128::from(m) * d;
+                (2..=u128::from(u64::MAX)).contains(&d) && md >= n && md - n <= 1u128 << s
+            })?;
+            let (blk, addr) = (
+                ssa.values[l.0 as usize].block,
+                ssa.values[l.0 as usize].addr,
+            );
+            let dc = ssa.new_value(blk, addr, w, SsaOp::Const(d as u64, w));
+            Some(SsaOp::BinOp {
+                kind: BinKind::UDiv,
+                lhs: x,
+                rhs: dc,
+                width: w,
+            })
+        }
+        BinKind::Sub | BinKind::Add => {
+            if let Some((x, d)) = signed_div_by_const_64(ssa, kind, l, r) {
+                let (blk, addr) = (
+                    ssa.values[l.0 as usize].block,
+                    ssa.values[l.0 as usize].addr,
+                );
+                let dc = ssa.new_value(blk, addr, w, SsaOp::Const(d, w));
+                return Some(SsaOp::BinOp {
+                    kind: BinKind::SDiv,
+                    lhs: x,
+                    rhs: dc,
+                    width: w,
+                });
+            }
+            let SsaOp::BinOp {
+                kind: BinKind::Mul,
+                lhs: ml,
+                rhs: mr,
+                ..
+            } = ssa.values[r.0 as usize].op
+            else {
+                return None;
+            };
+            if kind != BinKind::Sub {
+                return None;
+            }
+            [(ml, mr), (mr, ml)].into_iter().find_map(|(q, dv)| {
+                let d = const_of(ssa, dv)?;
+                let SsaOp::BinOp {
+                    kind: dk @ (BinKind::UDiv | BinKind::SDiv),
+                    lhs: qx,
+                    rhs: qd,
+                    width: Width::B64,
+                } = ssa.values[ssa.resolve(q).0 as usize].op
+                else {
+                    return None;
+                };
+                (ssa.resolve(qx) == l && const_of(ssa, qd) == Some(d)).then(|| SsaOp::BinOp {
+                    kind: if dk == BinKind::UDiv {
+                        BinKind::URem
+                    } else {
+                        BinKind::SRem
+                    },
+                    lhs: l,
+                    rhs: ssa.resolve(dv),
+                    width: w,
+                })
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `x` and `d` when `l kind r` is a signed 64-bit division of `x` by the constant `d`:
+/// `(h >> s) - (x >> 63)` (GCC) or `(h >> s) + (h >>> 63)` (clang, MSVC), where `h` is the high
+/// half of the signed product of `x` and the magic number, and `s` may be 0. Both add one when `x`
+/// is negative: `h` has the sign of `x`, and so does `h >> s`, which MSVC takes the sign bit of.
+fn signed_div_by_const_64(
+    ssa: &SsaFunc,
+    kind: BinKind,
+    l: ValueId,
+    r: ValueId,
+) -> Option<(ValueId, u64)> {
+    let op = |v: ValueId| &ssa.values[ssa.resolve(v).0 as usize].op;
+    let shift_63 = |v: ValueId, want: BinKind| match op(v) {
+        SsaOp::BinOp {
+            kind: k,
+            lhs,
+            rhs,
+            width: Width::B64,
+        } if *k == want && matches!(op(*rhs), SsaOp::Const(63, _)) => Some(ssa.resolve(*lhs)),
+        _ => None,
+    };
+    let candidates = if kind == BinKind::Add {
+        vec![(l, r), (r, l)]
+    } else {
+        vec![(l, r)]
+    };
+    for (est, sign) in candidates {
+        let Some((x, m, s)) = signed_mul_hi_shift(ssa, est) else {
+            continue;
+        };
+        let sign_ok = if kind == BinKind::Sub {
+            shift_63(sign, BinKind::Ashr) == Some(x)
+        } else {
+            // The sign bit of the high product, shifted or not, which may be a second copy of it.
+            shift_63(sign, BinKind::Lshr)
+                .and_then(|h| signed_mul_hi_shift(ssa, h))
+                .is_some_and(|(x2, m2, _)| x2 == x && m2 == m)
+        };
+        if sign_ok && let Some(d) = signed_magic_divisor(m, s) {
+            return Some((x, d));
+        }
+    }
+    None
+}
+
+/// `(x, m, s)` for `v = h >> s` (or `v = h`, `s = 0`), where `h` is `smulh(x, m)` with `m` below
+/// `2^63`, or `smulh(x, m) + x` with `m` from `2^63` (the multiplier is `m` read as unsigned).
+fn signed_mul_hi_shift(ssa: &SsaFunc, v: ValueId) -> Option<(ValueId, u64, u32)> {
+    let op = |v: ValueId| &ssa.values[ssa.resolve(v).0 as usize].op;
+    let (h, s) = match op(v) {
+        SsaOp::BinOp {
+            kind: BinKind::Ashr,
+            lhs,
+            rhs,
+            width: Width::B64,
+        } => match op(*rhs) {
+            SsaOp::Const(s, _) if *s < 64 => (ssa.resolve(*lhs), *s as u32),
+            _ => return None,
+        },
+        _ => (ssa.resolve(v), 0),
+    };
+    let mul_hi = |v: ValueId| match op(v) {
+        SsaOp::BinOp {
+            kind: BinKind::SMulHi,
+            lhs,
+            rhs,
+            ..
+        } => match (op(*lhs), op(*rhs)) {
+            (_, SsaOp::Const(m, _)) => Some((ssa.resolve(*lhs), *m)),
+            (SsaOp::Const(m, _), _) => Some((ssa.resolve(*rhs), *m)),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((x, m)) = mul_hi(h) {
+        return (m < 1 << 63).then_some((x, m, s));
+    }
+    let SsaOp::BinOp {
+        kind: BinKind::Add,
+        lhs,
+        rhs,
+        width: Width::B64,
+    } = op(h)
+    else {
+        return None;
+    };
+    let (lhs, rhs) = (ssa.resolve(*lhs), ssa.resolve(*rhs));
+    [(lhs, rhs), (rhs, lhs)].into_iter().find_map(|(p, x)| {
+        mul_hi(p).and_then(|(px, m)| (px == x && m >= 1 << 63).then_some((x, m, s)))
+    })
+}
+
+/// The divisor `d` for which `floor(x * m / 2^(64+s))`, plus one when `x` is negative, is the
+/// truncated quotient `x / d` for every signed 64-bit `x`. With `e = m*d - 2^(64+s)`,
+/// `x * m / 2^(64+s)` is `x/d + x*e / (d * 2^(64+s))`, and for `x` other than 0 the second term
+/// moves `x/d` away from zero by more than 0 and at most `1/d` when `0 < e <= 2^(s+1)`, since
+/// `|x| <= 2^63`. Only the `d` just above `2^(64+s) / m` can meet that.
+fn signed_magic_divisor(m: u64, s: u32) -> Option<u64> {
+    let n = 1u128 << (64 + s);
+    let m = u128::from(m.max(1));
+    let d = n / m + 1;
+    ((2..=i64::MAX as u128).contains(&d) && m * d - n <= 1u128 << (s + 1)).then_some(d as u64)
 }
 
 fn try_recover_magic_div_or_mod(

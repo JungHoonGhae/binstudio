@@ -767,6 +767,12 @@ impl<'a> StructCtx<'a> {
                     rhs: Box::new(shifted),
                 }
             }
+            SsaOp::BinOp {
+                kind: kind @ (BinKind::UMulHi | BinKind::SMulHi),
+                lhs,
+                rhs,
+                width,
+            } => self.mul_hi_expr(*kind, *lhs, *rhs, *width),
             SsaOp::BinOp { kind, lhs, rhs, .. } => self.binop_expr(*kind, *lhs, *rhs),
             SsaOp::Cmp {
                 pred,
@@ -832,6 +838,37 @@ impl<'a> StructCtx<'a> {
             // The ops in `has_no_c_form`: declared by `unknown_values` with a warning.
             _ => CExpr::Var(unlifted_value_name(self.ssa.values[r.0 as usize].addr)),
         }
+    }
+
+    /// The high half of the full product, which C has no operator for:
+    /// `(uint64_t)((unsigned __int128)(uint64_t)a * (uint64_t)b >> 64)`, and the same with
+    /// `__int128` and `int64_t` for a signed product.
+    fn mul_hi_expr(&self, kind: BinKind, lhs: ValueId, rhs: ValueId, width: Width) -> CExpr {
+        let bits = width.bits().min(64);
+        let sign = if kind == BinKind::SMulHi { "" } else { "u" };
+        let narrow = format!("{sign}int{bits}_t");
+        let wide = match (bits > 32, sign) {
+            (true, "") => "__int128".to_string(),
+            (true, _) => "unsigned __int128".to_string(),
+            (false, _) => format!("{sign}int64_t"),
+        };
+        let cast = |c_type: &str, inner: CExpr| CExpr::Cast {
+            c_type: c_type.to_string(),
+            inner: Box::new(inner),
+        };
+        let prod = CExpr::Binary {
+            op: CBinOp::Mul,
+            lhs: Box::new(cast(&wide, cast(&narrow, self.val_expr(lhs)))),
+            rhs: Box::new(cast(&narrow, self.val_expr(rhs))),
+        };
+        cast(
+            &narrow,
+            CExpr::Binary {
+                op: CBinOp::Shr,
+                lhs: Box::new(prod),
+                rhs: Box::new(CExpr::IntLit(i64::from(bits))),
+            },
+        )
     }
 
     fn binop_expr(&self, kind: BinKind, lhs: ValueId, rhs: ValueId) -> CExpr {
@@ -947,6 +984,7 @@ impl<'a> StructCtx<'a> {
             BinKind::Xor => CBinOp::BitXor,
             BinKind::Shl => CBinOp::Shl,
             BinKind::Lshr | BinKind::Ashr => CBinOp::Shr,
+            BinKind::UMulHi | BinKind::SMulHi => return self.mul_hi_expr(kind, lr, rr, Width::B64),
         };
         let is_ptr_lat = |id: ValueId| -> bool {
             matches!(
@@ -3035,7 +3073,7 @@ impl<'a> StructCtx<'a> {
             1,
             &mut self.temp_decls,
             &mut self.next_temp,
-            &known_var_types,
+            &mut known_var_types,
         );
 
         let mut used_vars = FxHashSet::default();

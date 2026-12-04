@@ -703,7 +703,7 @@ pub fn enforce_complexity_budgets_with_types(
     indent: usize,
     temp_decls: &mut Vec<LocalDecl>,
     next_temp: &mut usize,
-    var_types: &FxHashMap<String, String>,
+    var_types: &mut FxHashMap<String, String>,
 ) {
     let mut rewritten = Vec::with_capacity(stmts.len());
     for mut stmt in stmts.drain(..) {
@@ -830,7 +830,7 @@ fn hoist_expr_if_needed(
     rva: Option<u64>,
     temp_decls: &mut Vec<LocalDecl>,
     next_temp: &mut usize,
-    var_types: &FxHashMap<String, String>,
+    var_types: &mut FxHashMap<String, String>,
     pre: &mut Vec<CStmt>,
 ) {
     for _ in 0..16 {
@@ -844,6 +844,8 @@ fn hoist_expr_if_needed(
         };
         let (tmp_name, sub_expr) = sub;
         let ty = infer_temp_c_type(&sub_expr, var_types);
+        // A later temporary computed from this one reads its type from here.
+        var_types.insert(tmp_name.clone(), ty.clone());
         temp_decls.push(LocalDecl {
             c_type: ty,
             name: tmp_name.clone(),
@@ -959,6 +961,11 @@ fn get_child_mut_by_path<'a>(expr: &'a mut CExpr, path: &[usize]) -> Option<&'a 
 }
 
 fn infer_temp_c_type(e: &CExpr, var_types: &FxHashMap<String, String>) -> String {
+    if let CExpr::Binary { op, lhs, rhs } = e
+        && let Some(ty) = int128_result_type(*op, lhs, rhs, var_types)
+    {
+        return ty;
+    }
     let ptr_ty_of = |expr: &CExpr| -> Option<String> {
         let ty = infer_temp_c_type(expr, var_types);
         ty.ends_with('*').then_some(ty)
@@ -1027,6 +1034,34 @@ fn infer_temp_c_type(e: &CExpr, var_types: &FxHashMap<String, String>) -> String
             op: CUnOp::AddrOf, ..
         } => "void *".to_string(),
         _ => "int64_t".to_string(),
+    }
+}
+
+/// The type of `lhs op rhs` when an operand is a 128-bit integer, as in the product inside a high
+/// multiply: the usual arithmetic conversions make the result that type (for a shift, the left
+/// operand's). A temporary declared narrower would drop the high half.
+fn int128_result_type(
+    op: CBinOp,
+    lhs: &CExpr,
+    rhs: &CExpr,
+    var_types: &FxHashMap<String, String>,
+) -> Option<String> {
+    let is_int128 = |ty: &String| ty.ends_with("__int128");
+    let lt = infer_temp_c_type(lhs, var_types);
+    match op {
+        CBinOp::Shl | CBinOp::Shr => is_int128(&lt).then_some(lt),
+        CBinOp::Add
+        | CBinOp::Sub
+        | CBinOp::Mul
+        | CBinOp::Div
+        | CBinOp::Mod
+        | CBinOp::BitAnd
+        | CBinOp::BitOr
+        | CBinOp::BitXor => [lt, infer_temp_c_type(rhs, var_types)]
+            .into_iter()
+            .filter(is_int128)
+            .max_by_key(|ty| ty.starts_with("unsigned")),
+        _ => None,
     }
 }
 
@@ -1342,7 +1377,7 @@ mod tests {
             1,
             &mut decls,
             &mut next_t,
-            &FxHashMap::default(),
+            &mut FxHashMap::default(),
         );
         assert!(
             !decls.is_empty(),
