@@ -1,0 +1,21 @@
+[package]
+name = "binstudio-decompile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "TIE/Union-Find type inference, SAILR-style CFG structuring, and C pseudocode emitter with line-to-RVA provenance"
+
+[dependencies]
+binstudio-ir.workspace = true
+binstudio-loader.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

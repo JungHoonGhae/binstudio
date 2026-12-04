@@ -1,4 +1,4 @@
-# cargo-deny v2 policy for hexveil (MIT OR Apache-2.0)
+# cargo-deny v2 policy for binstudio (MIT OR Apache-2.0)
 # Enforces zero mandatory copyleft (GPL/AGPL/LGPL/MPL-2.0) and zero bundled
 # default fonts (epaint_default_fonts / Ubuntu-font-1.0 / OFL-1.1).
 

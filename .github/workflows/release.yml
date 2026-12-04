@@ -60,18 +60,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build release binaries (`hexveil` and `hexveil-studio`)
-        run: cargo build --release --locked -p hexveil-cli -p hexveil-ui --target ${{ matrix.target }}
+      - name: Build release binaries (`binstudio` and `binstudio-app`)
+        run: cargo build --release --locked -p binstudio-cli -p binstudio-app --target ${{ matrix.target }}
 
       - name: Package archive and SHA256
         shell: bash
         run: |
           set -euo pipefail
-          dist_name="hexveil-${{ matrix.target }}"
+          dist_name="binstudio-${{ matrix.target }}"
           rm -rf dist "$dist_name"
           mkdir -p "$dist_name" dist
-          cp "target/${{ matrix.target }}/release/hexveil${{ matrix.bin_ext }}" "$dist_name/"
-          cp "target/${{ matrix.target }}/release/hexveil-studio${{ matrix.bin_ext }}" "$dist_name/"
+          cp "target/${{ matrix.target }}/release/binstudio${{ matrix.bin_ext }}" "$dist_name/"
+          cp "target/${{ matrix.target }}/release/binstudio-app${{ matrix.bin_ext }}" "$dist_name/"
           cp README.md LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "$dist_name/"
           if [ "${{ matrix.archive_ext }}" = "zip" ]; then
             7z a "dist/${dist_name}.zip" "$dist_name"
@@ -82,7 +82,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: hexveil-${{ matrix.target }}
+          name: binstudio-${{ matrix.target }}
           path: dist/*
 
   publish-release:

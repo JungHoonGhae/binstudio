@@ -1,0 +1,35 @@
+[package]
+name = "binstudio-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "60fps GPU-native 3-panel BinStudio desktop workbench built on eframe/egui and wgpu with live MCP sync"
+
+[[bin]]
+name = "binstudio-app"
+path = "src/main.rs"
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui_system_font_provider.workspace = true
+egui_tiles.workspace = true
+binstudio-cfg-layout.workspace = true
+binstudio-db.workspace = true
+binstudio-decompile.workspace = true
+binstudio-loader.workspace = true
+binstudio-mcp.workspace = true
+parlance.workspace = true
+pollster.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+wgpu.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

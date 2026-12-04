@@ -1,0 +1,32 @@
+[package]
+name = "binstudio-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Headless rmcp server exposing 14 bounded AI binary analysis tools over stdio and loopback Streamable HTTP"
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+binstudio-db.workspace = true
+binstudio-decompile.workspace = true
+binstudio-loader.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rmcp.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-std", "io-util"] }
+tokio-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

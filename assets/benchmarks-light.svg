@@ -1,113 +1,113 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" width="1200" height="480" role="img" aria-label="hexveil vs Ghidra 12.2 and radare2 6.1.6 benchmark multipliers on Apple M4 Max">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" width="1200" height="480" role="img" aria-label="BinStudio vs Ghidra 12.2 and radare2 6.1.6 benchmark multipliers on Apple M4 Max">
   <defs>
     <pattern id="timeoutHatchLight" width="8" height="8" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
-      <rect width="8" height="8" fill="#e2e8f0" />
-      <line x1="0" y1="0" x2="0" y2="8" stroke="#94a3b8" stroke-width="2" />
+      <rect width="8" height="8" fill="#E9EEF5" />
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#94A3B8" stroke-width="2" />
     </pattern>
   </defs>
 
-  <rect width="1200" height="480" rx="16" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5" />
+  <rect width="1200" height="480" rx="16" fill="#FFFFFF" stroke="#DCE3EC" stroke-width="1.25" />
 
   <!-- Header & legend -->
-  <text x="36" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="800" fill="#0f172a">hexveil vs. Ghidra 12.2 &amp; radare2 6.1.6</text>
-  <text x="36" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#475569">Apple M4 Max (64 GiB) · ARM64 Mach-O · Shorter bar is faster</text>
+  <text x="36" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="700" fill="#0F172A" letter-spacing="-0.4">BinStudio vs. Ghidra 12.2 &amp; radare2 6.1.6</text>
+  <text x="36" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" fill="#526074">Apple M4 Max (64 GiB) · ARM64 Mach-O · Shorter bar is faster</text>
 
-  <g transform="translate(806, 30)">
-    <rect x="0" y="0" width="12" height="12" rx="3" fill="#4f46e5" />
-    <text x="18" y="10.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="600" fill="#1e293b">hexveil</text>
-    <rect x="86" y="0" width="12" height="12" rx="3" fill="#d97706" />
-    <text x="104" y="10.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="600" fill="#1e293b">radare2</text>
-    <rect x="176" y="0" width="12" height="12" rx="3" fill="#64748b" />
-    <text x="194" y="10.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="600" fill="#1e293b">Ghidra (2G)</text>
-    <rect x="284" y="0" width="12" height="12" rx="3" fill="url(#timeoutHatchLight)" stroke="#94a3b8" stroke-width="0.8" />
-    <text x="302" y="10.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="600" fill="#64748b">Timeout</text>
+  <g transform="translate(776, 30)">
+    <rect x="0" y="0" width="12" height="12" rx="3" fill="#0284C7" />
+    <text x="18" y="10.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="600" fill="#0F172A">BinStudio</text>
+    <rect x="98" y="0" width="12" height="12" rx="3" fill="#64748B" />
+    <text x="116" y="10.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="600" fill="#526074">radare2</text>
+    <rect x="186" y="0" width="12" height="12" rx="3" fill="#94A3B8" />
+    <text x="204" y="10.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="600" fill="#526074">Ghidra (2G)</text>
+    <rect x="298" y="0" width="12" height="12" rx="3" fill="url(#timeoutHatchLight)" stroke="#94A3B8" stroke-width="0.8" />
+    <text x="316" y="10.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="600" fill="#526074">Timeout</text>
   </g>
 
   <!-- Card 1 (Top Left): Cold Parse clang-arm64 -->
   <g transform="translate(36, 92)">
-    <rect width="548" height="168" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.2" />
-    <text x="18" y="30" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">Cold Parse · clang-arm64 (134.8 MiB)</text>
-    <rect x="406" y="13" width="124" height="24" rx="12" fill="#e0e7ff" />
-    <text x="468" y="29.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="700" fill="#3730a3" text-anchor="middle">285.3x faster</text>
+    <rect width="548" height="168" rx="10" fill="#F6F8FA" stroke="#DCE3EC" stroke-width="1" />
+    <text x="18" y="30" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="14.5" font-weight="600" fill="#0F172A">Cold Parse · clang-arm64 (134.8 MiB)</text>
+    <rect x="408" y="13" width="122" height="24" rx="6" fill="#E0F2FE" stroke="#BAE6FD" stroke-width="1" />
+    <text x="469" y="29.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#0284C7" text-anchor="middle">285.3x faster</text>
 
-    <text x="18" y="68" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#1e293b">hexveil</text>
-    <rect x="108" y="54" width="3" height="18" rx="2" fill="#4f46e5" />
-    <text x="119" y="68" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12.5" font-weight="700" fill="#4f46e5">66.1 ms · 221 MiB RSS</text>
+    <text x="18" y="68" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#0F172A">BinStudio</text>
+    <rect x="124" y="54" width="4" height="18" rx="2" fill="#0284C7" />
+    <text x="136" y="68" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" font-weight="700" fill="#0284C7">66.1 ms · 221 MiB RSS</text>
 
-    <text x="18" y="104" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" fill="#475569">radare2</text>
-    <rect x="108" y="90" width="98" height="18" rx="4" fill="#d97706" />
-    <text x="214" y="104" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" fill="#334155">9.27 s (140.2x) · 1,578 MiB</text>
+    <text x="18" y="104" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" fill="#526074">radare2</text>
+    <rect x="124" y="90" width="90" height="18" rx="3" fill="#64748B" />
+    <text x="222" y="104" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" fill="#526074">9.27 s (140.2x) · 1,578 MiB</text>
 
-    <text x="18" y="140" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" fill="#475569">Ghidra 12.2</text>
-    <rect x="108" y="126" width="200" height="18" rx="4" fill="#64748b" />
-    <text x="316" y="140" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" fill="#334155">18.85 s (285.3x) · 1,311 MiB</text>
+    <text x="18" y="140" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" fill="#526074">Ghidra 12.2</text>
+    <rect x="124" y="126" width="184" height="18" rx="3" fill="#94A3B8" />
+    <text x="316" y="140" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" fill="#526074">18.85 s (285.3x) · 1,311 MiB</text>
   </g>
 
   <!-- Card 2 (Top Right): Full Index cargo-clippy -->
   <g transform="translate(616, 92)">
-    <rect width="548" height="168" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.2" />
-    <text x="18" y="30" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">Full Index · cargo-clippy (1.08 MiB)</text>
-    <rect x="334" y="13" width="196" height="24" rx="12" fill="#e0e7ff" />
-    <text x="432" y="29.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#3730a3" text-anchor="middle">196.1x faster · 128.9x less RAM</text>
+    <rect width="548" height="168" rx="10" fill="#F6F8FA" stroke="#DCE3EC" stroke-width="1" />
+    <text x="18" y="30" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="14.5" font-weight="600" fill="#0F172A">Full Index · cargo-clippy (1.08 MiB)</text>
+    <rect x="332" y="13" width="198" height="24" rx="6" fill="#E0F2FE" stroke="#BAE6FD" stroke-width="1" />
+    <text x="431" y="29.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#0284C7" text-anchor="middle">196.1x faster · 128.9x less RAM</text>
 
-    <text x="18" y="68" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#1e293b">hexveil 16T</text>
-    <rect x="108" y="54" width="3" height="18" rx="2" fill="#4f46e5" />
-    <text x="119" y="68" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12.5" font-weight="700" fill="#4f46e5">32.2 ms · 6.8 MiB RSS</text>
+    <text x="18" y="68" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="600" fill="#0F172A">BinStudio 16T</text>
+    <rect x="124" y="54" width="4" height="18" rx="2" fill="#0284C7" />
+    <text x="136" y="68" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" font-weight="700" fill="#0284C7">32.2 ms · 6.8 MiB RSS</text>
 
-    <text x="18" y="104" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" fill="#475569">radare2 aa</text>
-    <rect x="108" y="90" width="12" height="18" rx="3" fill="#d97706" />
-    <text x="128" y="104" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" fill="#334155">348.2 ms (10.8x) · 33.6 MiB</text>
+    <text x="18" y="104" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" fill="#526074">radare2 aa</text>
+    <rect x="124" y="90" width="12" height="18" rx="3" fill="#64748B" />
+    <text x="144" y="104" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" fill="#526074">348.2 ms (10.8x) · 33.6 MiB</text>
 
-    <text x="18" y="140" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" fill="#475569">Ghidra 12.2</text>
-    <rect x="108" y="126" width="200" height="18" rx="4" fill="#64748b" />
-    <text x="316" y="140" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" fill="#334155">6.31 s (196.1x) · 874 MiB</text>
+    <text x="18" y="140" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" fill="#526074">Ghidra 12.2</text>
+    <rect x="124" y="126" width="184" height="18" rx="3" fill="#94A3B8" />
+    <text x="316" y="140" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" fill="#526074">6.31 s (196.1x) · 874 MiB</text>
   </g>
 
   <!-- Card 3 (Bottom Left): Full Index clang-arm64 -->
   <g transform="translate(36, 276)">
-    <rect width="548" height="168" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.2" />
-    <text x="18" y="30" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">Full Index · clang-arm64 (134.8 MiB)</text>
-    <rect x="330" y="13" width="200" height="24" rx="12" fill="#d1fae5" />
-    <text x="430" y="29.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#065f46" text-anchor="middle">&gt;1,362x faster · 39.1x less RAM</text>
+    <rect width="548" height="168" rx="10" fill="#F6F8FA" stroke="#DCE3EC" stroke-width="1" />
+    <text x="18" y="30" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="14.5" font-weight="600" fill="#0F172A">Full Index · clang-arm64 (134.8 MiB)</text>
+    <rect x="328" y="13" width="202" height="24" rx="6" fill="#E0F2FE" stroke="#BAE6FD" stroke-width="1" />
+    <text x="429" y="29.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="11.5" font-weight="700" fill="#0284C7" text-anchor="middle">&gt;1,362x faster · 39.1x less RAM</text>
 
-    <text x="18" y="64" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="600" fill="#1e293b">hexveil 16T</text>
-    <rect x="108" y="51" width="3" height="16" rx="2" fill="#4f46e5" />
-    <text x="119" y="64" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" font-weight="700" fill="#4f46e5">220.2 ms · 436 MiB RSS</text>
+    <text x="18" y="64" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="600" fill="#0F172A">BinStudio 16T</text>
+    <rect x="124" y="51" width="4" height="16" rx="2" fill="#0284C7" />
+    <text x="136" y="64" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" font-weight="700" fill="#0284C7">220.2 ms · 436 MiB RSS</text>
 
-    <text x="18" y="92" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" fill="#475569">hexveil 1T</text>
-    <rect x="108" y="79" width="5" height="16" rx="2" fill="#0284c7" />
-    <text x="121" y="92" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" fill="#0369a1">700.9 ms · 430 MiB RSS</text>
+    <text x="18" y="92" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" fill="#526074">BinStudio 1T</text>
+    <rect x="124" y="79" width="6" height="16" rx="2" fill="#38BDF8" />
+    <text x="138" y="92" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" fill="#0369A1">700.9 ms · 430 MiB RSS</text>
 
-    <text x="18" y="120" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" fill="#475569">radare2 aa</text>
-    <rect x="108" y="107" width="200" height="16" rx="3" fill="url(#timeoutHatchLight)" stroke="#d97706" stroke-width="1" />
-    <text x="316" y="120" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="11.5" fill="#92400e">&gt;300s timeout · 4.72 GiB</text>
+    <text x="18" y="120" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" fill="#526074">radare2 aa</text>
+    <rect x="124" y="107" width="184" height="16" rx="3" fill="url(#timeoutHatchLight)" stroke="#64748B" stroke-width="1" />
+    <text x="316" y="120" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="11.5" fill="#526074">&gt;300s timeout · 4.72 GiB</text>
 
-    <text x="18" y="148" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" fill="#475569">Ghidra 12.2</text>
-    <rect x="108" y="135" width="200" height="16" rx="3" fill="url(#timeoutHatchLight)" stroke="#64748b" stroke-width="1" />
-    <text x="316" y="148" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="11.5" fill="#475569">&gt;300s timeout · 17.0 GiB</text>
+    <text x="18" y="148" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" fill="#526074">Ghidra 12.2</text>
+    <rect x="124" y="135" width="184" height="16" rx="3" fill="url(#timeoutHatchLight)" stroke="#94A3B8" stroke-width="1" />
+    <text x="316" y="148" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="11.5" fill="#526074">&gt;300s timeout · 17.0 GiB</text>
   </g>
 
   <!-- Card 4 (Bottom Right): Top-50 Decompile cargo-clippy -->
   <g transform="translate(616, 276)">
-    <rect width="548" height="168" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.2" />
-    <text x="18" y="30" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="15.5" font-weight="700" fill="#0f172a">Top-50 Decompile · cargo-clippy</text>
-    <rect x="336" y="13" width="194" height="24" rx="12" fill="#e0e7ff" />
-    <text x="433" y="29.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#3730a3" text-anchor="middle">18.5x faster · 12.3x less RAM</text>
+    <rect width="548" height="168" rx="10" fill="#F6F8FA" stroke="#DCE3EC" stroke-width="1" />
+    <text x="18" y="30" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="14.5" font-weight="600" fill="#0F172A">Top-50 Decompile · cargo-clippy</text>
+    <rect x="332" y="13" width="198" height="24" rx="6" fill="#E0F2FE" stroke="#BAE6FD" stroke-width="1" />
+    <text x="431" y="29.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#0284C7" text-anchor="middle">18.5x faster · 12.3x less RAM</text>
 
-    <text x="18" y="64" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="600" fill="#1e293b">hexveil 16T</text>
-    <rect x="108" y="51" width="11" height="16" rx="3" fill="#4f46e5" />
-    <text x="127" y="64" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" font-weight="700" fill="#4f46e5">416.5 ms · 90.4 MiB RSS</text>
+    <text x="18" y="64" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="600" fill="#0F172A">BinStudio 16T</text>
+    <rect x="124" y="51" width="11" height="16" rx="3" fill="#0284C7" />
+    <text x="143" y="64" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" font-weight="700" fill="#0284C7">416.5 ms · 90.4 MiB RSS</text>
 
-    <text x="18" y="92" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" fill="#475569">hexveil 1T</text>
-    <rect x="108" y="79" width="41" height="16" rx="3" fill="#0284c7" />
-    <text x="157" y="92" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" fill="#0369a1">1.57 s (4.9x) · 51.4 MiB</text>
+    <text x="18" y="92" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" fill="#526074">BinStudio 1T</text>
+    <rect x="124" y="79" width="38" height="16" rx="3" fill="#38BDF8" />
+    <text x="170" y="92" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" fill="#0369A1">1.57 s (4.9x) · 51.4 MiB</text>
 
-    <text x="18" y="120" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" fill="#475569">Ghidra 12.2</text>
-    <rect x="108" y="107" width="200" height="16" rx="3" fill="#64748b" />
-    <text x="316" y="120" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" fill="#334155">7.69 s (18.5x) · 1,113 MiB</text>
+    <text x="18" y="120" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" fill="#526074">Ghidra 12.2</text>
+    <rect x="124" y="107" width="184" height="16" rx="3" fill="#94A3B8" />
+    <text x="316" y="120" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" fill="#526074">7.69 s (18.5x) · 1,113 MiB</text>
 
-    <text x="18" y="149" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="11.5" fill="#64748b">radare2 pdc emits non-SSA pseudo-disassembly (672.3 ms, 38.1 MiB RSS)</text>
+    <text x="18" y="149" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="11.5" fill="#64748B">radare2 pdc emits non-SSA pseudo-disassembly (672.3 ms, 38.1 MiB RSS)</text>
   </g>
 
-  <text x="36" y="465" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="11.5" fill="#64748b">Source: benchmarks/bench-manifest.json (1 warmup + 5 trials, 20 ms PGID RSS polling including child processes).</text>
+  <text x="36" y="465" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="11.5" fill="#64748B">Source: benchmarks/bench-manifest.json (1 warmup + 5 trials, 20 ms PGID RSS polling including child processes).</text>
 </svg>

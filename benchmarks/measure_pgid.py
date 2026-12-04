@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Process-group memory & wall-clock sampler for hexveil benchmarks.
+"""Process-group memory & wall-clock sampler for binstudio benchmarks.
 
 Runs a command wrapped in `/usr/bin/time -l` (macOS, byte units) inside a dedicated
 process group (`setsid`), polling `ps -o rss= -g <pgid>` every 20 ms to capture

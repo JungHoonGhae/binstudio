@@ -1,5 +1,5 @@
 // Pure Java GhidraScript for Stage B3 (Top-50 Decompile) reusing a single DecompInterface.
-//@category HexveilBenchmark
+//@category BinStudioBenchmark
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -82,7 +82,7 @@ public class BenchTop50 extends GhidraScript {
 			double decompileMs = (System.nanoTime() - loopStart) / 1_000_000.0;
 
 			println(
-				"HEXVEIL_GHIDRA_TOP50 ok=" + ok +
+				"BINSTUDIO_GHIDRA_TOP50 ok=" + ok +
 				" missing=" + missing +
 				" total=" + addrs.size() +
 				" c_bytes=" + cBytes +
