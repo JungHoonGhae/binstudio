@@ -45,7 +45,7 @@ sudo install -m 755 binstudio-aarch64-apple-darwin/binstudio binstudio-aarch64-a
 binstudio --version
 ```
 
-On Linux, check with `sha256sum -c --ignore-missing SHA256SUMS.txt`. To build from source instead, see [Getting started](#getting-started).
+On Linux, check with `sha256sum -c --ignore-missing SHA256SUMS.txt`. The Linux `binstudio-app` needs glibc 2.39 or newer (for example Ubuntu 24.04 or Debian 13), and `binstudio` needs glibc 2.34 or newer. To build from source instead, see [Getting started](#getting-started).
 
 ### 1. Install the built-in AI skill
 
