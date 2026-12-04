@@ -1669,3 +1669,68 @@ fn test_arm64_conditional_aliases_and_rotates_are_lifted() {
         );
     }
 }
+
+/// The compares in a lifted `fcmp d0, d1; cset w0, gt`, with the ops their operands resolve to.
+fn live_cmp_operands(ssa: &binstudio_ir::SsaFunc) -> Vec<(SsaOp, SsaOp)> {
+    ssa.values
+        .iter()
+        .filter(|vd| ssa.live_values.contains(&vd.id))
+        .filter_map(|vd| match vd.op {
+            SsaOp::Cmp { lhs, rhs, .. } => Some((
+                ssa.values[ssa.resolve(lhs).0 as usize].op.clone(),
+                ssa.values[ssa.resolve(rhs).0 as usize].op.clone(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `mov x8, #...; fmov d1, x8` puts a constant in a floating-point register through an integer
+/// one. The compare that reads `d1` reads the constant, not the vector register it was moved into.
+/// A non-constant moved the same way (`fmov d1, x1`) changes how its bits are read, which the C
+/// output has no cast for, so the compare does not read `x1` as if it were the double.
+#[test]
+fn test_arm64_constant_moved_into_fp_register_reaches_its_use() {
+    let one_e19 = 0x43e1_58e4_6091_3d00_u64;
+    let code: &[u8] = &[
+        0x08, 0xa0, 0x87, 0xd2, // mov  x8, #0x3d00
+        0x28, 0x12, 0xac, 0xf2, // movk x8, #0x6091, lsl #16
+        0x88, 0x1c, 0xcb, 0xf2, // movk x8, #0x58e4, lsl #32
+        0x28, 0x7c, 0xe8, 0xf2, // movk x8, #0x43e1, lsl #48 (x8 = 1.0e19)
+        0x01, 0x01, 0x67, 0x9e, // fmov d1, x8
+        0x00, 0x20, 0x61, 0x1e, // fcmp d0, d1
+        0xe0, 0xd7, 0x9f, 0x1a, // cset w0, gt
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    ];
+    let index = make_elf64(183, 0, code, &[]);
+    let low = lift_arm64_function(
+        &index,
+        "above",
+        0x401000,
+        0x401000 + code.len() as u64,
+        code,
+    );
+    let ssa = lower_to_ssa(low, &index);
+    let cmps = live_cmp_operands(&ssa);
+    assert!(
+        cmps.iter()
+            .any(|(_, r)| matches!(r, SsaOp::Const(c, Width::B64) if *c == one_e19)),
+        "fcmp d0, d1 must compare with 1.0e19 ({one_e19:#x}): {cmps:?}"
+    );
+
+    let code: &[u8] = &[
+        0x21, 0x00, 0x67, 0x9e, // fmov d1, x1
+        0x00, 0x20, 0x61, 0x1e, // fcmp d0, d1
+        0xe0, 0xd7, 0x9f, 0x1a, // cset w0, gt
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    ];
+    let index = make_elf64(183, 0, code, &[]);
+    let low = lift_arm64_function(&index, "pun", 0x401000, 0x401000 + code.len() as u64, code);
+    let ssa = lower_to_ssa(low, &index);
+    let cmps = live_cmp_operands(&ssa);
+    assert!(!cmps.is_empty(), "fcmp d0, d1 must lift to a compare");
+    assert!(
+        cmps.iter().all(|(_, r)| !matches!(r, SsaOp::Param(_))),
+        "the bits of x1 read as a double are not x1: {cmps:?}"
+    );
+}
