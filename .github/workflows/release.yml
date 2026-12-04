@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional tag name override for manual packaging runs
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Package (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive_ext: tar.gz
+            bin_ext: ''
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive_ext: tar.gz
+            bin_ext: ''
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive_ext: zip
+            bin_ext: .exe
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            clang \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-render0-dev \
+            libfontconfig1-dev \
+            fonts-dejavu-core
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.95.0'
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries (`hexveil` and `hexveil-studio`)
+        run: cargo build --release --locked -p hexveil-cli -p hexveil-ui --target ${{ matrix.target }}
+
+      - name: Package archive and SHA256
+        shell: bash
+        run: |
+          set -euo pipefail
+          dist_name="hexveil-${{ matrix.target }}"
+          rm -rf dist "$dist_name"
+          mkdir -p "$dist_name" dist
+          cp "target/${{ matrix.target }}/release/hexveil${{ matrix.bin_ext }}" "$dist_name/"
+          cp "target/${{ matrix.target }}/release/hexveil-studio${{ matrix.bin_ext }}" "$dist_name/"
+          cp README.md LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "$dist_name/"
+          if [ "${{ matrix.archive_ext }}" = "zip" ]; then
+            7z a "dist/${dist_name}.zip" "$dist_name"
+          else
+            tar -czf "dist/${dist_name}.tar.gz" "$dist_name"
+          fi
+          (cd dist && sha256sum "${dist_name}.${{ matrix.archive_ext }}" > "${dist_name}.${{ matrix.archive_ext }}.sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hexveil-${{ matrix.target }}
+          path: dist/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd artifacts
+          cat *.sha256 > SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.zip
+            artifacts/SHA256SUMS.txt
+          generate_release_notes: true
+          draft: true

@@ -1,0 +1,84 @@
+name: Bug report
+description: Report a crash, wrong decompilation, parser error, or UI/MCP bug
+title: '[bug]: '
+labels: ['needs-triage']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please search open issues first in case it is already tracked.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened
+      description: Describe what you observed and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      value: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - hexveil-cli (headless CLI)
+        - hexveil-studio / hexveil-ui (desktop studio)
+        - hexveil-mcp (MCP server / live attach)
+        - Decompiler / SSA IR / Loader (`hexveil-loader`, `hexveil-ir`, `hexveil-decompile`)
+        - hexveil-oracle / Benchmarks
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: target_format
+    attributes:
+      label: Target binary architecture and format
+      options:
+        - ARM64 Mach-O (macOS)
+        - x86_64 ELF (Linux)
+        - ARM64 ELF (Linux)
+        - x86_64 PE (Windows)
+        - x86_64 Mach-O (macOS)
+        - Multiple / Not binary-specific
+    validations:
+      required: true
+
+  - type: dropdown
+    id: host_os
+    attributes:
+      label: Host OS
+      options:
+        - macOS (Apple Silicon / arm64)
+        - Linux (x86_64)
+        - Linux (arm64)
+        - Windows (x86_64)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Commit SHA or release version
+      description: Output of `hexveil --version` or `git rev-parse --short HEAD`.
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Logs or C/disassembly snippet
+      description: Paste relevant CLI JSON error output, oracle diff, or decompiled snippet. Redact private file paths if needed.
+      render: text
