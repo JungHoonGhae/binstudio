@@ -1138,3 +1138,106 @@ fn test_decompile_unexpressed_values_are_named_and_warned() {
         }
     }
 }
+
+const TWO_RESULTS_C: &str = r#"
+typedef unsigned long u64;
+
+__attribute__((noinline)) u64 hi64(u64 a, u64 b) { return (u64)(((unsigned __int128)a * b) >> 64); }
+__attribute__((noinline)) long shi64(long a, long b) { return (long)(((__int128)a * b) >> 64); }
+__attribute__((noinline)) u64 qr(u64 a, u64 b) { return a / b + a % b * 3; }
+__attribute__((noinline)) int qr32(int a, int b) { return a / b + a % b * 3; }
+__attribute__((noinline)) u64 div10(u64 x) { return x / 10; }
+__attribute__((noinline)) u64 rem10(u64 x) { return x % 10; }
+__attribute__((noinline)) long sdiv7(long x) { return x / 7; }
+__attribute__((noinline)) long sdiv15(long x) { return x / 15; }
+__attribute__((noinline)) long srem7(long x) { return x % 7; }
+__attribute__((noinline)) int swap_in(int *p, int v) {
+    return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST);
+}
+
+int main(int argc, char **argv) {
+    (void)argv;
+    int x = argc;
+    return (int)(hi64(argc, 3) + shi64(argc, 3) + qr(argc, 3) + qr32(argc, 5) + div10(argc) +
+                 rem10(argc) + sdiv7(argc) + sdiv15(argc) + srem7(argc)) + swap_in(&x, 2);
+}
+"#;
+
+/// An instruction with two results computes both from its operands as they were before it: x86
+/// one-operand `mul` and `imul` (`rdx:rax`), `div` and `idiv` (quotient and remainder), and
+/// `xchg` with memory (the old value, not the one just stored). The high half of a 64-bit product
+/// (`rdx` after `mul`, arm64 `umulh` and `smulh`) is computed, and a 64-bit division by a constant
+/// done with it reads as `/`, signed or not. The decompiled functions are compiled and run.
+#[test]
+fn test_decompile_two_result_instructions_and_high_multiply_execute() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("two_results.c");
+    std::fs::write(&src, TWO_RESULTS_C).unwrap();
+    let print_c = std::env::var("BINSTUDIO_PRINT_DEC").is_ok();
+
+    let mut configs: Vec<(&str, String)> = vec![("native_o2", "clang".to_string())];
+    if let Some(cc) = find_x86_64_compiler() {
+        configs.push(("x64_o2", cc));
+    }
+
+    for (tag, cc) in configs {
+        let bin = dir.path().join(format!("two_results_{tag}"));
+        let st = Command::new(&cc)
+            .arg("-O2")
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .status()
+            .expect("compile two-result fixture");
+        assert!(st.success(), "{cc} {tag} failed");
+        let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+        let is_x64 = idx.arch == BinaryArch::X86_64;
+
+        let mut funcs = vec![
+            "hi64", "shi64", "qr", "qr32", "div10", "rem10", "sdiv7", "sdiv15", "srem7",
+        ];
+        // arm64 exchanges with `swp`, which this test does not cover.
+        if is_x64 {
+            funcs.push("swap_in");
+        }
+        let mut code = String::new();
+        for name in &funcs {
+            let dec = decompile_function(&idx, find_func(&idx, name)).unwrap();
+            if print_c {
+                eprintln!("=== {tag} {name} ===\n{}\n", dec.c_code);
+            }
+            assert!(dec.warnings.is_empty(), "{tag} {name}: {:?}", dec.warnings);
+            code.push_str(&dec.c_code);
+            code.push('\n');
+        }
+        for (name, div) in [("div10", "/ 10u;"), ("sdiv7", "/ 7;"), ("sdiv15", "/ 15;")] {
+            let dec = decompile_function(&idx, find_func(&idx, name)).unwrap();
+            assert!(
+                dec.c_code.contains(div),
+                "{tag} {name} reads as a division:\n{}",
+                dec.c_code
+            );
+        }
+
+        let mut main_body = String::from(
+            "assert(hi64(0xFFFFFFFFFFFFFFFFull, 3) == 2);\n\
+             assert(hi64(1ull << 40, 1ull << 40) == 1ull << 16);\n\
+             assert(shi64(-5, 1ll << 62) == -2);\n\
+             assert(qr(100, 7) == 20);\n\
+             assert(qr32(-100, 7) == -20);\n\
+             assert(div10(12345678901234567891ull) == 1234567890123456789ull);\n\
+             assert(rem10(12345678901234567891ull) == 1);\n\
+             long long ks[] = {0, 1, -1, 6, 7, -7, -8, 100, -100, 9223372036854775807ll,\n\
+                               -9223372036854775807ll - 1, -9223372036854775807ll};\n\
+             for (int i = 0; i < (int)(sizeof ks / sizeof ks[0]); i++) {\n\
+                 assert(sdiv7(ks[i]) == ks[i] / 7);\n\
+                 assert(sdiv15(ks[i]) == ks[i] / 15);\n\
+                 assert(srem7(ks[i]) == ks[i] % 7);\n\
+             }\n",
+        );
+        if is_x64 {
+            main_body.push_str("int x = 5;\nassert(swap_in(&x, 9) == 5);\nassert(x == 9);\n");
+        }
+        execute_decompiled_fn(dir.path(), &format!("two_results_{tag}"), &code, &main_body);
+    }
+}

@@ -1796,6 +1796,22 @@ fn lift_one_arm64(
                 emit_assign(ops.first(), expr, va, adrp_pages, insns);
             }
         }
+        Mnemonic::Umulh | Mnemonic::Smulh => {
+            if let (Some(a), Some(b)) = (ops.get(1), ops.get(2)) {
+                let kind = if mn == Mnemonic::Smulh {
+                    BinKind::SMulHi
+                } else {
+                    BinKind::UMulHi
+                };
+                let expr = LowExpr::BinOp(
+                    kind,
+                    Box::new(read_op_expr(a, Width::B64)),
+                    Box::new(read_op_expr(b, Width::B64)),
+                    Width::B64,
+                );
+                emit_assign(ops.first(), expr, va, adrp_pages, insns);
+            }
+        }
         Mnemonic::Madd => {
             if let (Some(a), Some(b), Some(c)) = (ops.get(1), ops.get(2), ops.get(3)) {
                 let prod = LowExpr::BinOp(

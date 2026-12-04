@@ -10,8 +10,8 @@ use rustc_hash::FxHashSet;
 use crate::abi::is_known_noreturn_symbol;
 use crate::low::{LowCond, LowExpr, LowFlagOp, LowFunc, LowInsn, LowInsnKind};
 use crate::types::{
-    BinKind, CallTarget, CmpPred, REG_CALL_TARGET, REG_VEC_BASE, UnKind, Width, X64_RAX, X64_RBP,
-    X64_RCX, X64_RDI, X64_RDX, X64_RSI, X64_RSP,
+    BinKind, CallTarget, CmpPred, REG_CALL_TARGET, REG_TMP0, REG_TMP1, REG_VEC_BASE, UnKind, Width,
+    X64_RAX, X64_RBP, X64_RCX, X64_RDI, X64_RDX, X64_RSI, X64_RSP,
 };
 
 /// Lifts an x86_64 function byte slice `[start_va, end_va)` into `LowFunc`.
@@ -791,6 +791,135 @@ fn write_op(
         }
         _ => None,
     }
+}
+
+fn assign(dst: u16, expr: LowExpr, va: u64, insns: &mut Vec<LowInsn>) {
+    insns.push(LowInsn {
+        addr: va,
+        kind: LowInsnKind::Assign { dst, expr },
+    });
+}
+
+/// Writes `val` to the general-purpose register `reg` the way an instruction does: a 32-bit write
+/// clears the upper half, an 8- or 16-bit write keeps the other bits.
+fn write_gpr(reg: Register, val: LowExpr, va: u64, insns: &mut Vec<LowInsn>) {
+    let Some((id, rw, lsb)) = reg_to_id_width(reg) else {
+        return;
+    };
+    let expr = match rw {
+        Width::B64 => val,
+        Width::B32 => LowExpr::UnaryOp(UnKind::Zext, Box::new(val), Width::B64),
+        _ => LowExpr::BitInsert {
+            base: Box::new(LowExpr::Reg(id, Width::B64)),
+            val: Box::new(val),
+            lsb,
+            width: rw,
+        },
+    };
+    assign(id, expr, va, insns);
+}
+
+/// The accumulator of a one-operand `mul`, `imul`, `div` or `idiv` of width `w`, and the register
+/// that gets the second result (`None` for 8 bits, where both results share `ax`).
+fn x64_acc_regs(w: Width) -> (Register, Option<Register>) {
+    match w {
+        Width::B8 => (Register::AL, None),
+        Width::B16 => (Register::AX, Some(Register::DX)),
+        Width::B32 => (Register::EAX, Some(Register::EDX)),
+        _ => (Register::RAX, Some(Register::RDX)),
+    }
+}
+
+/// One-operand `mul`/`imul`: `rdx:rax = rax * src` (`ax = al * src` for 8 bits). Both halves
+/// come from one product, which is computed before either register is written.
+fn lift_x64_widening_mul(
+    signed: bool,
+    insn: &Instruction,
+    w: Width,
+    va: u64,
+    insns: &mut Vec<LowInsn>,
+) {
+    let (acc, hi_reg) = x64_acc_regs(w);
+    let a = read_reg_expr(acc);
+    let b = read_op(insn, 0, w);
+    match hi_reg {
+        // `ax = al * src`: one result.
+        None => write_gpr(Register::AX, widened_product(signed, a, b, w), va, insns),
+        Some(hi_reg) if w == Width::B64 => {
+            let hi_kind = if signed {
+                BinKind::SMulHi
+            } else {
+                BinKind::UMulHi
+            };
+            let lo = LowExpr::BinOp(BinKind::Mul, Box::new(a.clone()), Box::new(b.clone()), w);
+            assign(REG_TMP0, lo, va, insns);
+            assign(
+                REG_TMP1,
+                LowExpr::BinOp(hi_kind, Box::new(a), Box::new(b), w),
+                va,
+                insns,
+            );
+            write_gpr(acc, LowExpr::Reg(REG_TMP0, w), va, insns);
+            write_gpr(hi_reg, LowExpr::Reg(REG_TMP1, w), va, insns);
+        }
+        Some(hi_reg) => {
+            let double = widened(w);
+            assign(REG_TMP0, widened_product(signed, a, b, w), va, insns);
+            let half = |lsb: u32| LowExpr::BitSlice {
+                base: Box::new(LowExpr::Reg(REG_TMP0, double)),
+                lsb: lsb as u8,
+                width: w,
+            };
+            write_gpr(acc, half(0), va, insns);
+            write_gpr(hi_reg, half(w.bits()), va, insns);
+        }
+    }
+}
+
+/// The width that holds the full product of two `w`-bit values, for `w` below 64 bits.
+fn widened(w: Width) -> Width {
+    match w {
+        Width::B8 => Width::B16,
+        Width::B16 => Width::B32,
+        _ => Width::B64,
+    }
+}
+
+fn widened_product(signed: bool, a: LowExpr, b: LowExpr, w: Width) -> LowExpr {
+    let ext = if signed { UnKind::Sext } else { UnKind::Zext };
+    let double = widened(w);
+    LowExpr::BinOp(
+        BinKind::Mul,
+        Box::new(LowExpr::UnaryOp(ext, Box::new(a), double)),
+        Box::new(LowExpr::UnaryOp(ext, Box::new(b), double)),
+        double,
+    )
+}
+
+/// `div`/`idiv`: the quotient goes to `rax` and the remainder to `rdx` (`al` and `ah` for 8 bits).
+/// Both are computed before either register is written. The dividend is the low register; the
+/// high one (`rdx`, `dx`, `ah`) is taken to be its extension, which is what compilers put there
+/// (`xor edx, edx`, `cqo`, `cdq`) before they divide.
+fn lift_x64_div(signed: bool, insn: &Instruction, w: Width, va: u64, insns: &mut Vec<LowInsn>) {
+    let (dkind, rkind) = if signed {
+        (BinKind::SDiv, BinKind::SRem)
+    } else {
+        (BinKind::UDiv, BinKind::URem)
+    };
+    let (acc, hi_reg) = x64_acc_regs(w);
+    let a = read_reg_expr(acc);
+    let b = read_op(insn, 0, w);
+    let q = LowExpr::BinOp(dkind, Box::new(a.clone()), Box::new(b.clone()), w);
+    let r = LowExpr::BinOp(rkind, Box::new(a), Box::new(b), w);
+    assign(REG_TMP0, q, va, insns);
+    assign(REG_TMP1, r, va, insns);
+    write_gpr(acc, LowExpr::Reg(REG_TMP0, w), va, insns);
+    write_gpr(
+        hi_reg.unwrap_or(Register::AH),
+        LowExpr::Reg(REG_TMP1, w),
+        va,
+        insns,
+    );
 }
 
 fn op_is_vec(insn: &Instruction, op_idx: u32) -> bool {
@@ -1596,10 +1725,13 @@ fn lift_one_x64(
             write_op(insn, 0, addr, va, insns);
         }
         Mnemonic::Xchg => {
+            // The first operand is kept before it is overwritten: otherwise the second would get
+            // the value just written (`xchg [m], eax` would leave `eax` as it was).
             let a = read_op(insn, 0, op0_w);
             let b = read_op(insn, 1, op0_w);
+            assign(REG_TMP0, a, va, insns);
             write_op(insn, 0, b, va, insns);
-            write_op(insn, 1, a, va, insns);
+            write_op(insn, 1, LowExpr::Reg(REG_TMP0, op0_w), va, insns);
         }
         Mnemonic::Bswap => {
             let v = read_op(insn, 0, op0_w);
@@ -1727,68 +1859,11 @@ fn lift_one_x64(
                 _ => {}
             }
         }
+        Mnemonic::Mul | Mnemonic::Imul if insn.op_count() == 1 => {
+            lift_x64_widening_mul(mn == Mnemonic::Imul, insn, op0_w, va, insns);
+        }
         Mnemonic::Imul => {
-            if insn.op_count() == 1 {
-                let lhs = read_reg_as_width(
-                    if op0_w == Width::B32 {
-                        Register::EAX
-                    } else {
-                        Register::RAX
-                    },
-                    Width::B64,
-                );
-                let rhs = read_op(insn, 0, op0_w);
-                let rhs_ext = if op0_w == Width::B32 {
-                    LowExpr::UnaryOp(UnKind::Sext, Box::new(rhs), Width::B64)
-                } else {
-                    rhs
-                };
-                let lhs_ext = if op0_w == Width::B32 {
-                    LowExpr::UnaryOp(
-                        UnKind::Sext,
-                        Box::new(read_reg_expr(Register::EAX)),
-                        Width::B64,
-                    )
-                } else {
-                    lhs
-                };
-                let prod = LowExpr::BinOp(
-                    BinKind::Mul,
-                    Box::new(lhs_ext),
-                    Box::new(rhs_ext),
-                    Width::B64,
-                );
-                insns.push(LowInsn {
-                    addr: va,
-                    kind: LowInsnKind::Assign {
-                        dst: X64_RAX,
-                        expr: prod.clone(),
-                    },
-                });
-                if op0_w == Width::B32 {
-                    let hi = LowExpr::BinOp(
-                        BinKind::Lshr,
-                        Box::new(prod),
-                        Box::new(LowExpr::Const(32, Width::B64)),
-                        Width::B64,
-                    );
-                    insns.push(LowInsn {
-                        addr: va,
-                        kind: LowInsnKind::Assign {
-                            dst: X64_RDX,
-                            expr: LowExpr::UnaryOp(
-                                UnKind::Zext,
-                                Box::new(LowExpr::BitSlice {
-                                    base: Box::new(hi),
-                                    lsb: 0,
-                                    width: Width::B32,
-                                }),
-                                Width::B64,
-                            ),
-                        },
-                    });
-                }
-            } else if insn.op_count() == 2 {
+            if insn.op_count() == 2 {
                 let lhs = read_op(insn, 0, op0_w);
                 let rhs = read_op(insn, 1, op0_w);
                 write_op(
@@ -1810,79 +1885,8 @@ fn lift_one_x64(
                 );
             }
         }
-        Mnemonic::Mul => {
-            if insn.op_count() == 1 {
-                let rhs = read_op(insn, 0, op0_w);
-                let rhs_ext = if op0_w == Width::B32 {
-                    LowExpr::UnaryOp(UnKind::Zext, Box::new(rhs), Width::B64)
-                } else {
-                    rhs
-                };
-                let lhs_ext = if op0_w == Width::B32 {
-                    LowExpr::UnaryOp(
-                        UnKind::Zext,
-                        Box::new(read_reg_expr(Register::EAX)),
-                        Width::B64,
-                    )
-                } else {
-                    read_reg_expr(Register::RAX)
-                };
-                let prod = LowExpr::BinOp(
-                    BinKind::Mul,
-                    Box::new(lhs_ext),
-                    Box::new(rhs_ext),
-                    Width::B64,
-                );
-                insns.push(LowInsn {
-                    addr: va,
-                    kind: LowInsnKind::Assign {
-                        dst: X64_RAX,
-                        expr: prod,
-                    },
-                });
-            }
-        }
         Mnemonic::Div | Mnemonic::Idiv => {
-            let (dkind, rkind) = if mn == Mnemonic::Idiv {
-                (BinKind::SDiv, BinKind::SRem)
-            } else {
-                (BinKind::UDiv, BinKind::URem)
-            };
-            let lhs = read_reg_as_width(
-                if op0_w == Width::B32 {
-                    Register::EAX
-                } else {
-                    Register::RAX
-                },
-                op0_w,
-            );
-            let rhs = read_op(insn, 0, op0_w);
-            let q = LowExpr::BinOp(dkind, Box::new(lhs.clone()), Box::new(rhs.clone()), op0_w);
-            let r = LowExpr::BinOp(rkind, Box::new(lhs), Box::new(rhs), op0_w);
-            let q_ext = if op0_w == Width::B32 {
-                LowExpr::UnaryOp(UnKind::Zext, Box::new(q), Width::B64)
-            } else {
-                q
-            };
-            let r_ext = if op0_w == Width::B32 {
-                LowExpr::UnaryOp(UnKind::Zext, Box::new(r), Width::B64)
-            } else {
-                r
-            };
-            insns.push(LowInsn {
-                addr: va,
-                kind: LowInsnKind::Assign {
-                    dst: X64_RAX,
-                    expr: q_ext,
-                },
-            });
-            insns.push(LowInsn {
-                addr: va,
-                kind: LowInsnKind::Assign {
-                    dst: X64_RDX,
-                    expr: r_ext,
-                },
-            });
+            lift_x64_div(mn == Mnemonic::Idiv, insn, op0_w, va, insns);
         }
         Mnemonic::Neg | Mnemonic::Not => {
             let uk = if mn == Mnemonic::Neg {

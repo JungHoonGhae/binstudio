@@ -346,7 +346,7 @@ impl TypeEnv {
                     uf.constrain(vd.id.0 as usize, TypeLat::Bool);
                 }
                 SsaOp::BinOp {
-                    kind: BinKind::SDiv | BinKind::SRem | BinKind::Ashr,
+                    kind: BinKind::SDiv | BinKind::SRem | BinKind::Ashr | BinKind::SMulHi,
                     ..
                 }
                 | SsaOp::UnaryOp {
@@ -356,7 +356,7 @@ impl TypeEnv {
                     uf.constrain(vd.id.0 as usize, TypeLat::Int(bits, SignHint::Signed));
                 }
                 SsaOp::BinOp {
-                    kind: BinKind::UDiv | BinKind::URem | BinKind::Lshr,
+                    kind: BinKind::UDiv | BinKind::URem | BinKind::Lshr | BinKind::UMulHi,
                     ..
                 }
                 | SsaOp::UnaryOp {
@@ -700,11 +700,17 @@ impl TypeEnv {
                                 continue;
                             }
                         }
-                        if matches!(kind, BinKind::SDiv | BinKind::SRem | BinKind::Ashr) {
+                        if matches!(
+                            kind,
+                            BinKind::SDiv | BinKind::SRem | BinKind::Ashr | BinKind::SMulHi
+                        ) {
                             let b = width.bits().clamp(8, 64);
                             constrain_scalar_use(ssa, &mut uf, l, b, SignHint::Signed);
                             constrain_scalar_use(ssa, &mut uf, r, b, SignHint::Signed);
-                        } else if matches!(kind, BinKind::UDiv | BinKind::URem | BinKind::Lshr) {
+                        } else if matches!(
+                            kind,
+                            BinKind::UDiv | BinKind::URem | BinKind::Lshr | BinKind::UMulHi
+                        ) {
                             let b = width.bits().clamp(8, 64);
                             constrain_scalar_use(ssa, &mut uf, l, b, SignHint::Unsigned);
                             constrain_scalar_use(ssa, &mut uf, r, b, SignHint::Unsigned);
