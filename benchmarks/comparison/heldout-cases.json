@@ -1,0 +1,236 @@
+{
+  "schema": "binstudio-comparison-cases/v1",
+  "round": "Held-out sample (round 2)",
+  "fixed_before_results": "This file was written and committed before BinStudio (any version), Ghidra, or Kuna was run on any of these binaries, and before any of the BinStudio fixes that round 1 called for was made. Its results say whether those fixes generalize past the eleven round-1 functions. No function will be added, dropped, or swapped after outputs are seen; a wrong label may only be corrected with a note, as in round 1.",
+  "selection_rule": [
+    "The round-1 rule (cases.json), applied to binaries that round 1 did not use.",
+    "Binaries: public, optimized, symbol-stripped release builds, one per container, compiler, and language combination that BinStudio v0.1 claims: Mach-O arm64e (Apple clang, C), ELF x86_64 (GCC, C, static), ELF x86_64 (GCC, C++), PE x86_64 (MSVC, C++), ELF x86_64 (rustc, Rust).",
+    "Functions: chosen from the public source by feature. L = loop, S = switch or multi-way branch, P = field access through a struct or class pointer, I = indirect call (function pointer, C++ virtual call, or arm64e authenticated call). Size bucket comes from the compiler-emitted unwind table (__unwind_info / LC_FUNCTION_STARTS, .eh_frame, .pdata), not from any compared tool: small < 256 B, medium 256 B to 2 KiB, large > 2 KiB.",
+    "PE functions in more than one .pdata entry: MSVC continues a function in chained entries (UNW_FLAG_CHAININFO); 483 of the 1,758 entries in wasm2wat.exe are chained. unwind_size is the function's first entry, as in round 1, and function_size, when given, adds the chained entries that continue it; the size bucket uses function_size. Round 1's PE function (ninja.exe Builder::Build at 0x140012f80) has no chained entries, so its size is the same under either reading.",
+    "Constraints: the function must exist out of line in the binary (its own unwind entry), and it must reference a string literal or assert message that lets a reader find it in the stripped binary without trusting any of the compared tools (compare.py locate).",
+    "Coverage target: every feature at least 3 times, every size bucket at least 3 times, at least one function per binary.",
+    "How candidates were found: for each string literal in the source, list the unwind entries whose code references it (the locate helpers in compare.py, with objdump and dwarfdump only), then read the source of those functions for features.",
+    "Binaries rejected during selection, before any decompiler ran: the nnn and upx release builds (UPX-packed), the wabt Linux build (not stripped), the ccache Windows build (built with MinGW, not MSVC), the QuickJS qjs build (carries debug info), the Neovim Linux build (not stripped), ttyd (its own code has no .eh_frame entries), busybox (the file does not say which compiler built it).",
+    "Functions rejected during selection: wabt BinaryReader::ReadStartSection (inlined into ReadSections, no out-of-line copy), fd <Token as Display>::fmt (inlined; its placeholder strings are referenced only from the AhoCorasick setup), and fd functions whose strings are reachable only through format_args! piece tables (objdump shows no direct reference, so locate cannot check them)."
+  ],
+  "binaries": [
+    {
+      "id": "awk-arm64e",
+      "label": "macOS /usr/bin/awk, arm64e slice",
+      "format": "Mach-O",
+      "arch": "arm64e",
+      "language": "C",
+      "compiler": "Apple clang",
+      "fetch": {
+        "kind": "local",
+        "path": "/usr/bin/awk",
+        "sha256": "3693175058d0be720f941a8e9c645756f7d38848f3457abd938d8e27ba35f8ab",
+        "lipo_thin": "arm64e",
+        "note": "Universal binary shipped with macOS 26.5.2 (25F84); `awk --version` prints 20200816. Other macOS builds ship a different file; the addresses below only hold for this hash."
+      },
+      "sha256": "a605f350901fee7cce1d2c53dc8186bef7326511c0133539f561c77be7b5a37b",
+      "source": {
+        "project": "Apple awk-40 (the One True Awk, version 20200816)",
+        "license": "Lucent Technologies permission notice (src/LICENSE)",
+        "url": "https://github.com/apple-oss-distributions/awk/tree/awk-40",
+        "note": "Apple publishes the source of each awk release by tag; awk-40 is the release whose version string matches the binary."
+      }
+    },
+    {
+      "id": "tini-static-amd64",
+      "label": "tini 0.19.0 tini-static-amd64",
+      "format": "ELF",
+      "arch": "x86_64",
+      "language": "C",
+      "compiler": "GCC 5.4.0 (static, glibc)",
+      "fetch": {
+        "kind": "url",
+        "url": "https://github.com/krallin/tini/releases/download/v0.19.0/tini-static-amd64",
+        "sha256": "c5b0666b4cb676901f90dfcb37106783c5fe2077b04590973b885950611b30ee"
+      },
+      "sha256": "c5b0666b4cb676901f90dfcb37106783c5fe2077b04590973b885950611b30ee",
+      "source": {
+        "project": "tini 0.19.0",
+        "license": "MIT",
+        "url": "https://github.com/krallin/tini/tree/v0.19.0"
+      }
+    },
+    {
+      "id": "ccache-linux",
+      "label": "ccache 4.14.4 ccache-4.14.4-linux-x86_64-glibc.tar.gz",
+      "format": "ELF",
+      "arch": "x86_64",
+      "language": "C++",
+      "compiler": "GCC 11.2.1",
+      "fetch": {
+        "kind": "tar.gz",
+        "url": "https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-linux-x86_64-glibc.tar.gz",
+        "sha256": "239cfd2344a3de92629c7a517fea55f6d81f72bfcfae16075e6415628a57202a",
+        "member": "ccache-4.14.4-linux-x86_64-glibc/ccache"
+      },
+      "sha256": "e44562aad7161228919482f2121084b62f327cb7534c0a6d78ef5c887613f0e2",
+      "source": {
+        "project": "ccache 4.14.4",
+        "license": "GPL-3.0-or-later",
+        "url": "https://github.com/ccache/ccache/tree/v4.14.4",
+        "note": "Downloaded at run time and only read; nothing from it is vendored or linked into BinStudio."
+      }
+    },
+    {
+      "id": "wasm2wat-win",
+      "label": "wabt 1.0.42 wasm2wat.exe (wabt-1.0.42-windows-x64.tar.gz)",
+      "format": "PE",
+      "arch": "x86_64",
+      "language": "C++",
+      "compiler": "MSVC (linker 14.51)",
+      "fetch": {
+        "kind": "tar.gz",
+        "url": "https://github.com/WebAssembly/wabt/releases/download/1.0.42/wabt-1.0.42-windows-x64.tar.gz",
+        "sha256": "62f1eb2b51aa57cf0f0b8ba333bf2c72a049930aa9c5de01dcad271c4fe48c88",
+        "member": "wabt-1.0.42/bin/wasm2wat.exe"
+      },
+      "sha256": "9ccce93d1000e4d3ba7e5c365bd1e3b5d909dea2f72c7511d584f8a8e9108873",
+      "source": {
+        "project": "wabt 1.0.42",
+        "license": "Apache-2.0",
+        "url": "https://github.com/WebAssembly/wabt/tree/1.0.42"
+      }
+    },
+    {
+      "id": "fd-linux-musl",
+      "label": "fd 10.5.2 fd-v10.5.2-x86_64-unknown-linux-musl.tar.gz",
+      "format": "ELF",
+      "arch": "x86_64",
+      "language": "Rust",
+      "compiler": "rustc 1.99.1 (static-pie, musl)",
+      "fetch": {
+        "kind": "tar.gz",
+        "url": "https://github.com/sharkdp/fd/releases/download/v10.5.2/fd-v10.5.2-x86_64-unknown-linux-musl.tar.gz",
+        "sha256": "7e2d07fa2b8807642aaec67b7e2972a9fbe4db26fcb340a7372392db42b26694",
+        "member": "fd-v10.5.2-x86_64-unknown-linux-musl/fd"
+      },
+      "sha256": "bd664fa3c5c4919234adf2b489c4b7ec47282e8e926c012e3f67112cf9f8c182",
+      "source": {
+        "project": "fd 10.5.2",
+        "license": "MIT OR Apache-2.0",
+        "url": "https://github.com/sharkdp/fd/tree/v10.5.2"
+      }
+    }
+  ],
+  "functions": [
+    {
+      "id": "awk-boolop",
+      "binary": "awk-arm64e",
+      "name": "boolop",
+      "address": "0x10000ac54",
+      "unwind_size": 220,
+      "size_bucket": "small",
+      "features": ["S", "P"],
+      "anchor": "unknown boolean operator %d",
+      "source": "src/run.c:664"
+    },
+    {
+      "id": "awk-format",
+      "binary": "awk-arm64e",
+      "name": "format",
+      "address": "0x10000b23c",
+      "unwind_size": 2208,
+      "size_bucket": "large",
+      "features": ["L", "S", "P"],
+      "anchor": "not enough args in printf(%s)",
+      "source": "src/run.c:859"
+    },
+    {
+      "id": "tini-parse-env",
+      "binary": "tini-static-amd64",
+      "name": "parse_env",
+      "address": "0x4015b0",
+      "unwind_size": 91,
+      "size_bucket": "small",
+      "features": [],
+      "anchor": "TINI_VERBOSITY",
+      "source": "src/tini.c:395",
+      "note": "Three getenv calls, one atoi, and three writes to globals."
+    },
+    {
+      "id": "tini-reap-zombies",
+      "binary": "tini-static-amd64",
+      "name": "reap_zombies",
+      "address": "0x401d80",
+      "unwind_size": 956,
+      "size_bucket": "medium",
+      "features": ["L", "S"],
+      "anchor": "Main child exited for unknown reason",
+      "source": "src/tini.c:541"
+    },
+    {
+      "id": "ccache-remove-from-remote",
+      "binary": "ccache-linux",
+      "name": "storage::Storage::remove_from_remote_storage",
+      "address": "0x4b46f0",
+      "unwind_size": 613,
+      "size_bucket": "medium",
+      "features": ["L", "I", "P"],
+      "anchor": "Removed {} from {} ({:.2f} ms)",
+      "source": "src/ccache/storage/storage.cpp:725"
+    },
+    {
+      "id": "ccache-remote-config-to-string",
+      "binary": "ccache-linux",
+      "name": "to_string(const storage::RemoteStorageConfig&)",
+      "address": "0x4b07b0",
+      "unwind_size": 3804,
+      "size_bucket": "large",
+      "features": ["L", "P"],
+      "anchor": " data-timeout={}",
+      "source": "src/ccache/storage/storage.cpp:133"
+    },
+    {
+      "id": "wasm2wat-logging-onblockexpr",
+      "binary": "wasm2wat-win",
+      "name": "BinaryReaderLogging::OnBlockExpr",
+      "address": "0x140060430",
+      "unwind_size": 110,
+      "size_bucket": "small",
+      "features": ["I", "P"],
+      "anchor": "OnBlockExpr(sig: ",
+      "source": "src/binary-reader-logging.cc:307"
+    },
+    {
+      "id": "wasm2wat-read-sections",
+      "binary": "wasm2wat-win",
+      "name": "BinaryReader::ReadSections (ReadStartSection and ReadDataCountSection inlined)",
+      "address": "0x14004d150",
+      "unwind_size": 1772,
+      "size_bucket": "medium",
+      "features": ["L", "S", "I", "P"],
+      "anchor": "section %s out of order",
+      "source": "src/binary-reader.cc:3106"
+    },
+    {
+      "id": "wasm2wat-read-type-section",
+      "binary": "wasm2wat-win",
+      "name": "BinaryReader::ReadTypeSection",
+      "address": "0x14004e6a0",
+      "unwind_size": 94,
+      "function_size": 2357,
+      "size_bucket": "large",
+      "features": ["L", "S", "I", "P"],
+      "anchor": "BeginTypeSection callback failed",
+      "source": "src/binary-reader.cc:2628",
+      "note": "One .pdata entry of 94 bytes followed by six chained entries."
+    },
+    {
+      "id": "fd-command-template-new",
+      "binary": "fd-linux-musl",
+      "name": "fd::exec::CommandTemplate::new",
+      "address": "0x5bc10",
+      "unwind_size": 601,
+      "size_bucket": "medium",
+      "features": ["L", "P"],
+      "anchor": "raw:First argument of --exec-batch must be a fixed executable, not a placeholder",
+      "source": "src/exec/mod.rs:220",
+      "note": "The out-of-line copy, called from CommandSet::new and CommandSet::new_batch. Another copy is inlined into the function at 0x932c0, which also references the anchor."
+    }
+  ]
+}
