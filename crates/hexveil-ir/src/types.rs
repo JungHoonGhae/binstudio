@@ -65,6 +65,10 @@ pub enum BinKind {
     Shl,
     Lshr,
     Ashr,
+    FAdd,
+    FSub,
+    FMul,
+    FDiv,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -74,6 +78,14 @@ pub enum UnKind {
     Zext,
     Sext,
     Trunc,
+    FNeg,
+    FAbs,
+    IntToFloat,
+    UintToFloat,
+    FloatToInt,
+    FloatToUint,
+    FloatCast,
+    Popcount,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -155,6 +167,7 @@ pub struct AbiProfile {
     pub sp_reg: u16,
     pub fp_reg: u16,
     pub ret_reg: u16,
+    pub fp_ret_reg: u16,
     pub arg_regs: &'static [u16],
     pub fp_arg_regs: &'static [u16],
     pub callee_saved: &'static [u16],
@@ -254,6 +267,7 @@ impl AbiProfile {
                 sp_reg: ARM64_SP,
                 fp_reg: ARM64_FP,
                 ret_reg: 0,
+                fp_ret_reg: REG_VEC_BASE,
                 arg_regs: ARM64_ARG_REGS,
                 fp_arg_regs: ARM64_FP_ARG_REGS,
                 callee_saved: ARM64_CALLEE_SAVED,
@@ -269,6 +283,7 @@ impl AbiProfile {
                 sp_reg: ARM64_SP,
                 fp_reg: ARM64_FP,
                 ret_reg: 0,
+                fp_ret_reg: REG_VEC_BASE,
                 arg_regs: ARM64_ARG_REGS,
                 fp_arg_regs: ARM64_FP_ARG_REGS,
                 callee_saved: ARM64_CALLEE_SAVED,
@@ -284,6 +299,7 @@ impl AbiProfile {
                 sp_reg: X64_RSP,
                 fp_reg: X64_RBP,
                 ret_reg: X64_RAX,
+                fp_ret_reg: REG_VEC_BASE,
                 arg_regs: X64_WIN64_ARG_REGS,
                 fp_arg_regs: X64_WIN64_FP_ARG_REGS,
                 callee_saved: X64_WIN64_CALLEE_SAVED,
@@ -299,6 +315,7 @@ impl AbiProfile {
                 sp_reg: X64_RSP,
                 fp_reg: X64_RBP,
                 ret_reg: X64_RAX,
+                fp_ret_reg: REG_VEC_BASE,
                 arg_regs: X64_SYSV_ARG_REGS,
                 fp_arg_regs: X64_SYSV_FP_ARG_REGS,
                 callee_saved: X64_SYSV_CALLEE_SAVED,

@@ -16,7 +16,18 @@ use crate::ssa::{SsaFunc, SsaOp, Terminator, compute_rpo, prune_unreachable};
 use crate::types::{AbiProfile, BinKind, BlockId, CmpPred, FlagOpKind, UnKind, ValueId, Width};
 
 /// Runs bounded fixed-point simplification, SCCP, flag folding, and magic-division recovery.
-pub fn run_simplification_passes(ssa: &mut SsaFunc, _abi: &AbiProfile, index: &BinaryIndex) {
+pub fn run_simplification_passes(ssa: &mut SsaFunc, abi: &AbiProfile, index: &BinaryIndex) {
+    let mut flag_phi_cache = FxHashMap::default();
+    run_simplification_passes_with_cache(ssa, abi, index, &mut flag_phi_cache);
+}
+
+/// Runs bounded simplification passes while sharing a `(flags, pred) -> Phi` cache across calls.
+pub(crate) fn run_simplification_passes_with_cache(
+    ssa: &mut SsaFunc,
+    _abi: &AbiProfile,
+    index: &BinaryIndex,
+    flag_phi_cache: &mut FxHashMap<(ValueId, CmpPred), ValueId>,
+) {
     for _ in 0..5 {
         let mut changed = false;
 
@@ -80,7 +91,7 @@ pub fn run_simplification_passes(ssa: &mut SsaFunc, _abi: &AbiProfile, index: &B
                 }
                 SsaOp::FlagCond { pred, flags } => {
                     let f = ssa.resolve(flags);
-                    simplify_flag_cond(ssa, pred, f)
+                    simplify_flag_cond(ssa, pred, f, flag_phi_cache)
                 }
                 SsaOp::Cmp {
                     pred,
@@ -369,6 +380,7 @@ fn run_sccp(ssa: &mut SsaFunc) -> bool {
         let non_foldable = matches!(
             vd.op,
             SsaOp::Param(_)
+                | SsaOp::FpParam(_)
                 | SsaOp::InitialSaved(_)
                 | SsaOp::StackAddr(_)
                 | SsaOp::GlobalAddr(_)
@@ -384,10 +396,28 @@ fn run_sccp(ssa: &mut SsaFunc) -> bool {
                 | SsaOp::VecBinOp { .. }
                 | SsaOp::VecReduceAdd { .. }
                 | SsaOp::VecUzp1 { .. }
+                | SsaOp::VecUzp2 { .. }
+                | SsaOp::VecDot { .. }
                 | SsaOp::VecShuffle { .. }
                 | SsaOp::VecInsertLane { .. }
                 | SsaOp::VecExtractLane { .. }
                 | SsaOp::Undef
+        ) || matches!(
+            vd.op,
+            SsaOp::BinOp {
+                kind: BinKind::FAdd | BinKind::FSub | BinKind::FMul | BinKind::FDiv,
+                ..
+            } | SsaOp::UnaryOp {
+                kind: UnKind::FNeg
+                    | UnKind::FAbs
+                    | UnKind::IntToFloat
+                    | UnKind::UintToFloat
+                    | UnKind::FloatToInt
+                    | UnKind::FloatToUint
+                    | UnKind::FloatCast
+                    | UnKind::Popcount,
+                ..
+            }
         );
         if non_foldable {
             lat[vd.id.0 as usize] = SccpLat::Bottom;
@@ -450,112 +480,114 @@ fn run_sccp(ssa: &mut SsaFunc) -> bool {
     let mut ssa_wl = VecDeque::new();
     cfg_wl.push_back((usize::MAX, 0usize));
 
-    let eval_value =
-        |vid: ValueId, lat: &[SccpLat], exec_edges: &FxHashSet<(usize, usize)>| -> SccpLat {
-            let vd = &ssa.values[vid.0 as usize];
-            let w = vd.width;
-            match &vd.op {
-                SsaOp::Const(c, _) => SccpLat::Const(*c & w.mask()),
-                SsaOp::Copy(inner) => lat[ssa.resolve(*inner).0 as usize],
-                SsaOp::UnaryOp { kind, val, .. } => match lat[ssa.resolve(*val).0 as usize] {
-                    SccpLat::Top => SccpLat::Top,
-                    SccpLat::Bottom => SccpLat::Bottom,
-                    SccpLat::Const(c) => {
-                        let iw = ssa.values[ssa.resolve(*val).0 as usize].width;
-                        let v = match kind {
-                            UnKind::Neg => (c as i64).wrapping_neg() as u64 & w.mask(),
-                            UnKind::Not => (!c) & w.mask(),
-                            UnKind::Zext => (c & iw.mask()) & w.mask(),
-                            UnKind::Sext => {
-                                (sign_extend_u64(c & iw.mask(), iw.bits()) as u64) & w.mask()
-                            }
-                            UnKind::Trunc => c & w.mask(),
-                        };
-                        SccpLat::Const(v)
-                    }
-                },
-                SsaOp::BitSlice { val, lsb, width } => match lat[ssa.resolve(*val).0 as usize] {
-                    SccpLat::Top => SccpLat::Top,
-                    SccpLat::Bottom => SccpLat::Bottom,
-                    SccpLat::Const(c) => SccpLat::Const((c >> *lsb) & width.mask()),
-                },
-                SsaOp::BitInsert {
-                    base,
-                    val,
-                    lsb,
-                    width,
-                } => {
-                    let bl = lat[ssa.resolve(*base).0 as usize];
-                    let vl = lat[ssa.resolve(*val).0 as usize];
-                    match (bl, vl) {
-                        (SccpLat::Const(b), SccpLat::Const(v)) => {
-                            let mask = width.mask() << *lsb;
-                            let combined = ((b & !mask) | ((v & width.mask()) << *lsb)) & w.mask();
-                            SccpLat::Const(combined)
-                        }
-                        (SccpLat::Bottom, _) | (_, SccpLat::Bottom) => SccpLat::Bottom,
-                        _ => SccpLat::Top,
+    let eval_value = |vid: ValueId,
+                      lat: &[SccpLat],
+                      exec_edges: &FxHashSet<(usize, usize)>|
+     -> SccpLat {
+        let vd = &ssa.values[vid.0 as usize];
+        let w = vd.width;
+        match &vd.op {
+            SsaOp::Const(c, _) => SccpLat::Const(*c & w.mask()),
+            SsaOp::Copy(inner) => lat[ssa.resolve(*inner).0 as usize],
+            SsaOp::UnaryOp { kind, val, .. } => match lat[ssa.resolve(*val).0 as usize] {
+                SccpLat::Top => SccpLat::Top,
+                SccpLat::Bottom => SccpLat::Bottom,
+                SccpLat::Const(c) => {
+                    let iw = ssa.values[ssa.resolve(*val).0 as usize].width;
+                    match kind {
+                        UnKind::Neg => SccpLat::Const((c as i64).wrapping_neg() as u64 & w.mask()),
+                        UnKind::Not => SccpLat::Const((!c) & w.mask()),
+                        UnKind::Zext => SccpLat::Const((c & iw.mask()) & w.mask()),
+                        UnKind::Sext => SccpLat::Const(
+                            (sign_extend_u64(c & iw.mask(), iw.bits()) as u64) & w.mask(),
+                        ),
+                        UnKind::Trunc => SccpLat::Const(c & w.mask()),
+                        _ => SccpLat::Bottom,
                     }
                 }
-                SsaOp::BinOp { kind, lhs, rhs, .. } => {
-                    let l = lat[ssa.resolve(*lhs).0 as usize];
-                    let r = lat[ssa.resolve(*rhs).0 as usize];
-                    match (l, r) {
-                        (SccpLat::Const(a), SccpLat::Const(b)) => {
-                            eval_const_binop(*kind, a, b, w).map_or(SccpLat::Bottom, SccpLat::Const)
-                        }
-                        (SccpLat::Const(0), _) | (_, SccpLat::Const(0))
-                            if matches!(kind, BinKind::And | BinKind::Mul) =>
-                        {
-                            SccpLat::Const(0)
-                        }
-                        (SccpLat::Bottom, _) | (_, SccpLat::Bottom) => SccpLat::Bottom,
-                        _ => SccpLat::Top,
+            },
+            SsaOp::BitSlice { val, lsb, width } => match lat[ssa.resolve(*val).0 as usize] {
+                SccpLat::Top => SccpLat::Top,
+                SccpLat::Bottom => SccpLat::Bottom,
+                SccpLat::Const(c) => SccpLat::Const((c >> *lsb) & width.mask()),
+            },
+            SsaOp::BitInsert {
+                base,
+                val,
+                lsb,
+                width,
+            } => {
+                let bl = lat[ssa.resolve(*base).0 as usize];
+                let vl = lat[ssa.resolve(*val).0 as usize];
+                match (bl, vl) {
+                    (SccpLat::Const(b), SccpLat::Const(v)) => {
+                        let mask = width.mask() << *lsb;
+                        let combined = ((b & !mask) | ((v & width.mask()) << *lsb)) & w.mask();
+                        SccpLat::Const(combined)
                     }
+                    (SccpLat::Bottom, _) | (_, SccpLat::Bottom) => SccpLat::Bottom,
+                    _ => SccpLat::Top,
                 }
-                SsaOp::Cmp {
-                    pred,
-                    lhs,
-                    rhs,
-                    width,
-                } => {
-                    let l = lat[ssa.resolve(*lhs).0 as usize];
-                    let r = lat[ssa.resolve(*rhs).0 as usize];
-                    match (l, r) {
-                        (SccpLat::Const(a), SccpLat::Const(b)) => {
-                            SccpLat::Const(u64::from(eval_const_cmp(*pred, a, b, *width)))
-                        }
-                        (SccpLat::Bottom, _) | (_, SccpLat::Bottom) => SccpLat::Bottom,
-                        _ => SccpLat::Top,
-                    }
-                }
-                SsaOp::Select {
-                    cond, t_val, f_val, ..
-                } => {
-                    let c = lat[ssa.resolve(*cond).0 as usize];
-                    match c {
-                        SccpLat::Const(cv) => {
-                            let chosen = if cv != 0 { *t_val } else { *f_val };
-                            lat[ssa.resolve(chosen).0 as usize]
-                        }
-                        SccpLat::Top => SccpLat::Top,
-                        SccpLat::Bottom => lat[ssa.resolve(*t_val).0 as usize]
-                            .meet(lat[ssa.resolve(*f_val).0 as usize]),
-                    }
-                }
-                SsaOp::Phi { incoming, .. } => {
-                    let bb_idx = vd.block.0 as usize;
-                    let mut acc = SccpLat::Top;
-                    for &(pred, val) in incoming {
-                        if exec_edges.contains(&(pred.0 as usize, bb_idx)) {
-                            acc = acc.meet(lat[ssa.resolve(val).0 as usize]);
-                        }
-                    }
-                    acc
-                }
-                _ => SccpLat::Bottom,
             }
-        };
+            SsaOp::BinOp { kind, lhs, rhs, .. } => {
+                let l = lat[ssa.resolve(*lhs).0 as usize];
+                let r = lat[ssa.resolve(*rhs).0 as usize];
+                match (l, r) {
+                    (SccpLat::Const(a), SccpLat::Const(b)) => {
+                        eval_const_binop(*kind, a, b, w).map_or(SccpLat::Bottom, SccpLat::Const)
+                    }
+                    (SccpLat::Const(0), _) | (_, SccpLat::Const(0))
+                        if matches!(kind, BinKind::And | BinKind::Mul) =>
+                    {
+                        SccpLat::Const(0)
+                    }
+                    (SccpLat::Bottom, _) | (_, SccpLat::Bottom) => SccpLat::Bottom,
+                    _ => SccpLat::Top,
+                }
+            }
+            SsaOp::Cmp {
+                pred,
+                lhs,
+                rhs,
+                width,
+            } => {
+                let l = lat[ssa.resolve(*lhs).0 as usize];
+                let r = lat[ssa.resolve(*rhs).0 as usize];
+                match (l, r) {
+                    (SccpLat::Const(a), SccpLat::Const(b)) => {
+                        SccpLat::Const(u64::from(eval_const_cmp(*pred, a, b, *width)))
+                    }
+                    (SccpLat::Bottom, _) | (_, SccpLat::Bottom) => SccpLat::Bottom,
+                    _ => SccpLat::Top,
+                }
+            }
+            SsaOp::Select {
+                cond, t_val, f_val, ..
+            } => {
+                let c = lat[ssa.resolve(*cond).0 as usize];
+                match c {
+                    SccpLat::Const(cv) => {
+                        let chosen = if cv != 0 { *t_val } else { *f_val };
+                        lat[ssa.resolve(chosen).0 as usize]
+                    }
+                    SccpLat::Top => SccpLat::Top,
+                    SccpLat::Bottom => lat[ssa.resolve(*t_val).0 as usize]
+                        .meet(lat[ssa.resolve(*f_val).0 as usize]),
+                }
+            }
+            SsaOp::Phi { incoming, .. } => {
+                let bb_idx = vd.block.0 as usize;
+                let mut acc = SccpLat::Top;
+                for &(pred, val) in incoming {
+                    if exec_edges.contains(&(pred.0 as usize, bb_idx)) {
+                        acc = acc.meet(lat[ssa.resolve(val).0 as usize]);
+                    }
+                }
+                acc
+            }
+            _ => SccpLat::Bottom,
+        }
+    };
 
     while !cfg_wl.is_empty() || !ssa_wl.is_empty() {
         while let Some((from, to)) = cfg_wl.pop_front() {
@@ -808,7 +840,89 @@ fn simplify_binop(ssa: &SsaFunc, kind: BinKind, l: ValueId, r: ValueId, w: Width
     if same_val_or_slice(ssa, l, r) && matches!(kind, BinKind::And | BinKind::Or) {
         return Some(SsaOp::Copy(l));
     }
+    if kind == BinKind::Or
+        && let Some(sel) = simplify_blend_or_to_select(ssa, l, r, w)
+    {
+        return Some(sel);
+    }
 
+    None
+}
+
+fn simplify_blend_or_to_select(ssa: &SsaFunc, l: ValueId, r: ValueId, w: Width) -> Option<SsaOp> {
+    let peel_not_mask = |v: ValueId| -> Option<ValueId> {
+        let rv = ssa.resolve(v);
+        match &ssa.values[rv.0 as usize].op {
+            SsaOp::UnaryOp {
+                kind: UnKind::Not,
+                val,
+                ..
+            } => Some(ssa.resolve(*val)),
+            _ => None,
+        }
+    };
+    let as_mask_select = |m: ValueId| -> Option<ValueId> {
+        let rm = ssa.resolve(m);
+        if let SsaOp::Select {
+            cond, t_val, f_val, ..
+        } = &ssa.values[rm.0 as usize].op
+        {
+            let tr = ssa.resolve(*t_val);
+            let fr = ssa.resolve(*f_val);
+            if let (SsaOp::Const(tv, _), SsaOp::Const(0, _)) =
+                (&ssa.values[tr.0 as usize].op, &ssa.values[fr.0 as usize].op)
+                && (*tv & w.mask()) == w.mask()
+            {
+                return Some(ssa.resolve(*cond));
+            }
+        }
+        None
+    };
+    let split_and = |v: ValueId| -> Option<(ValueId, ValueId)> {
+        let rv = ssa.resolve(v);
+        if let SsaOp::BinOp {
+            kind: BinKind::And,
+            lhs,
+            rhs,
+            ..
+        } = &ssa.values[rv.0 as usize].op
+        {
+            Some((ssa.resolve(*lhs), ssa.resolve(*rhs)))
+        } else {
+            None
+        }
+    };
+
+    let (al, ar) = split_and(l)?;
+    let (bl, br) = split_and(r)?;
+    for &(cand_t_a, cand_t_b) in &[(al, ar), (ar, al)] {
+        for &(cand_f_a, cand_f_b) in &[(bl, br), (br, bl)] {
+            if let Some(m1) = as_mask_select(cand_t_a).map(|_| cand_t_a)
+                && let Some(not_m2) = peel_not_mask(cand_f_a)
+                && same_val_or_slice(ssa, m1, not_m2)
+                && let Some(cond) = as_mask_select(m1)
+            {
+                return Some(SsaOp::Select {
+                    cond,
+                    t_val: cand_t_b,
+                    f_val: cand_f_b,
+                    width: w,
+                });
+            }
+            if let Some(m2) = as_mask_select(cand_f_a).map(|_| cand_f_a)
+                && let Some(not_m1) = peel_not_mask(cand_t_a)
+                && same_val_or_slice(ssa, m2, not_m1)
+                && let Some(cond) = as_mask_select(m2)
+            {
+                return Some(SsaOp::Select {
+                    cond,
+                    t_val: cand_f_b,
+                    f_val: cand_t_b,
+                    width: w,
+                });
+            }
+        }
+    }
     None
 }
 
@@ -949,6 +1063,14 @@ fn simplify_unop(ssa: &SsaFunc, kind: UnKind, v: ValueId, w: Width) -> Option<Ss
             }
             None
         }
+        UnKind::FNeg
+        | UnKind::FAbs
+        | UnKind::IntToFloat
+        | UnKind::UintToFloat
+        | UnKind::FloatToInt
+        | UnKind::FloatToUint
+        | UnKind::FloatCast
+        | UnKind::Popcount => None,
     }
 }
 
@@ -1047,7 +1169,12 @@ fn simplify_bitinsert(
     None
 }
 
-fn simplify_flag_cond(ssa: &mut SsaFunc, pred: CmpPred, flags: ValueId) -> Option<SsaOp> {
+fn simplify_flag_cond(
+    ssa: &mut SsaFunc,
+    pred: CmpPred,
+    flags: ValueId,
+    flag_phi_cache: &mut FxHashMap<(ValueId, CmpPred), ValueId>,
+) -> Option<SsaOp> {
     let fdef = ssa.values[flags.0 as usize].op.clone();
     match fdef {
         SsaOp::SetFlags {
@@ -1086,31 +1213,80 @@ fn simplify_flag_cond(ssa: &mut SsaFunc, pred: CmpPred, flags: ValueId) -> Optio
             rhs,
             width,
             res,
-        } if matches!(pred, CmpPred::Eq | CmpPred::Ne) => {
+        } => {
             let blk = ssa.values[flags.0 as usize].block;
             let addr = ssa.values[flags.0 as usize].addr;
-            let zero = ssa.new_value(blk, addr, width, SsaOp::Const(0, width));
-            let sum_v = if let Some(rv) = res {
-                ssa.resolve(rv)
-            } else {
-                let l = ssa.resolve(lhs);
-                let r = ssa.resolve(rhs);
-                ssa.new_value(
-                    blk,
-                    addr,
-                    width,
-                    SsaOp::BinOp {
-                        kind: BinKind::Add,
-                        lhs: l,
-                        rhs: r,
+            let l = ssa.resolve(lhs);
+            let r = ssa.resolve(rhs);
+            if matches!(pred, CmpPred::Eq | CmpPred::Ne) {
+                let zero = ssa.new_value(blk, addr, width, SsaOp::Const(0, width));
+                let sum_v = if let Some(rv) = res {
+                    ssa.resolve(rv)
+                } else {
+                    ssa.new_value(
+                        blk,
+                        addr,
                         width,
-                    },
-                )
+                        SsaOp::BinOp {
+                            kind: BinKind::Add,
+                            lhs: l,
+                            rhs: r,
+                            width,
+                        },
+                    )
+                };
+                Some(SsaOp::Cmp {
+                    pred,
+                    lhs: sum_v,
+                    rhs: zero,
+                    width,
+                })
+            } else {
+                // `cmn a, b` sets flags as `a - (-b)`.
+                let neg_r = if let SsaOp::Const(c, cw) = ssa.values[r.0 as usize].op {
+                    let nc = 0u64.wrapping_sub(c) & cw.mask();
+                    ssa.new_value(blk, addr, width, SsaOp::Const(nc, width))
+                } else {
+                    ssa.new_value(
+                        blk,
+                        addr,
+                        width,
+                        SsaOp::UnaryOp {
+                            kind: UnKind::Neg,
+                            val: r,
+                            width,
+                        },
+                    )
+                };
+                Some(SsaOp::Cmp {
+                    pred,
+                    lhs: l,
+                    rhs: neg_r,
+                    width,
+                })
+            }
+        }
+        SsaOp::SetFlags {
+            kind: FlagOpKind::FloatCmp,
+            lhs,
+            rhs,
+            width,
+            ..
+        } => {
+            let l = ssa.resolve(lhs);
+            let r = ssa.resolve(rhs);
+            let fpred = match pred {
+                CmpPred::Eq => CmpPred::Eq,
+                CmpPred::Ne => CmpPred::Ne,
+                CmpPred::Ult | CmpPred::Slt => CmpPred::Slt,
+                CmpPred::Ule | CmpPred::Sle => CmpPred::Sle,
+                CmpPred::Ugt | CmpPred::Sgt => CmpPred::Sgt,
+                CmpPred::Uge | CmpPred::Sge => CmpPred::Sge,
             };
             Some(SsaOp::Cmp {
-                pred,
-                lhs: sum_v,
-                rhs: zero,
+                pred: fpred,
+                lhs: l,
+                rhs: r,
                 width,
             })
         }
@@ -1300,6 +1476,9 @@ fn simplify_flag_cond(ssa: &mut SsaFunc, pred: CmpPred, flags: ValueId) -> Optio
             if incoming.is_empty() {
                 return None;
             }
+            if let Some(&existing) = flag_phi_cache.get(&(flags, pred)) {
+                return Some(SsaOp::Copy(existing));
+            }
             let f_blk = ssa.values[flags.0 as usize].block;
             let f_addr = ssa.values[flags.0 as usize].addr;
             let new_phi = ssa.new_value(
@@ -1311,11 +1490,14 @@ fn simplify_flag_cond(ssa: &mut SsaFunc, pred: CmpPred, flags: ValueId) -> Optio
                     incoming: Vec::new(),
                 },
             );
+            flag_phi_cache.insert((flags, pred), new_phi);
             let mut folded_incoming = Vec::with_capacity(incoming.len());
             for (pred_bb, inc_flags) in incoming {
                 let r_inc = ssa.resolve(inc_flags);
                 let fc = if r_inc == flags {
                     new_phi
+                } else if let Some(&cached) = flag_phi_cache.get(&(r_inc, pred)) {
+                    cached
                 } else {
                     let p_addr = ssa.blocks[pred_bb.0 as usize]
                         .end_va
@@ -2218,33 +2400,36 @@ pub fn scalarize_vectors(ssa: &mut SsaFunc, index: &BinaryIndex) {
         ssa.blocks[bb_idx].stmts = new_stmts;
     }
 
-    // Pass 2: Scalarizing horizontal reductions (`addv` / `fmov w, s`) (`sum_array`).
-    let n_vals = ssa.values.len();
-    for idx in 0..n_vals {
-        let op = ssa.values[idx].op.clone();
-        match op {
-            SsaOp::VecExtractLane { vec, lane, elem } => {
-                let vr = ssa.resolve(vec);
-                if lane == 0
-                    && let SsaOp::VecReduceAdd {
-                        vec: inner_vec,
-                        elem: relem,
-                        lanes,
-                    } = &ssa.values[vr.0 as usize].op
-                    && let Some(sum_v) =
-                        ctx.sum_vector_lanes(ssa, index, *inner_vec, *relem, *lanes)
-                {
-                    ssa.values[idx].op = SsaOp::Copy(sum_v);
-                } else if let Some(lane_v) = ctx.extract_lane(ssa, index, vr, lane, elem) {
-                    ssa.values[idx].op = SsaOp::Copy(lane_v);
+    // Pass 2: Scalarizing horizontal reductions (`addv` / `fmov w, s`) (`sum_array`, `popcount`, `udot`).
+    // Run 2 rounds so nested `VecExtractLane` inside `UnaryOp(Popcount, ...)` resolves first.
+    for _ in 0..2 {
+        let n_vals = ssa.values.len();
+        for idx in 0..n_vals {
+            let op = ssa.values[idx].op.clone();
+            match op {
+                SsaOp::VecExtractLane { vec, lane, elem } => {
+                    let vr = ssa.resolve(vec);
+                    if lane == 0
+                        && let SsaOp::VecReduceAdd {
+                            vec: inner_vec,
+                            elem: relem,
+                            lanes,
+                        } = &ssa.values[vr.0 as usize].op
+                        && let Some(sum_v) =
+                            ctx.sum_vector_lanes(ssa, index, *inner_vec, *relem, *lanes)
+                    {
+                        ssa.values[idx].op = SsaOp::Copy(sum_v);
+                    } else if let Some(lane_v) = ctx.extract_lane(ssa, index, vr, lane, elem) {
+                        ssa.values[idx].op = SsaOp::Copy(lane_v);
+                    }
                 }
-            }
-            SsaOp::VecReduceAdd { vec, elem, lanes } => {
-                if let Some(sum_v) = ctx.sum_vector_lanes(ssa, index, vec, elem, lanes) {
-                    ssa.values[idx].op = SsaOp::Copy(sum_v);
+                SsaOp::VecReduceAdd { vec, elem, lanes } => {
+                    if let Some(sum_v) = ctx.sum_vector_lanes(ssa, index, vec, elem, lanes) {
+                        ssa.values[idx].op = SsaOp::Copy(sum_v);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
 
@@ -2306,11 +2491,13 @@ impl VecScalarizer {
             SsaOp::VecSplat { elem, lanes, .. }
             | SsaOp::VecBinOp { elem, lanes, .. }
             | SsaOp::VecUzp1 { elem, lanes, .. }
+            | SsaOp::VecUzp2 { elem, lanes, .. }
             | SsaOp::VecShuffle { elem, lanes, .. }
             | SsaOp::VecInsertLane { elem, lanes, .. } => {
                 let total_lanes = (store_w.bits() / elem.bits()).min(*lanes as u32) as u8;
                 Some((*elem, total_lanes.max(1)))
             }
+            SsaOp::VecDot { lanes, .. } => Some((Width::B32, *lanes)),
             SsaOp::Const128 { .. } => Some((Width::B32, (store_w.bits() / 32) as u8)),
             SsaOp::Load {
                 width: Width::B128, ..
@@ -2535,6 +2722,88 @@ impl VecScalarizer {
                 };
                 self.extract_lane(ssa, index, src, src_lane, elem)
             }
+            SsaOp::VecUzp2 {
+                lhs,
+                rhs,
+                elem,
+                lanes,
+            } => {
+                if req_elem != elem {
+                    return None;
+                }
+                let half = lanes / 2;
+                let (src, src_lane) = if lane < half {
+                    (lhs, lane * 2 + 1)
+                } else {
+                    (rhs, (lane - half) * 2 + 1)
+                };
+                self.extract_lane(ssa, index, src, src_lane, elem)
+            }
+            SsaOp::VecDot {
+                acc,
+                lhs,
+                rhs,
+                signed,
+                ..
+            } => {
+                if req_elem != Width::B32 {
+                    return None;
+                }
+                if let Some(&cached) = self.expr_lane_cache.get(&(r, lane, req_elem)) {
+                    return Some(cached);
+                }
+                let mut total = self.extract_lane(ssa, index, acc, lane, Width::B32)?;
+                let ext_kind = if signed { UnKind::Sext } else { UnKind::Zext };
+                for k in 0..4u8 {
+                    let sub_lane = lane * 4 + k;
+                    let lv = self.extract_lane(ssa, index, lhs, sub_lane, Width::B8)?;
+                    let rv = self.extract_lane(ssa, index, rhs, sub_lane, Width::B8)?;
+                    let le = ssa.new_value(
+                        blk,
+                        addr,
+                        Width::B32,
+                        SsaOp::UnaryOp {
+                            kind: ext_kind,
+                            val: lv,
+                            width: Width::B32,
+                        },
+                    );
+                    let re = ssa.new_value(
+                        blk,
+                        addr,
+                        Width::B32,
+                        SsaOp::UnaryOp {
+                            kind: ext_kind,
+                            val: rv,
+                            width: Width::B32,
+                        },
+                    );
+                    let prod = ssa.new_value(
+                        blk,
+                        addr,
+                        Width::B32,
+                        SsaOp::BinOp {
+                            kind: BinKind::Mul,
+                            lhs: le,
+                            rhs: re,
+                            width: Width::B32,
+                        },
+                    );
+                    total = ssa.new_value(
+                        blk,
+                        addr,
+                        Width::B32,
+                        SsaOp::BinOp {
+                            kind: BinKind::Add,
+                            lhs: total,
+                            rhs: prod,
+                            width: Width::B32,
+                        },
+                    );
+                }
+                self.expr_lane_cache.insert((r, lane, req_elem), total);
+                Some(total)
+            }
             SsaOp::VecShuffle {
                 lhs,
                 rhs,
@@ -2605,6 +2874,24 @@ impl VecScalarizer {
                 addr: laddr,
                 width: lw,
             } => {
+                if lane == 0
+                    && !matches!(lw, Width::B128 | Width::B256)
+                    && req_elem.bits() <= lw.bits()
+                {
+                    if req_elem == lw {
+                        return Some(r);
+                    }
+                    return Some(ssa.new_value(
+                        blk,
+                        addr,
+                        req_elem,
+                        SsaOp::BitSlice {
+                            val: r,
+                            lsb: 0,
+                            width: req_elem,
+                        },
+                    ));
+                }
                 if let Some(&cached) = self.load_lane_cache.get(&(r, lane, req_elem)) {
                     return Some(cached);
                 }
@@ -2683,6 +2970,32 @@ impl VecScalarizer {
                     *slot = scalar_inc;
                 }
                 Some(phi_id)
+            }
+            SsaOp::FpParam(_)
+            | SsaOp::BinOp { .. }
+            | SsaOp::UnaryOp { .. }
+            | SsaOp::Select { .. }
+            | SsaOp::Call { .. }
+                if lane == 0
+                    && !matches!(ssa.values[r.0 as usize].width, Width::B128 | Width::B256) =>
+            {
+                let rw = ssa.values[r.0 as usize].width;
+                if req_elem == rw {
+                    Some(r)
+                } else if req_elem.bits() < rw.bits() {
+                    Some(ssa.new_value(
+                        blk,
+                        addr,
+                        req_elem,
+                        SsaOp::BitSlice {
+                            val: r,
+                            lsb: 0,
+                            width: req_elem,
+                        },
+                    ))
+                } else {
+                    Some(r)
+                }
             }
             _ => None,
         }
@@ -2820,6 +3133,33 @@ impl VecScalarizer {
                     *slot = scalar_inc;
                 }
                 Some(phi_id)
+            }
+            SsaOp::UnaryOp {
+                kind: UnKind::Popcount,
+                val,
+                width: w,
+            } if elem == Width::B8 && lanes == 8 => {
+                let vr = ssa.resolve(val);
+                let scalar = if let SsaOp::VecExtractLane {
+                    vec,
+                    lane,
+                    elem: le,
+                } = ssa.values[vr.0 as usize].op
+                {
+                    self.extract_lane(ssa, index, vec, lane, le)?
+                } else {
+                    vr
+                };
+                Some(ssa.new_value(
+                    blk,
+                    addr,
+                    Width::B32,
+                    SsaOp::UnaryOp {
+                        kind: UnKind::Popcount,
+                        val: scalar,
+                        width: w,
+                    },
+                ))
             }
             _ => {
                 let mut acc = self.extract_lane(ssa, index, r, 0, elem)?;

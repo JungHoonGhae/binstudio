@@ -410,3 +410,46 @@ fn test_arm64_exarmo_xregsp_num_under_31() {
         insns[1].operands
     );
 }
+
+#[test]
+fn test_parse_headers_only_skips_stage2_and_stage3() {
+    let dir = tempfile::tempdir().unwrap();
+    let pe_path = dir.path().join("synth.exe");
+    std::fs::write(&pe_path, build_synthetic_pe64()).unwrap();
+
+    let idx = BinaryIndex::parse_headers_only(&pe_path, &LoadOptions::default()).unwrap();
+    assert_eq!(idx.format, BinaryFormat::Pe);
+    assert_eq!(idx.arch, BinaryArch::X86_64);
+    assert_eq!(idx.timings.stage2_ms, 0.0);
+    assert_eq!(idx.timings.stage3_ms, 0.0);
+    assert!(idx.xrefs_by_to.is_empty());
+    assert_eq!(idx.stats.xref_count, 0);
+    assert!(idx.stats.function_count >= 2);
+}
+
+#[test]
+fn test_pe_call_target_seed_bounds_leaf_function() {
+    let mut img = build_synthetic_pe64();
+    // 0x1000: call 0x1010; ret (6 bytes)
+    img[0x1000..0x1006].copy_from_slice(&[0xe8, 0x0b, 0x00, 0x00, 0x00, 0xc3]);
+    // 0x1010: leaf function (11 bytes, intentionally omitted from .pdata)
+    // mov eax, ecx; add eax, edx; imul eax, eax, 3; add eax, 1; ret
+    img[0x1010..0x1020].fill(0);
+    img[0x1010..0x101b].copy_from_slice(&[
+        0x89, 0xc8, 0x01, 0xd0, 0x6b, 0xc0, 0x03, 0x83, 0xc0, 0x01, 0xc3,
+    ]);
+    // Update .pdata entries to [0x1000..0x1006] and [0x1020..0x1026] so 0x1010 is a CallTarget seed only.
+    img[0x2404..0x2408].copy_from_slice(&0x1006u32.to_le_bytes());
+    img[0x240c..0x2410].copy_from_slice(&0x1020u32.to_le_bytes());
+    img[0x2410..0x2414].copy_from_slice(&0x1026u32.to_le_bytes());
+
+    let idx = BinaryIndex::from_bytes(img).unwrap();
+    let (_, rec) = idx
+        .function_by_va(0x0001_4000_1010)
+        .expect("CallTarget leaf function at 0x1010 must be discovered");
+    assert!(
+        rec.end_va >= 0x0001_4000_101b,
+        "CallTarget seed must not clamp end_va to start+4 (got end_va={:#x})",
+        rec.end_va
+    );
+}

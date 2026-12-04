@@ -161,13 +161,17 @@ enum Command {
         #[arg(long)]
         cursor_rva: Option<String>,
     },
-    /// Decompile a function to structured C pseudocode (`decompile_function` parity).
+    /// Decompile a function or batch of functions (`decompile_function` parity).
     Decompile {
         binary: PathBuf,
         #[arg(value_name = "TARGET")]
         target: Option<String>,
         #[arg(long = "func", value_name = "TARGET")]
         func_flag: Option<String>,
+        #[arg(long, value_name = "@FILE|CSV")]
+        addrs: Option<String>,
+        #[arg(long)]
+        threads: Option<usize>,
         #[arg(long)]
         wal: Option<PathBuf>,
         #[arg(long, default_value_t = 0)]
@@ -268,6 +272,8 @@ enum Command {
         runs: usize,
         #[arg(long)]
         threads: Option<usize>,
+        #[arg(long)]
+        parse_only: bool,
         #[arg(long)]
         pdb: Option<PathBuf>,
     },
@@ -381,6 +387,8 @@ fn run(cli: Cli) -> Result<(), CliError> {
             binary,
             target,
             func_flag,
+            addrs,
+            threads,
             wal,
             line_start,
             cursor,
@@ -388,9 +396,22 @@ fn run(cli: Cli) -> Result<(), CliError> {
             no_line_map,
             pdb,
         } => {
+            let eff_wal = wal.as_deref().or(open_args.project);
+            if let Some(addrs_spec) = addrs {
+                return cmd_decompile_batch(
+                    &binary,
+                    no_mmap,
+                    pdb,
+                    eff_wal,
+                    open_args.force_rebase,
+                    &addrs_spec,
+                    threads,
+                    json,
+                );
+            }
             let resolved = target.or(func_flag).ok_or_else(|| {
                 CliError::InvalidArgs(
-                    "decompile requires a target function name or VA (positional or via --func)"
+                    "decompile requires a target function name or VA (positional, --func, or --addrs)"
                         .to_string(),
                 )
             })?;
@@ -400,7 +421,6 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 }
                 _ => line_start,
             };
-            let eff_wal = wal.as_deref().or(open_args.project);
             cmd_decompile(
                 &binary,
                 no_mmap,
@@ -411,6 +431,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 eff_start,
                 max_lines,
                 !no_line_map,
+                threads,
                 json,
             )
         }
@@ -480,8 +501,9 @@ fn run(cli: Cli) -> Result<(), CliError> {
             binary,
             runs,
             threads,
+            parse_only,
             pdb,
-        } => cmd_bench_load(&binary, no_mmap, pdb, runs, threads, json),
+        } => cmd_bench_load(&binary, no_mmap, pdb, runs, threads, parse_only, json),
     }
 }
 
@@ -1218,14 +1240,31 @@ fn cmd_decompile(
     line_start: usize,
     max_lines: usize,
     include_line_map: bool,
+    threads: Option<usize>,
     json: bool,
 ) -> Result<(), CliError> {
-    let opts = LoadOptions { no_mmap, pdb_path };
-    let db = Arc::new(HexDb::open_binary(binary, &opts, wal, force_rebase)?);
-    let func_id = ops::resolve_func_id(&db, target)
-        .map_err(|_| CliError::TargetNotFound(target.to_string()))?;
-    let decompiled = db.decompile_function(func_id)?;
-    let revision = db.overlay().revision;
+    let run_single = || -> Result<(u64, Arc<hexveil_decompile::DecompiledFunction>), CliError> {
+        let opts = LoadOptions {
+            no_mmap,
+            pdb_path: pdb_path.clone(),
+        };
+        let db = Arc::new(HexDb::open_binary(binary, &opts, wal, force_rebase)?);
+        let func_id = ops::resolve_func_id(&db, target)
+            .map_err(|_| CliError::TargetNotFound(target.to_string()))?;
+        let decompiled = db.decompile_function(func_id)?;
+        let revision = db.overlay().revision;
+        Ok((revision, decompiled))
+    };
+    let (revision, decompiled) = if let Some(n) = threads {
+        let count = n.clamp(1, 256);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(count)
+            .stack_size(8 * 1024 * 1024)
+            .build()?;
+        pool.install(run_single)?
+    } else {
+        run_single()?
+    };
 
     let total_count = decompiled.lines.len();
     let start = line_start.min(total_count);
@@ -1283,6 +1322,127 @@ fn cmd_decompile(
     }
 
     println!("{page_code}");
+    Ok(())
+}
+
+fn parse_addrs_spec(spec: &str) -> Result<Vec<String>, CliError> {
+    let raw = if let Some(path) = spec.strip_prefix('@') {
+        std::fs::read_to_string(path).map_err(|e| {
+            CliError::InvalidArgs(format!("failed to read --addrs file '{path}': {e}"))
+        })?
+    } else {
+        spec.to_string()
+    };
+    let items: Vec<String> = raw
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        .map(ToString::to_string)
+        .collect();
+    if items.is_empty() {
+        return Err(CliError::InvalidArgs(
+            "--addrs produced an empty target list".to_string(),
+        ));
+    }
+    Ok(items)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_decompile_batch(
+    binary: &Path,
+    no_mmap: bool,
+    pdb_path: Option<PathBuf>,
+    wal: Option<&Path>,
+    force_rebase: bool,
+    addrs_spec: &str,
+    threads: Option<usize>,
+    json: bool,
+) -> Result<(), CliError> {
+    use rayon::prelude::*;
+
+    let targets = parse_addrs_spec(addrs_spec)?;
+    let t0 = std::time::Instant::now();
+
+    #[derive(Serialize)]
+    struct BatchItem {
+        target: String,
+        func_id: FuncId,
+        rva: String,
+        name: String,
+        signature: String,
+        line_count: usize,
+        c_bytes: usize,
+    }
+
+    let run_batch = || -> Result<(f64, Vec<BatchItem>), CliError> {
+        let opts = LoadOptions {
+            no_mmap,
+            pdb_path: pdb_path.clone(),
+        };
+        let db = Arc::new(HexDb::open_binary(binary, &opts, wal, force_rebase)?);
+        let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let items = targets
+            .par_iter()
+            .map(|tgt| {
+                let func_id = ops::resolve_func_id(&db, tgt)
+                    .map_err(|_| CliError::TargetNotFound(tgt.clone()))?;
+                let dec = db.decompile_function(func_id)?;
+                Ok(BatchItem {
+                    target: tgt.clone(),
+                    func_id: dec.func_id,
+                    rva: format!("{:#x}", dec.rva),
+                    name: dec.name.clone(),
+                    signature: dec.signature.clone(),
+                    line_count: dec.lines.len(),
+                    c_bytes: dec.c_code.len(),
+                })
+            })
+            .collect::<Result<Vec<_>, CliError>>()?;
+        Ok((load_ms, items))
+    };
+
+    let (load_ms, items) = if let Some(n) = threads {
+        let count = n.clamp(1, 256);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(count)
+            .stack_size(8 * 1024 * 1024)
+            .build()?;
+        pool.install(run_batch)?
+    } else {
+        run_batch()?
+    };
+    let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let decompile_ms = (total_ms - load_ms).max(0.0);
+
+    if json {
+        #[derive(Serialize)]
+        struct BatchOut {
+            binary: String,
+            count: usize,
+            threads: Option<usize>,
+            load_ms: f64,
+            decompile_ms: f64,
+            total_ms: f64,
+            results: Vec<BatchItem>,
+        }
+        return print_json(&BatchOut {
+            binary: binary.display().to_string(),
+            count: items.len(),
+            threads,
+            load_ms,
+            decompile_ms,
+            total_ms,
+            results: items,
+        });
+    }
+
+    println!(
+        "Decompiled {} functions in {:.2} ms (load={:.2} ms, decompile={:.2} ms)",
+        items.len(),
+        total_ms,
+        load_ms,
+        decompile_ms
+    );
     Ok(())
 }
 
@@ -1384,6 +1544,7 @@ fn cmd_bench_load(
     pdb: Option<PathBuf>,
     runs: usize,
     threads: Option<usize>,
+    parse_only: bool,
     json: bool,
 ) -> Result<(), CliError> {
     let iterations = runs.max(1);
@@ -1391,7 +1552,15 @@ fn cmd_bench_load(
     let mut last_stats = None;
 
     for _ in 0..iterations {
-        let idx = open_index(binary, no_mmap, pdb.clone(), threads)?;
+        let idx = if parse_only {
+            let opts = LoadOptions {
+                no_mmap,
+                pdb_path: pdb.clone(),
+            };
+            BinaryIndex::parse_headers_only(binary, &opts)?
+        } else {
+            open_index(binary, no_mmap, pdb.clone(), threads)?
+        };
         samples.push(idx.timings.clone());
         last_stats = Some(idx.stats.clone());
     }
@@ -1415,6 +1584,7 @@ fn cmd_bench_load(
             binary: String,
             runs: usize,
             threads: Option<usize>,
+            parse_only: bool,
             min_ms: f64,
             median_ms: f64,
             max_ms: f64,
@@ -1426,6 +1596,7 @@ fn cmd_bench_load(
             binary: binary.display().to_string(),
             runs: iterations,
             threads,
+            parse_only,
             min_ms,
             median_ms,
             max_ms,
@@ -1436,9 +1607,10 @@ fn cmd_bench_load(
     }
 
     println!(
-        "Benchmarked {} ({} runs, {} funcs, {} strings): min={:.2} ms median={:.2} ms mean={:.2} ms max={:.2} ms",
+        "Benchmarked {} ({} runs, parse_only={}, {} funcs, {} strings): min={:.2} ms median={:.2} ms mean={:.2} ms max={:.2} ms",
         binary.display(),
         iterations,
+        parse_only,
         stats.function_count,
         stats.string_count,
         min_ms,

@@ -1,8 +1,14 @@
 /target
 *.hxv
 *.o
+*.obj
 *.out
+*.exe
+*.pdb
+*.dSYM/
 tmp/
+__pycache__/
+*.pyc
 .DS_Store
 .env
 .env.*

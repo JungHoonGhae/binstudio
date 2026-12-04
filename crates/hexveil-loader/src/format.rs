@@ -55,6 +55,7 @@ pub enum SeedSource {
     Export = 5,
     DebugInfo = 6,
     CallTarget = 7,
+    EntryPoint = 8,
 }
 
 impl SeedSource {
@@ -68,6 +69,7 @@ impl SeedSource {
             5 => Some(Self::Export),
             6 => Some(Self::DebugInfo),
             7 => Some(Self::CallTarget),
+            8 => Some(Self::EntryPoint),
             _ => None,
         }
     }
@@ -468,6 +470,38 @@ fn parse_macho<'data>(
                 SeedSource::Symtab,
             );
         }
+    }
+
+    // Apple Clang -O0 emits 32-bit inline jump tables inside __text that LC_FUNCTION_STARTS
+    // sometimes indexes as separate entries; those data words decode as ARM64 `udf` or 0.
+    if arch == BinaryArch::Arm64 {
+        seeds.retain(|seed| {
+            if seed.name.is_some()
+                || !matches!(
+                    seed.source,
+                    SeedSource::FunctionStarts | SeedSource::UnwindInfo
+                )
+            {
+                return true;
+            }
+            let Some(sec) = exec_sections.iter().find(|s| {
+                seed.start_va >= s.va
+                    && seed.start_va + 4 <= s.va.saturating_add(s.bytes.len() as u64)
+            }) else {
+                return true;
+            };
+            let off = (seed.start_va - sec.va) as usize;
+            let word = u32::from_le_bytes([
+                sec.bytes[off],
+                sec.bytes[off + 1],
+                sec.bytes[off + 2],
+                sec.bytes[off + 3],
+            ]);
+            if word == 0 {
+                return false;
+            }
+            matches!(decode_word(word), Ok(ref i) if i.mnemonic() != ArmMnemonic::Udf)
+        });
     }
 
     let mut imports_by_got_va = FxHashMap::default();
@@ -881,13 +915,28 @@ fn parse_elf<'data>(raw: &'data [u8]) -> Result<ParsedBinary<'data>, LoaderError
     metrics.import_stub_count = import_stubs.len();
 
     let image_base = sections.iter().map(|s| s.va).min().unwrap_or(0);
+    let entry_va = elf.entry();
+    if entry_va != 0
+        && exec_sections
+            .iter()
+            .any(|s| entry_va >= s.va && entry_va < s.va.saturating_add(s.bytes.len() as u64))
+    {
+        upsert_seed(
+            &mut seeds,
+            &mut seed_idx,
+            entry_va,
+            None,
+            None,
+            SeedSource::EntryPoint,
+        );
+    }
 
     Ok(ParsedBinary {
         format: BinaryFormat::Elf,
         arch,
         is_arm64e: false,
         image_base,
-        entry_va: elf.entry(),
+        entry_va,
         fat_slices: Vec::new(),
         slice_range: 0..raw.len(),
         sections,
@@ -1097,12 +1146,28 @@ fn parse_pe<'data>(
         }
     }
 
+    let entry_va = pe.entry();
+    if entry_va != 0
+        && exec_sections
+            .iter()
+            .any(|s| entry_va >= s.va && entry_va < s.va.saturating_add(s.bytes.len() as u64))
+    {
+        upsert_seed(
+            &mut seeds,
+            &mut seed_idx,
+            entry_va,
+            None,
+            None,
+            SeedSource::EntryPoint,
+        );
+    }
+
     Ok(ParsedBinary {
         format: BinaryFormat::Pe,
         arch,
         is_arm64e: false,
         image_base,
-        entry_va: pe.entry(),
+        entry_va,
         fat_slices: Vec::new(),
         slice_range: 0..raw.len(),
         sections,

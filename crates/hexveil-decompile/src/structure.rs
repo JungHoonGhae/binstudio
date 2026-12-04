@@ -1,6 +1,6 @@
 //! Phoenix + SAILR-Lite control-flow structuring over `SsaFunc` and `TypeEnv`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use hexveil_ir::{
     BinKind, BlockId, CallTarget, CmpPred, SsaFunc, SsaOp, Terminator, UnKind, ValueId, Width,
@@ -62,6 +62,10 @@ struct StructCtx<'a> {
     loops: FxHashMap<BlockId, NaturalLoop>,
     emitted_blocks: FxHashSet<BlockId>,
     dup_budget: FxHashMap<BlockId, usize>,
+    dom_tin: Vec<u32>,
+    dom_tout: Vec<u32>,
+    phi_edge_cache: FxHashMap<BlockId, FxHashMap<BlockId, Vec<(ValueId, ValueId)>>>,
+    struct_depth: usize,
     temp_decls: Vec<LocalDecl>,
     next_temp: usize,
 }
@@ -81,6 +85,39 @@ pub fn decompile_ssa_to_c(
 impl<'a> StructCtx<'a> {
     fn new(ssa: &'a SsaFunc, index: &'a BinaryIndex, overlay: &'a dyn SymbolOverlay) -> Self {
         let types = TypeEnv::infer(ssa, index);
+
+        let n_bbs = ssa.blocks.len();
+        let mut children = vec![Vec::<usize>::new(); n_bbs];
+        for (b, idom) in ssa.idom.iter().enumerate() {
+            if let Some(d) = idom {
+                let p = d.0 as usize;
+                if p != b && p < n_bbs {
+                    children[p].push(b);
+                }
+            }
+        }
+        let mut dom_tin = vec![u32::MAX; n_bbs];
+        let mut dom_tout = vec![0u32; n_bbs];
+        if n_bbs > 0 {
+            let mut timer = 0u32;
+            let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+            while let Some(&(u, ci)) = stack.last() {
+                if ci == 0 {
+                    dom_tin[u] = timer;
+                    timer += 1;
+                }
+                if ci < children[u].len() {
+                    if let Some(top) = stack.last_mut() {
+                        top.1 = ci + 1;
+                    }
+                    stack.push((children[u][ci], 0));
+                } else {
+                    dom_tout[u] = timer;
+                    stack.pop();
+                }
+            }
+        }
+
         Self {
             ssa,
             index,
@@ -94,14 +131,48 @@ impl<'a> StructCtx<'a> {
             loops: FxHashMap::default(),
             emitted_blocks: FxHashSet::default(),
             dup_budget: FxHashMap::default(),
+            dom_tin,
+            dom_tout,
+            phi_edge_cache: FxHashMap::default(),
+            struct_depth: 0,
             temp_decls: Vec::new(),
             next_temp: 0,
         }
     }
 
+    #[inline]
+    fn fast_dominates(&self, a: BlockId, b: BlockId) -> bool {
+        let (ai, bi) = (a.0 as usize, b.0 as usize);
+        if ai >= self.dom_tin.len() || bi >= self.dom_tin.len() {
+            return false;
+        }
+        self.dom_tin[ai] != u32::MAX
+            && self.dom_tin[bi] != u32::MAX
+            && self.dom_tin[ai] <= self.dom_tin[bi]
+            && self.dom_tout[bi] <= self.dom_tout[ai]
+    }
+
     fn analyze(&mut self) {
         self.assign_names();
+
         self.detect_natural_loops();
+        for bb in &self.ssa.blocks {
+            if bb.phis.len().saturating_mul(bb.preds.len()) > 256 {
+                let mut edge_map: FxHashMap<BlockId, Vec<(ValueId, ValueId)>> =
+                    FxHashMap::default();
+                for &pid in &bb.phis {
+                    if !self.phi_names.contains_key(&pid) {
+                        continue;
+                    }
+                    if let SsaOp::Phi { incoming, .. } = &self.ssa.values[pid.0 as usize].op {
+                        for &(pred, val) in incoming {
+                            edge_map.entry(pred).or_default().push((pid, val));
+                        }
+                    }
+                }
+                self.phi_edge_cache.insert(bb.id, edge_map);
+            }
+        }
     }
 
     fn strip_macho_prefix<'b>(&self, name: &'b str) -> &'b str {
@@ -133,47 +204,116 @@ impl<'a> StructCtx<'a> {
             .to_string()
     }
 
+    fn param_c_index(&self, is_fp: bool, reg_slot: u16) -> usize {
+        self.ssa
+            .param_slots
+            .iter()
+            .position(|&(f, r)| f == is_fp && r == reg_slot)
+            .unwrap_or(reg_slot as usize)
+    }
+
     fn assign_names(&mut self) {
         let mut next_var = 0usize;
         for (i, &base) in self.ssa.escaping_stack_bases.iter().enumerate() {
             self.array_names.insert(base, format!("buf_{i}"));
         }
 
-        // Count use counts so single-use pure expressions can stay inline (subject to depth cap).
+        // Count use counts linearly O(V + E) so shared pure DAG subexpressions are never
+        // exponentially re-walked, and compute approximate expression depth to avoid `op_expr` limits.
         let mut use_counts = vec![0usize; self.ssa.values.len()];
+        let mut expanded = vec![false; self.ssa.values.len()];
+        let mut expand_wl: Vec<ValueId> = Vec::new();
         for bb in &self.ssa.blocks {
             for &sid in &bb.stmts {
-                count_uses_rec(self.ssa, sid, &mut use_counts);
+                let s = sid.0 as usize;
+                if s < expanded.len() && !expanded[s] {
+                    expanded[s] = true;
+                    expand_wl.push(sid);
+                }
             }
             for &pid in &bb.phis {
                 if let SsaOp::Phi { incoming, .. } = &self.ssa.values[pid.0 as usize].op {
                     for &(_, v) in incoming {
                         let r = self.ssa.resolve(v);
-                        use_counts[r.0 as usize] += 1;
-                        count_uses_rec(self.ssa, r, &mut use_counts);
+                        if (r.0 as usize) < use_counts.len() {
+                            use_counts[r.0 as usize] += 1;
+                            if !expanded[r.0 as usize]
+                                && !matches!(
+                                    self.ssa.values[r.0 as usize].op,
+                                    SsaOp::Load { .. }
+                                        | SsaOp::Call { .. }
+                                        | SsaOp::Phi { .. }
+                                        | SsaOp::Intrinsic(_)
+                                )
+                            {
+                                expanded[r.0 as usize] = true;
+                                expand_wl.push(r);
+                            }
+                        }
                     }
                 }
             }
             match &bb.term {
                 Terminator::Branch { cond, .. } => {
                     let c = self.ssa.resolve(*cond);
-                    use_counts[c.0 as usize] += 1;
-                    count_uses_rec(self.ssa, c, &mut use_counts);
+                    if (c.0 as usize) < use_counts.len() {
+                        use_counts[c.0 as usize] += 1;
+                        if !expanded[c.0 as usize]
+                            && !matches!(
+                                self.ssa.values[c.0 as usize].op,
+                                SsaOp::Load { .. }
+                                    | SsaOp::Call { .. }
+                                    | SsaOp::Phi { .. }
+                                    | SsaOp::Intrinsic(_)
+                            )
+                        {
+                            expanded[c.0 as usize] = true;
+                            expand_wl.push(c);
+                        }
+                    }
                 }
                 Terminator::Switch { val, .. } => {
                     let v = self.ssa.resolve(*val);
-                    use_counts[v.0 as usize] += 1;
-                    count_uses_rec(self.ssa, v, &mut use_counts);
+                    if (v.0 as usize) < use_counts.len() {
+                        use_counts[v.0 as usize] += 1;
+                        if !expanded[v.0 as usize]
+                            && !matches!(
+                                self.ssa.values[v.0 as usize].op,
+                                SsaOp::Load { .. }
+                                    | SsaOp::Call { .. }
+                                    | SsaOp::Phi { .. }
+                                    | SsaOp::Intrinsic(_)
+                            )
+                        {
+                            expanded[v.0 as usize] = true;
+                            expand_wl.push(v);
+                        }
+                    }
                 }
                 Terminator::Ret(Some(rv)) if self.ssa.has_return_value => {
                     let r = self.ssa.resolve(*rv);
-                    use_counts[r.0 as usize] += 1;
-                    count_uses_rec(self.ssa, r, &mut use_counts);
+                    if (r.0 as usize) < use_counts.len() {
+                        use_counts[r.0 as usize] += 1;
+                        if !expanded[r.0 as usize]
+                            && !matches!(
+                                self.ssa.values[r.0 as usize].op,
+                                SsaOp::Load { .. }
+                                    | SsaOp::Call { .. }
+                                    | SsaOp::Phi { .. }
+                                    | SsaOp::Intrinsic(_)
+                            )
+                        {
+                            expanded[r.0 as usize] = true;
+                            expand_wl.push(r);
+                        }
+                    }
                 }
                 _ => {}
             }
         }
+        drain_use_worklist(self.ssa, &mut expand_wl, &mut expanded, &mut use_counts);
 
+        let mut expr_depth = vec![0u16; self.ssa.values.len()];
         for &bb_id in &self.ssa.rpo {
             let bb = &self.ssa.blocks[bb_id.0 as usize];
             for &pid in &bb.phis {
@@ -195,15 +335,31 @@ impl<'a> StructCtx<'a> {
                     SsaOp::Intrinsic(_) => {}
                     SsaOp::Const(_, _)
                     | SsaOp::Param(_)
+                    | SsaOp::FpParam(_)
                     | SsaOp::GlobalAddr(_)
                     | SsaOp::StackAddr(_) => {}
                     _ => {
+                        let op_d =
+                            if matches!(self.ssa.values[sid.0 as usize].op, SsaOp::Load { .. }) {
+                                0
+                            } else {
+                                let child_d = direct_child_max_depth(
+                                    self.ssa,
+                                    sid,
+                                    &expr_depth,
+                                    &self.var_names,
+                                );
+                                child_d.saturating_add(1)
+                            };
                         let must_bind =
                             matches!(self.ssa.values[sid.0 as usize].op, SsaOp::Load { .. })
-                                || use_counts[sid.0 as usize] > 1;
+                                || use_counts[sid.0 as usize] > 1
+                                || op_d >= 9;
                         if must_bind {
                             self.var_names.insert(sid, format!("v{next_var}"));
                             next_var += 1;
+                        } else if let Some(slot) = expr_depth.get_mut(sid.0 as usize) {
+                            *slot = op_d;
                         }
                     }
                 }
@@ -239,14 +395,19 @@ impl<'a> StructCtx<'a> {
     }
 
     fn detect_natural_loops(&mut self) {
-        let reachable: FxHashSet<BlockId> = self.ssa.rpo.iter().copied().collect();
+        let mut in_rpo = vec![false; self.ssa.blocks.len()];
+        for &b in &self.ssa.rpo {
+            if (b.0 as usize) < in_rpo.len() {
+                in_rpo[b.0 as usize] = true;
+            }
+        }
         let mut back_edges_by_hdr: FxHashMap<BlockId, Vec<BlockId>> = FxHashMap::default();
         for bb in &self.ssa.blocks {
-            if !reachable.contains(&bb.id) {
+            if !in_rpo[bb.id.0 as usize] {
                 continue;
             }
             for &succ in &bb.succs {
-                if self.ssa.dominates(succ, bb.id) {
+                if self.fast_dominates(succ, bb.id) {
                     back_edges_by_hdr.entry(succ).or_default().push(bb.id);
                 }
             }
@@ -263,20 +424,23 @@ impl<'a> StructCtx<'a> {
             }
             while let Some(n) = wl.pop_front() {
                 for &p in &self.ssa.blocks[n.0 as usize].preds {
-                    if reachable.contains(&p) && nodes.insert(p) {
+                    if in_rpo[p.0 as usize] && nodes.insert(p) {
                         wl.push_back(p);
                     }
                 }
             }
-            let mut exits = Vec::new();
+            let mut exit = None;
             for &n in &nodes {
                 for &s in &self.ssa.blocks[n.0 as usize].succs {
-                    if !nodes.contains(&s) && !exits.contains(&s) {
-                        exits.push(s);
+                    if !nodes.contains(&s) {
+                        exit = Some(s);
+                        break;
                     }
                 }
+                if exit.is_some() {
+                    break;
+                }
             }
-            let exit = exits.into_iter().next();
             self.loops.insert(
                 hdr,
                 NaturalLoop {
@@ -349,11 +513,21 @@ impl<'a> StructCtx<'a> {
         }
 
         match &self.ssa.values[r.0 as usize].op {
-            SsaOp::Param(idx) => CExpr::Var(self.effective_var_name(&format!("arg{idx}"))),
+            SsaOp::Param(idx) => {
+                let c_idx = self.param_c_index(false, *idx);
+                CExpr::Var(self.effective_var_name(&format!("arg{c_idx}")))
+            }
+            SsaOp::FpParam(idx) => {
+                let c_idx = self.param_c_index(true, *idx);
+                CExpr::Var(self.effective_var_name(&format!("arg{c_idx}")))
+            }
             SsaOp::InitialSaved(reg) => CExpr::Var(format!("saved_r{reg}")),
             SsaOp::Undef => CExpr::IntLit(0),
             SsaOp::Const(v, w) => {
                 let ty = self.types.value_types.get(r.0 as usize);
+                if let Some(TypeLat::Float(fb)) = ty {
+                    return CExpr::FloatLit(format_c_float_bits(*v, *fb <= 32 || *w == Width::B32));
+                }
                 if *v > 0x1000
                     && !matches!(ty, Some(TypeLat::Ptr(_)))
                     && let Some(s) = is_likely_cstring(self.index, *v)
@@ -427,8 +601,8 @@ impl<'a> StructCtx<'a> {
                     CExpr::IntLit(0)
                 }
             }
-            SsaOp::UnaryOp { kind, val, .. } => match kind {
-                UnKind::Neg => CExpr::Unary {
+            SsaOp::UnaryOp { kind, val, width } => match kind {
+                UnKind::Neg | UnKind::FNeg => CExpr::Unary {
                     op: CUnOp::Neg,
                     inner: Box::new(self.val_expr(*val)),
                 },
@@ -437,10 +611,85 @@ impl<'a> StructCtx<'a> {
                     inner: Box::new(self.val_expr(*val)),
                 },
                 UnKind::Sext | UnKind::Zext | UnKind::Trunc => self.op_expr(*val, depth + 1),
+                UnKind::FAbs => CExpr::Call {
+                    func: if *width == Width::B32 {
+                        "__builtin_fabsf"
+                    } else {
+                        "__builtin_fabs"
+                    }
+                    .to_string(),
+                    args: vec![self.val_expr(*val)],
+                },
+                UnKind::IntToFloat => CExpr::Cast {
+                    c_type: if *width == Width::B32 {
+                        "float"
+                    } else {
+                        "double"
+                    }
+                    .to_string(),
+                    inner: Box::new(self.val_expr(*val)),
+                },
+                UnKind::UintToFloat => {
+                    let vr = self.ssa.resolve(*val);
+                    let uty = if self.ssa.values[vr.0 as usize].width == Width::B32 {
+                        "uint32_t"
+                    } else {
+                        "uint64_t"
+                    };
+                    CExpr::Cast {
+                        c_type: if *width == Width::B32 {
+                            "float"
+                        } else {
+                            "double"
+                        }
+                        .to_string(),
+                        inner: Box::new(CExpr::Cast {
+                            c_type: uty.to_string(),
+                            inner: Box::new(self.val_expr(vr)),
+                        }),
+                    }
+                }
+                UnKind::FloatToInt => CExpr::Cast {
+                    c_type: if *width == Width::B32 {
+                        "int32_t"
+                    } else {
+                        "int64_t"
+                    }
+                    .to_string(),
+                    inner: Box::new(self.val_expr(*val)),
+                },
+                UnKind::FloatToUint => CExpr::Cast {
+                    c_type: if *width == Width::B32 {
+                        "uint32_t"
+                    } else {
+                        "uint64_t"
+                    }
+                    .to_string(),
+                    inner: Box::new(self.val_expr(*val)),
+                },
+                UnKind::FloatCast => CExpr::Cast {
+                    c_type: if *width == Width::B32 {
+                        "float"
+                    } else {
+                        "double"
+                    }
+                    .to_string(),
+                    inner: Box::new(self.val_expr(*val)),
+                },
+                UnKind::Popcount => CExpr::Call {
+                    func: if *width == Width::B64 {
+                        "__builtin_popcountll"
+                    } else {
+                        "__builtin_popcount"
+                    }
+                    .to_string(),
+                    args: vec![self.val_expr(*val)],
+                },
             },
             SsaOp::BitSlice { val, lsb, width } => {
                 let inner_e = self.op_expr(*val, depth + 1);
-                if *lsb == 0 && matches!(width, Width::B32 | Width::B64) {
+                if *lsb == 0 && matches!(width, Width::B32 | Width::B64 | Width::B128 | Width::B256)
+                {
                     inner_e
                 } else if *lsb == 0 {
                     let mask = width.mask();
@@ -523,7 +772,16 @@ impl<'a> StructCtx<'a> {
                     }
                 }
             }
-            SsaOp::Load { addr, width } => self.mem_lvalue_expr(*addr, *width, true),
+            SsaOp::Load { addr, width } => {
+                let is_float = matches!(
+                    self.types.value_types.get(r.0 as usize),
+                    Some(TypeLat::Float(_))
+                );
+                if is_float && let Some(lit) = self.try_rodata_float_literal(*addr, *width) {
+                    return lit;
+                }
+                self.mem_lvalue_expr(*addr, *width, true, is_float)
+            }
             SsaOp::Call { target, args, .. } => {
                 let func = self.call_name(target);
                 let rendered_args = args.iter().map(|&a| self.val_expr(a)).collect();
@@ -645,10 +903,10 @@ impl<'a> StructCtx<'a> {
         }
 
         let op = match kind {
-            BinKind::Add => CBinOp::Add,
-            BinKind::Sub => CBinOp::Sub,
-            BinKind::Mul => CBinOp::Mul,
-            BinKind::UDiv | BinKind::SDiv => CBinOp::Div,
+            BinKind::Add | BinKind::FAdd => CBinOp::Add,
+            BinKind::Sub | BinKind::FSub => CBinOp::Sub,
+            BinKind::Mul | BinKind::FMul => CBinOp::Mul,
+            BinKind::UDiv | BinKind::SDiv | BinKind::FDiv => CBinOp::Div,
             BinKind::URem | BinKind::SRem => CBinOp::Mod,
             BinKind::And => CBinOp::BitAnd,
             BinKind::Or => CBinOp::BitOr,
@@ -656,10 +914,48 @@ impl<'a> StructCtx<'a> {
             BinKind::Shl => CBinOp::Shl,
             BinKind::Lshr | BinKind::Ashr => CBinOp::Shr,
         };
+        let is_ptr_lat = |id: ValueId| -> bool {
+            matches!(
+                self.types.value_types.get(id.0 as usize),
+                Some(TypeLat::Ptr(_) | TypeLat::CStr | TypeLat::FuncPtr)
+            )
+        };
+        let l_is_ptr = is_ptr_lat(lr);
+        let r_is_ptr = is_ptr_lat(rr);
+        let mut l_expr = self.val_expr(lr);
+        let mut r_expr = self.val_expr(rr);
+        if kind == BinKind::Add && l_is_ptr && r_is_ptr {
+            r_expr = CExpr::Cast {
+                c_type: "intptr_t".to_string(),
+                inner: Box::new(r_expr),
+            };
+        } else if !matches!(
+            kind,
+            BinKind::Add
+                | BinKind::Sub
+                | BinKind::FAdd
+                | BinKind::FSub
+                | BinKind::FMul
+                | BinKind::FDiv
+        ) || (kind == BinKind::Sub && !l_is_ptr && r_is_ptr)
+        {
+            if l_is_ptr {
+                l_expr = CExpr::Cast {
+                    c_type: "uintptr_t".to_string(),
+                    inner: Box::new(l_expr),
+                };
+            }
+            if r_is_ptr {
+                r_expr = CExpr::Cast {
+                    c_type: "uintptr_t".to_string(),
+                    inner: Box::new(r_expr),
+                };
+            }
+        }
         CExpr::Binary {
             op,
-            lhs: Box::new(self.val_expr(lr)),
-            rhs: Box::new(self.val_expr(rr)),
+            lhs: Box::new(l_expr),
+            rhs: Box::new(r_expr),
         }
     }
 
@@ -713,19 +1009,90 @@ impl<'a> StructCtx<'a> {
         }
     }
 
-    fn mem_lvalue_expr(&self, addr: ValueId, width: Width, is_read: bool) -> CExpr {
+    fn try_rodata_float_literal(&self, addr: ValueId, width: Width) -> Option<CExpr> {
+        if !matches!(width, Width::B32 | Width::B64) {
+            return None;
+        }
+        let ar = self.ssa.resolve(addr);
+        let (base, byte_off) = peel_const_offset_ro(self.ssa, ar);
+        let base_va = match self.ssa.values[base.0 as usize].op {
+            SsaOp::GlobalAddr(va) => va,
+            SsaOp::Const(va, _) if va > 0x1000 => va,
+            _ => return None,
+        };
+        let eff_va = base_va.checked_add_signed(byte_off)?;
+        let nbytes = width.bytes() as usize;
+        let in_rodata = self.index.sections.iter().any(|sec| {
+            sec.is_rodata
+                && eff_va >= sec.va
+                && eff_va.saturating_add(nbytes as u64)
+                    <= sec.va.saturating_add(sec.file_size as u64)
+        });
+        if !in_rodata {
+            return None;
+        }
+        let raw = self.index.read_bytes_at_va(eff_va, nbytes)?;
+        if raw.len() < nbytes {
+            return None;
+        }
+        let lit = if nbytes == 4 {
+            let bits = u32::from_le_bytes(raw[..4].try_into().ok()?);
+            format_c_float_bits(bits as u64, true)
+        } else {
+            let bits = u64::from_le_bytes(raw[..8].try_into().ok()?);
+            format_c_float_bits(bits, false)
+        };
+        Some(CExpr::FloatLit(lit))
+    }
+
+    fn mem_lvalue_expr(&self, addr: ValueId, width: Width, is_read: bool, is_float: bool) -> CExpr {
         let ar = self.ssa.resolve(addr);
         let (base, byte_off) = peel_const_offset_ro(self.ssa, ar);
 
-        // 1. Escaping stack buffer slot (`buf_0[idx]`).
+        let elem_ptr = match (is_float, width, is_read) {
+            (true, Width::B32, true) => "const float *",
+            (true, Width::B32, false) => "float *",
+            (true, _, true) => "const double *",
+            (true, _, false) => "double *",
+            (false, Width::B8, true) => "const uint8_t *",
+            (false, Width::B8, false) => "uint8_t *",
+            (false, Width::B16, true) => "const uint16_t *",
+            (false, Width::B16, false) => "uint16_t *",
+            (false, Width::B32, true) => "const int32_t *",
+            (false, Width::B32, false) => "int32_t *",
+            (false, Width::B64 | Width::B128 | Width::B256, true) => "const uint64_t *",
+            (false, Width::B64 | Width::B128 | Width::B256, false) => "uint64_t *",
+        };
+
+        // 1. Escaping stack buffer slot (`buf_0[idx]` for 32-bit int slots, typed deref otherwise).
         if let SsaOp::StackAddr(s_off) = self.ssa.values[base.0 as usize].op {
             let eff_off = s_off.wrapping_add(byte_off);
-            if let Some((arr_base, delta)) = self.is_in_escaping_array(eff_off)
-                && delta.is_multiple_of(4)
-            {
-                return CExpr::Index {
-                    base: Box::new(CExpr::Var(self.array_names[&arr_base].clone())),
-                    idx: Box::new(CExpr::IntLit((delta / 4) as i64)),
+            if let Some((arr_base, delta)) = self.is_in_escaping_array(eff_off) {
+                let arr_name = self.array_names[&arr_base].clone();
+                if !is_float && width == Width::B32 && delta.is_multiple_of(4) {
+                    return CExpr::Index {
+                        base: Box::new(CExpr::Var(arr_name)),
+                        idx: Box::new(CExpr::IntLit((delta / 4) as i64)),
+                    };
+                }
+                let ptr_inner = if delta == 0 {
+                    CExpr::Var(arr_name)
+                } else {
+                    CExpr::Binary {
+                        op: CBinOp::Add,
+                        lhs: Box::new(CExpr::Cast {
+                            c_type: "uint8_t *".to_string(),
+                            inner: Box::new(CExpr::Var(arr_name)),
+                        }),
+                        rhs: Box::new(CExpr::IntLit(delta as i64)),
+                    }
+                };
+                return CExpr::Unary {
+                    op: CUnOp::Deref,
+                    inner: Box::new(CExpr::Cast {
+                        c_type: elem_ptr.to_string(),
+                        inner: Box::new(ptr_inner),
+                    }),
                 };
             }
             if let Some(lname) = self.unpromoted_stack_names.get(&eff_off)
@@ -758,6 +1125,7 @@ impl<'a> StructCtx<'a> {
             let rr = self.ssa.resolve(rhs);
             for (ptr_c, idx_c) in [(lr, rr), (rr, lr)] {
                 if let Some(elem_bytes) = self.types.pointee_byte_size(self.ssa, ptr_c)
+                    && elem_bytes == width.bytes() as u64
                     && let Some((idx_v, scale)) = extract_scaled_index(self.ssa, idx_c)
                     && scale == elem_bytes
                     && byte_off % (elem_bytes as i64) == 0
@@ -788,6 +1156,7 @@ impl<'a> StructCtx<'a> {
 
         // 4. Direct typed pointer offset `p[k]` or `*p`.
         if let Some(elem_bytes) = self.types.pointee_byte_size(self.ssa, base)
+            && elem_bytes == width.bytes() as u64
             && byte_off % (elem_bytes as i64) == 0
         {
             let idx = byte_off / (elem_bytes as i64);
@@ -803,16 +1172,6 @@ impl<'a> StructCtx<'a> {
             };
         }
 
-        let elem_ptr = match (width, is_read) {
-            (Width::B8, true) => "const uint8_t *",
-            (Width::B8, false) => "uint8_t *",
-            (Width::B16, true) => "const uint16_t *",
-            (Width::B16, false) => "uint16_t *",
-            (Width::B32, true) => "const int32_t *",
-            (Width::B32, false) => "int32_t *",
-            (Width::B64 | Width::B128 | Width::B256, true) => "const uint64_t *",
-            (Width::B64 | Width::B128 | Width::B256, false) => "uint64_t *",
-        };
         let is_typed_scalar_ptr = matches!(
             self.types.value_types.get(ar.0 as usize),
             Some(TypeLat::Ptr(_))
@@ -842,7 +1201,12 @@ impl<'a> StructCtx<'a> {
             let rva = Some(self.ssa.values[sid.0 as usize].addr);
             match &self.ssa.values[sid.0 as usize].op {
                 SsaOp::Store { addr, val, width } => {
-                    let lhs = self.mem_lvalue_expr(*addr, *width, false);
+                    let vr = self.ssa.resolve(*val);
+                    let is_float = matches!(
+                        self.types.value_types.get(vr.0 as usize),
+                        Some(TypeLat::Float(_))
+                    );
+                    let lhs = self.mem_lvalue_expr(*addr, *width, false, is_float);
                     let rhs = self.val_expr(*val);
                     out.push(CStmt::Assign { lhs, rhs, rva });
                 }
@@ -884,6 +1248,23 @@ impl<'a> StructCtx<'a> {
 
     fn phi_moves_for_edge(&self, from_bb: BlockId, to_bb: BlockId) -> Vec<(String, CExpr, String)> {
         let mut moves = Vec::new();
+        if let Some(edge_map) = self.phi_edge_cache.get(&to_bb) {
+            let Some(pairs) = edge_map.get(&from_bb) else {
+                return moves;
+            };
+            for &(pid, val) in pairs {
+                let Some(canon) = self.phi_names.get(&pid) else {
+                    continue;
+                };
+                let eff_name = self.effective_var_name(canon);
+                let eff_ty = self.effective_var_type(canon, &self.types.c_type_str(pid));
+                let rhs = self.val_expr(val);
+                if !matches!(&rhs, CExpr::Var(s) if s == &eff_name) {
+                    moves.push((eff_name, rhs, eff_ty));
+                }
+            }
+            return moves;
+        }
         for &pid in &self.ssa.blocks[to_bb.0 as usize].phis {
             let Some(canon) = self.phi_names.get(&pid) else {
                 continue;
@@ -942,6 +1323,7 @@ impl<'a> StructCtx<'a> {
         from_bb: BlockId,
         target_bb: BlockId,
         stop: Option<BlockId>,
+        loop_ctx: Option<LoopCtx>,
     ) -> Option<Vec<CStmt>> {
         let b = &self.ssa.blocks[target_bb.0 as usize];
         if self.loops.contains_key(&target_bb) || b.stmts.len() > 4 {
@@ -998,6 +1380,12 @@ impl<'a> StructCtx<'a> {
                 // Falls directly out to `stop`; include any phi copies to `stop`.
                 self.emit_phi_copies_into(target_bb, next, &mut dup_stmts);
             }
+            Terminator::Jump(next)
+                if loop_ctx.is_some_and(|l| next == l.header && !l.inside_switch) =>
+            {
+                self.emit_phi_copies_into(target_bb, next, &mut dup_stmts);
+                dup_stmts.push(CStmt::Continue { rva: bb_va });
+            }
             _ => return None,
         }
 
@@ -1029,12 +1417,21 @@ impl<'a> StructCtx<'a> {
         loop_ctx: Option<LoopCtx>,
         out: &mut Vec<CStmt>,
     ) {
+        const MAX_STRUCT_DEPTH: usize = 48;
+        self.struct_depth += 1;
         let mut cur = Some(start);
         while let Some(bb) = cur {
             if Some(bb) == stop {
                 break;
             }
             let bb_va = Some(self.ssa.blocks[bb.0 as usize].start_va);
+            if self.struct_depth > MAX_STRUCT_DEPTH && !self.emitted_blocks.contains(&bb) {
+                out.push(CStmt::Goto {
+                    label: format!("L_bb_{}", bb.0),
+                    rva: bb_va,
+                });
+                break;
+            }
             if let Some(lctx) = loop_ctx {
                 if Some(bb) == lctx.exit && !lctx.inside_switch {
                     out.push(CStmt::Break { rva: bb_va });
@@ -1112,7 +1509,7 @@ impl<'a> StructCtx<'a> {
                     }
                     if self.emitted_blocks.contains(&next)
                         && Some(next) != stop
-                        && let Some(dup) = self.try_duplicate_tail(bb, next, stop)
+                        && let Some(dup) = self.try_duplicate_tail(bb, next, stop, loop_ctx)
                     {
                         out.extend(dup);
                         cur = None;
@@ -1141,6 +1538,7 @@ impl<'a> StructCtx<'a> {
                 }
             }
         }
+        self.struct_depth -= 1;
     }
 
     fn emit_natural_loop(
@@ -1347,6 +1745,7 @@ impl<'a> StructCtx<'a> {
                                 self.ssa.values[rv.0 as usize].op,
                                 SsaOp::Const(_, _)
                                     | SsaOp::Param(_)
+                                    | SsaOp::FpParam(_)
                                     | SsaOp::GlobalAddr(_)
                                     | SsaOp::StackAddr(_)
                             )
@@ -1370,6 +1769,7 @@ impl<'a> StructCtx<'a> {
                                     self.ssa.values[iv.0 as usize].op,
                                     SsaOp::Const(_, _)
                                         | SsaOp::Param(_)
+                                        | SsaOp::FpParam(_)
                                         | SsaOp::GlobalAddr(_)
                                         | SsaOp::StackAddr(_)
                                         | SsaOp::Phi { .. }
@@ -1649,10 +2049,10 @@ impl<'a> StructCtx<'a> {
     }
 
     fn try_extract_cmp_switch_tree(&self, root_bb: BlockId) -> Option<CmpSwitchTree> {
-        let extract_eq = |cond: ValueId| -> Option<(ValueId, i64, bool)> {
+        let extract_cmp = |cond: ValueId| -> Option<(ValueId, CmpPred, i64)> {
             let r = self.ssa.resolve(cond);
             if let SsaOp::Cmp {
-                pred: pred @ (CmpPred::Eq | CmpPred::Ne),
+                pred,
                 lhs,
                 rhs,
                 width,
@@ -1660,11 +2060,39 @@ impl<'a> StructCtx<'a> {
             {
                 let rl = self.ssa.resolve(lhs);
                 let rr = self.ssa.resolve(rhs);
+                if matches!(
+                    self.types.value_types.get(rl.0 as usize),
+                    Some(TypeLat::Float(_))
+                ) || matches!(
+                    self.types.value_types.get(rr.0 as usize),
+                    Some(TypeLat::Float(_))
+                ) {
+                    return None;
+                }
                 if let SsaOp::Const(c, _) = self.ssa.values[rr.0 as usize].op {
                     return Some((
                         peel_scrutinee_root(self.ssa, rl),
+                        pred,
                         sign_ext_i64(c, width.bits()),
-                        pred == CmpPred::Eq,
+                    ));
+                }
+                if let SsaOp::Const(c, _) = self.ssa.values[rl.0 as usize].op {
+                    let flipped = match pred {
+                        CmpPred::Eq => CmpPred::Eq,
+                        CmpPred::Ne => CmpPred::Ne,
+                        CmpPred::Slt => CmpPred::Sgt,
+                        CmpPred::Sle => CmpPred::Sge,
+                        CmpPred::Sgt => CmpPred::Slt,
+                        CmpPred::Sge => CmpPred::Sle,
+                        CmpPred::Ult => CmpPred::Ugt,
+                        CmpPred::Ule => CmpPred::Uge,
+                        CmpPred::Ugt => CmpPred::Ult,
+                        CmpPred::Uge => CmpPred::Ule,
+                    };
+                    return Some((
+                        peel_scrutinee_root(self.ssa, rr),
+                        flipped,
+                        sign_ext_i64(c, width.bits()),
                     ));
                 }
             }
@@ -1674,15 +2102,43 @@ impl<'a> StructCtx<'a> {
         let Terminator::Branch { cond, .. } = self.ssa.blocks[root_bb.0 as usize].term else {
             return None;
         };
-        let (var_root, _, _) = extract_eq(cond)?;
-        let mut cases = Vec::new();
+        let (var_root, _, _) = extract_cmp(cond)?;
+        let max_lo = |a: Option<i64>, b: Option<i64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            _ => a.or(b),
+        };
+        let min_hi = |a: Option<i64>, b: Option<i64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            _ => a.or(b),
+        };
+
+        let mut case_map: BTreeMap<i64, BlockId> = BTreeMap::new();
         let mut interior = Vec::new();
-        let mut defaults = Vec::new();
-        let mut wl = vec![root_bb];
+        let mut defaults: FxHashSet<BlockId> = FxHashSet::default();
+        let mut wl: Vec<(BlockId, Option<i64>, Option<i64>)> = vec![(root_bb, None, None)];
         let mut seen = FxHashSet::default();
 
-        while let Some(b) = wl.pop() {
-            if !seen.insert(b) || seen.len() > 24 {
+        while let Some((b, lo, hi)) = wl.pop() {
+            if let (Some(l), Some(h)) = (lo, hi) {
+                if l > h {
+                    continue;
+                }
+                if l == h && b != root_bb {
+                    if let Some(&prev) = case_map.get(&l) {
+                        if prev != b {
+                            // Unreachable path: this singleton case value was already dispatched earlier.
+                            continue;
+                        }
+                    } else {
+                        case_map.insert(l, b);
+                    }
+                    continue;
+                }
+            }
+            if defaults.contains(&b) {
+                continue;
+            }
+            if !seen.insert(b) || seen.len() > 96 {
                 return None;
             }
             let blk = &self.ssa.blocks[b.0 as usize];
@@ -1692,7 +2148,7 @@ impl<'a> StructCtx<'a> {
                     || blk.preds.len() != 1
                     || self.loops.contains_key(&b)
                 {
-                    defaults.push(b);
+                    defaults.insert(b);
                     continue;
                 }
                 let has_side = blk.stmts.iter().any(|&sid| {
@@ -1702,35 +2158,129 @@ impl<'a> StructCtx<'a> {
                     ) || self.var_names.contains_key(&sid)
                 });
                 if has_side {
-                    defaults.push(b);
+                    defaults.insert(b);
                     continue;
                 }
             }
             if let Terminator::Branch { cond, t_bb, f_bb } = blk.term
-                && let Some((v, kval, is_eq)) = extract_eq(cond)
+                && let Some((v, pred, kval)) = extract_cmp(cond)
                 && v == var_root
             {
                 if b != root_bb {
                     interior.push(b);
                 }
-                let (match_bb, fall_bb) = if is_eq { (t_bb, f_bb) } else { (f_bb, t_bb) };
-                cases.push((kval, match_bb));
-                wl.push(fall_bb);
+                match pred {
+                    CmpPred::Eq | CmpPred::Ne => {
+                        let (match_bb, fall_bb) = if pred == CmpPred::Eq {
+                            (t_bb, f_bb)
+                        } else {
+                            (f_bb, t_bb)
+                        };
+                        if let Some(&prev) = case_map.get(&kval)
+                            && prev != match_bb
+                        {
+                            return None;
+                        }
+                        case_map.insert(kval, match_bb);
+                        let next_lo = if lo == Some(kval) {
+                            kval.checked_add(1)
+                        } else {
+                            lo
+                        };
+                        let next_hi = if hi == Some(kval) {
+                            kval.checked_sub(1)
+                        } else {
+                            hi
+                        };
+                        wl.push((fall_bb, next_lo, next_hi));
+                    }
+                    CmpPred::Slt | CmpPred::Sle | CmpPred::Sgt | CmpPred::Sge => {
+                        let ((t_lo, t_hi), (f_lo, f_hi)) = match pred {
+                            CmpPred::Slt => (
+                                (lo, min_hi(hi, kval.checked_sub(1))),
+                                (max_lo(lo, Some(kval)), hi),
+                            ),
+                            CmpPred::Sle => (
+                                (lo, min_hi(hi, Some(kval))),
+                                (max_lo(lo, kval.checked_add(1)), hi),
+                            ),
+                            CmpPred::Sgt => (
+                                (max_lo(lo, kval.checked_add(1)), hi),
+                                (lo, min_hi(hi, Some(kval))),
+                            ),
+                            CmpPred::Sge => (
+                                (max_lo(lo, Some(kval)), hi),
+                                (lo, min_hi(hi, kval.checked_sub(1))),
+                            ),
+                            _ => unreachable!(),
+                        };
+                        wl.push((t_bb, t_lo, t_hi));
+                        wl.push((f_bb, f_lo, f_hi));
+                    }
+                    CmpPred::Ult | CmpPred::Ule | CmpPred::Ugt | CmpPred::Uge => {
+                        if kval < 0 {
+                            return None;
+                        }
+                        if lo.is_some_and(|l| l >= 0) {
+                            let ((t_lo, t_hi), (f_lo, f_hi)) = match pred {
+                                CmpPred::Ult => (
+                                    (lo, min_hi(hi, kval.checked_sub(1))),
+                                    (max_lo(lo, Some(kval)), hi),
+                                ),
+                                CmpPred::Ule => (
+                                    (lo, min_hi(hi, Some(kval))),
+                                    (max_lo(lo, kval.checked_add(1)), hi),
+                                ),
+                                CmpPred::Ugt => (
+                                    (max_lo(lo, kval.checked_add(1)), hi),
+                                    (lo, min_hi(hi, Some(kval))),
+                                ),
+                                CmpPred::Uge => (
+                                    (max_lo(lo, Some(kval)), hi),
+                                    (lo, min_hi(hi, kval.checked_sub(1))),
+                                ),
+                                _ => unreachable!(),
+                            };
+                            wl.push((t_bb, t_lo, t_hi));
+                            wl.push((f_bb, f_lo, f_hi));
+                        } else {
+                            // Unsigned range guard from unbounded `lo`: `[0, k]` vs outside.
+                            match pred {
+                                CmpPred::Ugt => {
+                                    defaults.insert(t_bb);
+                                    wl.push((f_bb, Some(0), Some(kval)));
+                                }
+                                CmpPred::Ule => {
+                                    wl.push((t_bb, Some(0), Some(kval)));
+                                    defaults.insert(f_bb);
+                                }
+                                CmpPred::Ult if kval > 0 => {
+                                    wl.push((t_bb, Some(0), Some(kval - 1)));
+                                    defaults.insert(f_bb);
+                                }
+                                CmpPred::Uge if kval > 0 => {
+                                    defaults.insert(t_bb);
+                                    wl.push((f_bb, Some(0), Some(kval - 1)));
+                                }
+                                _ => return None,
+                            }
+                        }
+                    }
+                }
+            } else if b != root_bb
+                && let Terminator::Jump(next) = blk.term
+            {
+                interior.push(b);
+                wl.push((next, lo, hi));
             } else {
-                defaults.push(b);
+                defaults.insert(b);
             }
         }
 
-        if cases.len() < 3 || defaults.len() != 1 {
+        if case_map.len() < 3 || defaults.len() > 1 {
             return None;
         }
-        let mut unique_vals = FxHashSet::default();
-        for &(k, _) in &cases {
-            if !unique_vals.insert(k) {
-                return None;
-            }
-        }
-        cases.sort_by_key(|x| x.0);
+        let cases: Vec<(i64, BlockId)> = case_map.into_iter().collect();
         Some((
             self.val_expr(var_root),
             cases,
@@ -1834,7 +2384,7 @@ impl<'a> StructCtx<'a> {
     ) {
         let t_va = Some(self.ssa.blocks[target.0 as usize].start_va);
         if self.emitted_blocks.contains(&target) {
-            if let Some(dup) = self.try_duplicate_tail(sw_bb, target, effective_stop) {
+            if let Some(dup) = self.try_duplicate_tail(sw_bb, target, effective_stop, sw_loop_ctx) {
                 body.extend(dup);
             } else {
                 self.emit_phi_copies_into(sw_bb, target, body);
@@ -1956,6 +2506,13 @@ impl<'a> StructCtx<'a> {
         None
     }
 
+    fn is_quick_exit_block(&self, bb: BlockId) -> bool {
+        let blk = &self.ssa.blocks[bb.0 as usize];
+        self.emitted_blocks.contains(&bb)
+            || matches!(blk.term, Terminator::Trap | Terminator::Ret(_))
+            || matches!(blk.term, Terminator::Jump(next) if self.emitted_blocks.contains(&next))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_structured_if(
         &mut self,
@@ -1973,7 +2530,7 @@ impl<'a> StructCtx<'a> {
         // P2: Eager return duplication with Phi substitution when a target is trivial exit!
         if self.is_trivial_return_target(t_bb)
             && !self.is_trivial_return_target(f_bb)
-            && let Some(ret_body) = self.try_duplicate_tail(edge_src, t_bb, stop)
+            && let Some(ret_body) = self.try_duplicate_tail(edge_src, t_bb, stop, loop_ctx)
         {
             out.push(CStmt::If {
                 cond: cond_expr,
@@ -1986,7 +2543,7 @@ impl<'a> StructCtx<'a> {
         }
         if self.is_trivial_return_target(f_bb)
             && !self.is_trivial_return_target(t_bb)
-            && let Some(ret_body) = self.try_duplicate_tail(edge_src, f_bb, stop)
+            && let Some(ret_body) = self.try_duplicate_tail(edge_src, f_bb, stop, loop_ctx)
         {
             out.push(CStmt::If {
                 cond: cond_expr.negate(),
@@ -2067,26 +2624,56 @@ impl<'a> StructCtx<'a> {
             let mut then_body = Vec::new();
             self.emit_phi_copies_into(edge_src, f_bb, &mut then_body);
             self.structurize_from(f_bb, merge, loop_ctx, &mut then_body);
+            let then_exits = matches!(
+                then_body.last(),
+                Some(
+                    CStmt::Return { .. }
+                        | CStmt::Break { .. }
+                        | CStmt::Continue { .. }
+                        | CStmt::Goto { .. }
+                )
+            );
+            let mut else_body = Vec::new();
+            if !then_exits {
+                self.emit_phi_copies_into(edge_src, t_bb, &mut else_body);
+            }
             out.push(CStmt::If {
                 cond: cond_expr.negate(),
                 then_body,
-                else_body: Vec::new(),
+                else_body,
                 rva: bb_va,
             });
-            self.emit_phi_copies_into(edge_src, t_bb, out);
+            if then_exits {
+                self.emit_phi_copies_into(edge_src, t_bb, out);
+            }
             return Some(t_bb);
         }
         if merge == Some(f_bb) {
             let mut then_body = Vec::new();
             self.emit_phi_copies_into(edge_src, t_bb, &mut then_body);
             self.structurize_from(t_bb, merge, loop_ctx, &mut then_body);
+            let then_exits = matches!(
+                then_body.last(),
+                Some(
+                    CStmt::Return { .. }
+                        | CStmt::Break { .. }
+                        | CStmt::Continue { .. }
+                        | CStmt::Goto { .. }
+                )
+            );
+            let mut else_body = Vec::new();
+            if !then_exits {
+                self.emit_phi_copies_into(edge_src, f_bb, &mut else_body);
+            }
             out.push(CStmt::If {
                 cond: cond_expr,
                 then_body,
-                else_body: Vec::new(),
+                else_body,
                 rva: bb_va,
             });
-            self.emit_phi_copies_into(edge_src, f_bb, out);
+            if then_exits {
+                self.emit_phi_copies_into(edge_src, f_bb, out);
+            }
             return Some(f_bb);
         }
 
@@ -2102,7 +2689,7 @@ impl<'a> StructCtx<'a> {
                 SailrChoice::FalseEdge => (false, f_bb, t_bb),
             };
             let dup_opt = if self.emitted_blocks.contains(&virt_bb) {
-                self.try_duplicate_tail(edge_src, virt_bb, stop)
+                self.try_duplicate_tail(edge_src, virt_bb, stop, loop_ctx)
             } else {
                 None
             };
@@ -2138,20 +2725,105 @@ impl<'a> StructCtx<'a> {
         }
 
         let effective_stop = merge.or(stop);
+        if merge.is_none() && !t_emitted && !f_emitted {
+            if Some(t_bb) != stop
+                && self.ssa.blocks[t_bb.0 as usize].preds.len() >= 2
+                && self.ssa.blocks[t_bb.0 as usize].phis.is_empty()
+                && !self.loops.contains_key(&t_bb)
+                && loop_ctx.is_none_or(|l| Some(t_bb) != l.exit && t_bb != l.header)
+                && can_reach_within(self.ssa, f_bb, t_bb, stop)
+            {
+                let mut then_body = Vec::new();
+                self.emit_phi_copies_into(edge_src, f_bb, &mut then_body);
+                self.structurize_from(f_bb, Some(t_bb), loop_ctx, &mut then_body);
+                out.push(CStmt::If {
+                    cond: cond_expr.negate(),
+                    then_body,
+                    else_body: Vec::new(),
+                    rva: bb_va,
+                });
+                self.emit_phi_copies_into(edge_src, t_bb, out);
+                return Some(t_bb);
+            }
+            if Some(f_bb) != stop
+                && self.ssa.blocks[f_bb.0 as usize].preds.len() >= 2
+                && self.ssa.blocks[f_bb.0 as usize].phis.is_empty()
+                && !self.loops.contains_key(&f_bb)
+                && loop_ctx.is_none_or(|l| Some(f_bb) != l.exit && f_bb != l.header)
+                && can_reach_within(self.ssa, t_bb, f_bb, stop)
+            {
+                let mut then_body = Vec::new();
+                self.emit_phi_copies_into(edge_src, t_bb, &mut then_body);
+                self.structurize_from(t_bb, Some(f_bb), loop_ctx, &mut then_body);
+                out.push(CStmt::If {
+                    cond: cond_expr,
+                    then_body,
+                    else_body: Vec::new(),
+                    rva: bb_va,
+                });
+                self.emit_phi_copies_into(edge_src, f_bb, out);
+                return Some(f_bb);
+            }
+        }
+
+        let (cond_expr, t_bb, f_bb) =
+            if self.is_quick_exit_block(f_bb) && !self.is_quick_exit_block(t_bb) {
+                (cond_expr.negate(), f_bb, t_bb)
+            } else {
+                (cond_expr, t_bb, f_bb)
+            };
+
         let mut then_body = Vec::new();
         self.emit_phi_copies_into(edge_src, t_bb, &mut then_body);
         self.structurize_from(t_bb, effective_stop, loop_ctx, &mut then_body);
+
+        if stmt_list_always_exits(&then_body) {
+            out.push(CStmt::If {
+                cond: cond_expr,
+                then_body,
+                else_body: Vec::new(),
+                rva: bb_va,
+            });
+            self.emit_phi_copies_into(edge_src, f_bb, out);
+            return if Some(f_bb) == effective_stop {
+                effective_stop.filter(|&m| Some(m) != stop)
+            } else {
+                Some(f_bb)
+            };
+        }
 
         let mut else_body = Vec::new();
         self.emit_phi_copies_into(edge_src, f_bb, &mut else_body);
         self.structurize_from(f_bb, effective_stop, loop_ctx, &mut else_body);
 
-        out.push(CStmt::If {
-            cond: cond_expr,
-            then_body,
-            else_body,
-            rva: bb_va,
-        });
+        let flatten_else_guard = !stmt_list_always_exits(&then_body)
+            && stmt_list_always_exits(&else_body)
+            && (then_body.len() > 4
+                || then_body.iter().any(|s| {
+                    matches!(
+                        s,
+                        CStmt::If { .. }
+                            | CStmt::While { .. }
+                            | CStmt::DoWhile { .. }
+                            | CStmt::Switch { .. }
+                    )
+                }));
+        if flatten_else_guard {
+            out.push(CStmt::If {
+                cond: cond_expr.negate(),
+                then_body: else_body,
+                else_body: Vec::new(),
+                rva: bb_va,
+            });
+            out.extend(then_body);
+        } else {
+            out.push(CStmt::If {
+                cond: cond_expr,
+                then_body,
+                else_body,
+                rva: bb_va,
+            });
+        }
 
         effective_stop.filter(|&m| Some(m) != stop)
     }
@@ -2161,18 +2833,32 @@ impl<'a> StructCtx<'a> {
         self.structurize_from(BlockId(0), None, None, &mut body_stmts);
 
         // Safety invariant: any forward `goto L_bb_<id>` referencing an unemitted block must still emit its block.
+        let mut batch_refs = FxHashSet::default();
+        let mut pending_blocks = BTreeSet::<u32>::new();
+        let mut scan_from = 0usize;
         loop {
-            let mut refs = FxHashSet::default();
-            collect_referenced_labels(&body_stmts, &mut refs);
-            let missing: Option<u32> = refs
-                .iter()
-                .filter_map(|lbl| lbl.strip_prefix("L_bb_")?.parse::<u32>().ok())
-                .filter(|&id| {
-                    (id as usize) < self.ssa.blocks.len()
+            if scan_from < body_stmts.len() {
+                batch_refs.clear();
+                collect_referenced_labels(&body_stmts[scan_from..], &mut batch_refs);
+                scan_from = body_stmts.len();
+                for lbl in &batch_refs {
+                    if let Some(id_str) = lbl.strip_prefix("L_bb_")
+                        && let Ok(id) = id_str.parse::<u32>()
+                        && (id as usize) < self.ssa.blocks.len()
                         && !self.emitted_blocks.contains(&BlockId(id))
-                })
-                .min();
-            let Some(miss_id) = missing else {
+                    {
+                        pending_blocks.insert(id);
+                    }
+                }
+            }
+            let mut next_miss = None;
+            while let Some(id) = pending_blocks.pop_first() {
+                if !self.emitted_blocks.contains(&BlockId(id)) {
+                    next_miss = Some(id);
+                    break;
+                }
+            }
+            let Some(miss_id) = next_miss else {
                 break;
             };
             self.structurize_from(BlockId(miss_id), None, None, &mut body_stmts);
@@ -2189,12 +2875,68 @@ impl<'a> StructCtx<'a> {
         for name in self.array_names.values() {
             known_var_types.insert(name.clone(), "int32_t *".to_string());
         }
+        for name in self.unpromoted_stack_names.values() {
+            known_var_types.insert(name.clone(), "uint64_t".to_string());
+        }
         for (&vid, canon) in self.phi_names.iter().chain(self.var_names.iter()) {
             let eff_name = self.effective_var_name(canon);
             let def_ty = self.types.c_type_str(vid);
             let eff_ty = self.effective_var_type(canon, &def_ty);
             known_var_types.insert(eff_name, eff_ty);
         }
+
+        let mut struct_field_types: FxHashMap<(String, String), String> = FxHashMap::default();
+        for sdef in &self.types.structs {
+            let sty = format!("struct {} *", sdef.name);
+            for field in &sdef.fields {
+                struct_field_types.insert((sty.clone(), field.name.clone()), field.c_type.clone());
+            }
+        }
+        let mut call_ret_types: FxHashMap<String, String> = FxHashMap::default();
+        for (name, ret) in [
+            ("malloc", "void *"),
+            ("calloc", "void *"),
+            ("realloc", "void *"),
+            ("memcpy", "void *"),
+            ("memset", "void *"),
+            ("strlen", "uint64_t"),
+            ("strcmp", "int32_t"),
+            ("puts", "int32_t"),
+            ("printf", "int32_t"),
+            ("__builtin_fabsf", "float"),
+            ("__builtin_fabs", "double"),
+            ("__builtin_popcount", "uint32_t"),
+            ("__builtin_popcountll", "uint64_t"),
+        ] {
+            call_ret_types.insert(name.to_string(), ret.to_string());
+        }
+        for vd in &self.ssa.values {
+            if let SsaOp::Call {
+                target, ret_width, ..
+            } = &vd.op
+            {
+                let cname = self.call_name(target);
+                let rty = if ret_width.is_none()
+                    || matches!(
+                        self.types.value_types.get(vd.id.0 as usize),
+                        Some(TypeLat::Void)
+                    ) {
+                    "void".to_string()
+                } else {
+                    self.types.c_type_str(vd.id)
+                };
+                call_ret_types.entry(cname).or_insert(rty);
+            }
+        }
+
+        let ret_str = type_lat_to_c(&self.types.ret_type, &self.types.structs);
+        sanitize_c_stmts_types(
+            &mut body_stmts,
+            &known_var_types,
+            &struct_field_types,
+            &call_ret_types,
+            &ret_str,
+        );
 
         enforce_complexity_budgets_with_types(
             &mut body_stmts,
@@ -2235,7 +2977,6 @@ impl<'a> StructCtx<'a> {
         } else {
             params.join(", ")
         };
-        let ret_str = type_lat_to_c(&self.types.ret_type, &self.types.structs);
         let signature = format!("{ret_str} {fn_name}({param_sig})");
 
         let mut out_lines: Vec<DecompiledLine> = Vec::new();
@@ -2396,6 +3137,455 @@ impl<'a> StructCtx<'a> {
     }
 }
 
+fn format_c_float_bits(bits: u64, is_f32: bool) -> String {
+    if is_f32 {
+        let f = f32::from_bits(bits as u32);
+        if f.is_nan() {
+            "((float)(0.0f / 0.0f))".to_string()
+        } else if f.is_infinite() {
+            if f.is_sign_positive() {
+                "((float)(1.0f / 0.0f))".to_string()
+            } else {
+                "((float)(-1.0f / 0.0f))".to_string()
+            }
+        } else if f == 0.0 {
+            if f.is_sign_negative() {
+                "-0.0f".to_string()
+            } else {
+                "0.0f".to_string()
+            }
+        } else {
+            let s = format!("{f}");
+            if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                format!("{s}.0f")
+            } else {
+                format!("{s}f")
+            }
+        }
+    } else {
+        let d = f64::from_bits(bits);
+        if d.is_nan() {
+            "(0.0 / 0.0)".to_string()
+        } else if d.is_infinite() {
+            if d.is_sign_positive() {
+                "(1.0 / 0.0)".to_string()
+            } else {
+                "(-1.0 / 0.0)".to_string()
+            }
+        } else if d == 0.0 {
+            if d.is_sign_negative() {
+                "-0.0".to_string()
+            } else {
+                "0.0".to_string()
+            }
+        } else {
+            let s = format!("{d}");
+            if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                format!("{s}.0")
+            } else {
+                s
+            }
+        }
+    }
+}
+
+fn is_ptr_c_type(ty: &str) -> bool {
+    ty.trim_end().ends_with('*')
+}
+
+fn is_void_ptr_c_type(ty: &str) -> bool {
+    matches!(ty.trim(), "void *" | "const void *")
+}
+
+fn is_float_c_type(ty: &str) -> bool {
+    matches!(ty.trim(), "float" | "double")
+}
+
+fn deref_c_type(ty: &str) -> String {
+    let trimmed = ty.trim();
+    if let Some(base) = trimmed.strip_suffix('*') {
+        let b = base.trim();
+        let b = b.strip_prefix("const ").unwrap_or(b).trim();
+        if b.is_empty() || b == "void" {
+            "uint8_t".to_string()
+        } else {
+            b.to_string()
+        }
+    } else {
+        "int64_t".to_string()
+    }
+}
+
+fn infer_c_expr_type(
+    expr: &CExpr,
+    var_types: &FxHashMap<String, String>,
+    struct_fields: &FxHashMap<(String, String), String>,
+    call_rets: &FxHashMap<String, String>,
+) -> String {
+    match expr {
+        CExpr::Var(name) => var_types
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| "int64_t".to_string()),
+        CExpr::IntLit(_) => "int64_t".to_string(),
+        CExpr::UintLit(_) => "uint64_t".to_string(),
+        CExpr::FloatLit(s) => {
+            if s.ends_with('f') || s.contains("0.0f") {
+                "float".to_string()
+            } else {
+                "double".to_string()
+            }
+        }
+        CExpr::StrLit(_) => "const char *".to_string(),
+        CExpr::Cast { c_type, .. } => c_type.clone(),
+        CExpr::Call { func, .. } => call_rets
+            .get(func)
+            .cloned()
+            .unwrap_or_else(|| "int64_t".to_string()),
+        CExpr::Index { base, .. } => deref_c_type(&infer_c_expr_type(
+            base,
+            var_types,
+            struct_fields,
+            call_rets,
+        )),
+        CExpr::Member { ptr, field } => {
+            let pty = infer_c_expr_type(ptr, var_types, struct_fields, call_rets);
+            struct_fields
+                .get(&(pty, field.clone()))
+                .cloned()
+                .unwrap_or_else(|| "int64_t".to_string())
+        }
+        CExpr::Unary {
+            op: CUnOp::Deref,
+            inner,
+        } => deref_c_type(&infer_c_expr_type(
+            inner,
+            var_types,
+            struct_fields,
+            call_rets,
+        )),
+        CExpr::Unary {
+            op: CUnOp::AddrOf,
+            inner,
+        } => {
+            let it = infer_c_expr_type(inner, var_types, struct_fields, call_rets);
+            format!("{} *", it.trim_end())
+        }
+        CExpr::Unary {
+            op: CUnOp::Neg,
+            inner,
+        } => infer_c_expr_type(inner, var_types, struct_fields, call_rets),
+        CExpr::Unary { .. } => "int32_t".to_string(),
+        CExpr::Binary { op, lhs, rhs } => {
+            let lt = infer_c_expr_type(lhs, var_types, struct_fields, call_rets);
+            let rt = infer_c_expr_type(rhs, var_types, struct_fields, call_rets);
+            if op.is_cmp() || matches!(op, CBinOp::LogAnd | CBinOp::LogOr) {
+                "int32_t".to_string()
+            } else if *op == CBinOp::Add {
+                if is_ptr_c_type(&lt) {
+                    lt
+                } else if is_ptr_c_type(&rt) {
+                    rt
+                } else if lt == "double" || rt == "double" {
+                    "double".to_string()
+                } else if lt == "float" || rt == "float" {
+                    "float".to_string()
+                } else {
+                    "int64_t".to_string()
+                }
+            } else if *op == CBinOp::Sub {
+                if is_ptr_c_type(&lt) && !is_ptr_c_type(&rt) {
+                    lt
+                } else if lt == "double" || rt == "double" {
+                    "double".to_string()
+                } else if lt == "float" || rt == "float" {
+                    "float".to_string()
+                } else {
+                    "int64_t".to_string()
+                }
+            } else if matches!(op, CBinOp::Mul | CBinOp::Div)
+                && (is_float_c_type(&lt) || is_float_c_type(&rt))
+            {
+                if lt == "double" || rt == "double" {
+                    "double".to_string()
+                } else {
+                    "float".to_string()
+                }
+            } else {
+                "int64_t".to_string()
+            }
+        }
+        CExpr::Cond { t_val, f_val, .. } => {
+            let tt = infer_c_expr_type(t_val, var_types, struct_fields, call_rets);
+            let ft = infer_c_expr_type(f_val, var_types, struct_fields, call_rets);
+            if is_ptr_c_type(&tt) {
+                tt
+            } else if is_ptr_c_type(&ft) {
+                ft
+            } else if tt == "double" || ft == "double" {
+                "double".to_string()
+            } else if tt == "float" || ft == "float" {
+                "float".to_string()
+            } else {
+                tt
+            }
+        }
+    }
+}
+
+fn wrap_cast_if_needed(expr: CExpr, from_ty: &str, to_ty: &str) -> CExpr {
+    let from = from_ty.trim();
+    let to = to_ty.trim();
+    if from == to || to == "void" || matches!(expr, CExpr::IntLit(0) | CExpr::UintLit(0)) {
+        return expr;
+    }
+    if is_ptr_c_type(to) {
+        if is_ptr_c_type(from) {
+            if (is_void_ptr_c_type(from) && !from.starts_with("const "))
+                || (is_void_ptr_c_type(to) && !from.starts_with("const "))
+            {
+                return expr;
+            }
+            return CExpr::Cast {
+                c_type: to.to_string(),
+                inner: Box::new(expr),
+            };
+        }
+        let inner = if is_float_c_type(from) {
+            CExpr::Cast {
+                c_type: "uintptr_t".to_string(),
+                inner: Box::new(CExpr::Cast {
+                    c_type: "int64_t".to_string(),
+                    inner: Box::new(expr),
+                }),
+            }
+        } else if matches!(expr, CExpr::IntLit(_) | CExpr::UintLit(_)) {
+            expr
+        } else {
+            CExpr::Cast {
+                c_type: "uintptr_t".to_string(),
+                inner: Box::new(expr),
+            }
+        };
+        return CExpr::Cast {
+            c_type: to.to_string(),
+            inner: Box::new(inner),
+        };
+    }
+    if is_ptr_c_type(from) {
+        let ptr_int = if to == "int64_t" {
+            CExpr::Cast {
+                c_type: "intptr_t".to_string(),
+                inner: Box::new(expr),
+            }
+        } else {
+            CExpr::Cast {
+                c_type: "uintptr_t".to_string(),
+                inner: Box::new(expr),
+            }
+        };
+        return if matches!(to, "uintptr_t" | "intptr_t") {
+            ptr_int
+        } else {
+            CExpr::Cast {
+                c_type: to.to_string(),
+                inner: Box::new(ptr_int),
+            }
+        };
+    }
+    expr
+}
+
+fn sanitize_c_expr_types(
+    expr: &mut CExpr,
+    var_types: &FxHashMap<String, String>,
+    struct_fields: &FxHashMap<(String, String), String>,
+    call_rets: &FxHashMap<String, String>,
+) {
+    match expr {
+        CExpr::Call { args, .. } => {
+            for a in args {
+                sanitize_c_expr_types(a, var_types, struct_fields, call_rets);
+            }
+        }
+        CExpr::Index { base, idx } => {
+            sanitize_c_expr_types(base, var_types, struct_fields, call_rets);
+            sanitize_c_expr_types(idx, var_types, struct_fields, call_rets);
+            let bt = infer_c_expr_type(base, var_types, struct_fields, call_rets);
+            if !is_ptr_c_type(&bt) {
+                let taken = std::mem::replace(&mut **base, CExpr::IntLit(0));
+                **base = wrap_cast_if_needed(taken, &bt, "int32_t *");
+            }
+            let it = infer_c_expr_type(idx, var_types, struct_fields, call_rets);
+            if is_ptr_c_type(&it) {
+                let taken = std::mem::replace(&mut **idx, CExpr::IntLit(0));
+                **idx = wrap_cast_if_needed(taken, &it, "intptr_t");
+            }
+        }
+        CExpr::Member { ptr, .. } => {
+            sanitize_c_expr_types(ptr, var_types, struct_fields, call_rets);
+        }
+        CExpr::Unary { op, inner } => {
+            sanitize_c_expr_types(inner, var_types, struct_fields, call_rets);
+            let it = infer_c_expr_type(inner, var_types, struct_fields, call_rets);
+            match op {
+                CUnOp::Deref if !is_ptr_c_type(&it) => {
+                    let taken = std::mem::replace(&mut **inner, CExpr::IntLit(0));
+                    **inner = wrap_cast_if_needed(taken, &it, "uint8_t *");
+                }
+                CUnOp::Neg | CUnOp::BitNot if is_ptr_c_type(&it) => {
+                    let taken = std::mem::replace(&mut **inner, CExpr::IntLit(0));
+                    **inner = wrap_cast_if_needed(taken, &it, "uintptr_t");
+                }
+                _ => {}
+            }
+        }
+        CExpr::Cast { inner, .. } => {
+            sanitize_c_expr_types(inner, var_types, struct_fields, call_rets);
+        }
+        CExpr::Binary { op, lhs, rhs } => {
+            sanitize_c_expr_types(lhs, var_types, struct_fields, call_rets);
+            sanitize_c_expr_types(rhs, var_types, struct_fields, call_rets);
+            let lt = infer_c_expr_type(lhs, var_types, struct_fields, call_rets);
+            let rt = infer_c_expr_type(rhs, var_types, struct_fields, call_rets);
+            if *op == CBinOp::Add && is_ptr_c_type(&lt) && is_ptr_c_type(&rt) {
+                let taken = std::mem::replace(&mut **rhs, CExpr::IntLit(0));
+                **rhs = wrap_cast_if_needed(taken, &rt, "intptr_t");
+            } else if *op == CBinOp::Sub && !is_ptr_c_type(&lt) && is_ptr_c_type(&rt) {
+                let taken = std::mem::replace(&mut **rhs, CExpr::IntLit(0));
+                **rhs = wrap_cast_if_needed(taken, &rt, "uintptr_t");
+            } else if !matches!(
+                op,
+                CBinOp::Add
+                    | CBinOp::Sub
+                    | CBinOp::Eq
+                    | CBinOp::Ne
+                    | CBinOp::Lt
+                    | CBinOp::Le
+                    | CBinOp::Gt
+                    | CBinOp::Ge
+                    | CBinOp::LogAnd
+                    | CBinOp::LogOr
+            ) {
+                if is_ptr_c_type(&lt) {
+                    let taken = std::mem::replace(&mut **lhs, CExpr::IntLit(0));
+                    **lhs = wrap_cast_if_needed(taken, &lt, "uintptr_t");
+                }
+                if is_ptr_c_type(&rt) {
+                    let taken = std::mem::replace(&mut **rhs, CExpr::IntLit(0));
+                    **rhs = wrap_cast_if_needed(taken, &rt, "uintptr_t");
+                }
+            }
+        }
+        CExpr::Cond { cond, t_val, f_val } => {
+            sanitize_c_expr_types(cond, var_types, struct_fields, call_rets);
+            sanitize_c_expr_types(t_val, var_types, struct_fields, call_rets);
+            sanitize_c_expr_types(f_val, var_types, struct_fields, call_rets);
+            let tt = infer_c_expr_type(t_val, var_types, struct_fields, call_rets);
+            let ft = infer_c_expr_type(f_val, var_types, struct_fields, call_rets);
+            if is_ptr_c_type(&tt) && !is_ptr_c_type(&ft) {
+                let taken = std::mem::replace(&mut **f_val, CExpr::IntLit(0));
+                **f_val = wrap_cast_if_needed(taken, &ft, &tt);
+            } else if is_ptr_c_type(&ft) && !is_ptr_c_type(&tt) {
+                let taken = std::mem::replace(&mut **t_val, CExpr::IntLit(0));
+                **t_val = wrap_cast_if_needed(taken, &tt, &ft);
+            }
+        }
+        CExpr::Var(_)
+        | CExpr::IntLit(_)
+        | CExpr::UintLit(_)
+        | CExpr::FloatLit(_)
+        | CExpr::StrLit(_) => {}
+    }
+}
+
+fn sanitize_c_stmts_types(
+    stmts: &mut [CStmt],
+    var_types: &FxHashMap<String, String>,
+    struct_fields: &FxHashMap<(String, String), String>,
+    call_rets: &FxHashMap<String, String>,
+    ret_str: &str,
+) {
+    for stmt in stmts {
+        match stmt {
+            CStmt::Assign { lhs, rhs, .. } => {
+                sanitize_c_expr_types(lhs, var_types, struct_fields, call_rets);
+                sanitize_c_expr_types(rhs, var_types, struct_fields, call_rets);
+                let l_ty = infer_c_expr_type(lhs, var_types, struct_fields, call_rets);
+                let r_ty = infer_c_expr_type(rhs, var_types, struct_fields, call_rets);
+                let taken = std::mem::replace(rhs, CExpr::IntLit(0));
+                *rhs = wrap_cast_if_needed(taken, &r_ty, &l_ty);
+            }
+            CStmt::Expr { expr, .. } => {
+                sanitize_c_expr_types(expr, var_types, struct_fields, call_rets);
+            }
+            CStmt::Return {
+                expr: Some(expr), ..
+            } => {
+                sanitize_c_expr_types(expr, var_types, struct_fields, call_rets);
+                let r_ty = infer_c_expr_type(expr, var_types, struct_fields, call_rets);
+                let taken = std::mem::replace(expr, CExpr::IntLit(0));
+                *expr = wrap_cast_if_needed(taken, &r_ty, ret_str);
+            }
+            CStmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                sanitize_c_expr_types(cond, var_types, struct_fields, call_rets);
+                sanitize_c_stmts_types(then_body, var_types, struct_fields, call_rets, ret_str);
+                sanitize_c_stmts_types(else_body, var_types, struct_fields, call_rets, ret_str);
+            }
+            CStmt::While { cond, body, .. } | CStmt::DoWhile { body, cond, .. } => {
+                sanitize_c_expr_types(cond, var_types, struct_fields, call_rets);
+                sanitize_c_stmts_types(body, var_types, struct_fields, call_rets, ret_str);
+            }
+            CStmt::Switch {
+                scrutinee, arms, ..
+            } => {
+                sanitize_c_expr_types(scrutinee, var_types, struct_fields, call_rets);
+                let st = infer_c_expr_type(scrutinee, var_types, struct_fields, call_rets);
+                if is_ptr_c_type(&st) {
+                    let taken = std::mem::replace(scrutinee, CExpr::IntLit(0));
+                    *scrutinee = wrap_cast_if_needed(taken, &st, "uintptr_t");
+                }
+                for arm in arms {
+                    sanitize_c_stmts_types(
+                        &mut arm.body,
+                        var_types,
+                        struct_fields,
+                        call_rets,
+                        ret_str,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn can_reach_within(ssa: &SsaFunc, start: BlockId, target: BlockId, stop: Option<BlockId>) -> bool {
+    const MAX_REACH_VISITS: usize = 256;
+    let mut seen = FxHashSet::default();
+    let mut stack = vec![start];
+    while let Some(u) = stack.pop() {
+        if u == target {
+            return true;
+        }
+        if Some(u) == stop || !seen.insert(u) {
+            continue;
+        }
+        if seen.len() >= MAX_REACH_VISITS {
+            return false;
+        }
+        for &s in &ssa.blocks[u.0 as usize].succs {
+            stack.push(s);
+        }
+    }
+    false
+}
+
 /// SAILR H1/H2/H3 heuristic for selecting which outgoing edge of `bb` to virtualize:
 /// - **H1**: prefer already-emitted / higher in-degree target so fallthrough stays structured.
 /// - **H2**: for small CFGs (`|V| <= 50 && |E| <= 10`), maximize post-dominator recovery.
@@ -2474,48 +3664,130 @@ fn count_recovered_postdom(ssa: &SsaFunc, src: BlockId, drop_dst: BlockId) -> us
     reach_no_edge.iter().filter(|&&r| r).count()
 }
 
-fn count_uses_rec(ssa: &SsaFunc, vid: ValueId, use_counts: &mut [usize]) {
-    let op = &ssa.values[vid.0 as usize].op;
-    let mut bump = |child: ValueId| {
+fn stmt_list_always_exits(stmts: &[CStmt]) -> bool {
+    let Some(last) = stmts
+        .iter()
+        .rev()
+        .find(|s| !matches!(s, CStmt::Label { .. } | CStmt::Comment { .. }))
+    else {
+        return false;
+    };
+    match last {
+        CStmt::Return { .. }
+        | CStmt::Break { .. }
+        | CStmt::Continue { .. }
+        | CStmt::Goto { .. } => true,
+        CStmt::Expr {
+            expr: CExpr::Call { func, .. },
+            ..
+        } => func == "abort" || hexveil_ir::abi::is_known_noreturn_symbol(func),
+        CStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            !else_body.is_empty()
+                && stmt_list_always_exits(then_body)
+                && stmt_list_always_exits(else_body)
+        }
+        _ => false,
+    }
+}
+
+fn direct_child_max_depth(
+    ssa: &SsaFunc,
+    vid: ValueId,
+    depths: &[u16],
+    bound_vars: &FxHashMap<ValueId, String>,
+) -> u16 {
+    let mut max_d = 0u16;
+    let mut consider = |child: ValueId| {
         let r = ssa.resolve(child);
-        if (r.0 as usize) < use_counts.len() {
-            use_counts[r.0 as usize] += 1;
-            if !matches!(
-                ssa.values[r.0 as usize].op,
-                SsaOp::Load { .. } | SsaOp::Call { .. } | SsaOp::Phi { .. } | SsaOp::Intrinsic(_)
-            ) {
-                count_uses_rec(ssa, r, use_counts);
-            }
+        if (r.0 as usize) < depths.len() && !bound_vars.contains_key(&r) {
+            max_d = max_d.max(depths[r.0 as usize]);
         }
     };
-    match op {
+    match &ssa.values[vid.0 as usize].op {
         SsaOp::BinOp { lhs, rhs, .. } | SsaOp::Cmp { lhs, rhs, .. } => {
-            bump(*lhs);
-            bump(*rhs);
+            consider(*lhs);
+            consider(*rhs);
         }
-        SsaOp::UnaryOp { val, .. } | SsaOp::BitSlice { val, .. } => bump(*val),
+        SsaOp::UnaryOp { val, .. } | SsaOp::BitSlice { val, .. } | SsaOp::Copy(val) => {
+            consider(*val);
+        }
         SsaOp::BitInsert { base, val, .. } => {
-            bump(*base);
-            bump(*val);
+            consider(*base);
+            consider(*val);
         }
         SsaOp::Select {
             cond, t_val, f_val, ..
         } => {
-            bump(*cond);
-            bump(*t_val);
-            bump(*f_val);
+            consider(*cond);
+            consider(*t_val);
+            consider(*f_val);
         }
-        SsaOp::Load { addr, .. } => bump(*addr),
-        SsaOp::Store { addr, val, .. } => {
-            bump(*addr);
-            bump(*val);
-        }
-        SsaOp::Call { args, .. } => {
-            for &a in args {
-                bump(a);
-            }
-        }
+        SsaOp::Load { addr, .. } => consider(*addr),
         _ => {}
+    }
+    max_d
+}
+
+fn drain_use_worklist(
+    ssa: &SsaFunc,
+    wl: &mut Vec<ValueId>,
+    expanded: &mut [bool],
+    use_counts: &mut [usize],
+) {
+    while let Some(vid) = wl.pop() {
+        let mut bump = |child: ValueId| {
+            let r = ssa.resolve(child);
+            if (r.0 as usize) < use_counts.len() {
+                use_counts[r.0 as usize] += 1;
+                if !expanded[r.0 as usize]
+                    && !matches!(
+                        ssa.values[r.0 as usize].op,
+                        SsaOp::Load { .. }
+                            | SsaOp::Call { .. }
+                            | SsaOp::Phi { .. }
+                            | SsaOp::Intrinsic(_)
+                    )
+                {
+                    expanded[r.0 as usize] = true;
+                    wl.push(r);
+                }
+            }
+        };
+        match &ssa.values[vid.0 as usize].op {
+            SsaOp::BinOp { lhs, rhs, .. } | SsaOp::Cmp { lhs, rhs, .. } => {
+                bump(*lhs);
+                bump(*rhs);
+            }
+            SsaOp::UnaryOp { val, .. } | SsaOp::BitSlice { val, .. } | SsaOp::Copy(val) => {
+                bump(*val);
+            }
+            SsaOp::BitInsert { base, val, .. } => {
+                bump(*base);
+                bump(*val);
+            }
+            SsaOp::Select {
+                cond, t_val, f_val, ..
+            } => {
+                bump(*cond);
+                bump(*t_val);
+                bump(*f_val);
+            }
+            SsaOp::Load { addr, .. } => bump(*addr),
+            SsaOp::Store { addr, val, .. } => {
+                bump(*addr);
+                bump(*val);
+            }
+            SsaOp::Call { args, .. } => {
+                for &a in args {
+                    bump(a);
+                }
+            }
+            _ => {}
+        }
     }
 }
 

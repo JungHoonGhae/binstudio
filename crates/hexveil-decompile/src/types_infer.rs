@@ -23,6 +23,7 @@ pub enum Pointee {
     Unknown,
     Void,
     Int(u32, SignHint),
+    Float(u32),
     Struct(usize),
     CStr,
 }
@@ -33,6 +34,7 @@ pub enum TypeLat {
     Void,
     Bool,
     Int(u32, SignHint),
+    Float(u32),
     Ptr(Pointee),
     CStr,
     FuncPtr,
@@ -147,6 +149,9 @@ fn meet_pointee(a: &Pointee, b: &Pointee) -> Pointee {
         (Pointee::Void, Pointee::Int(bits, sign)) | (Pointee::Int(bits, sign), Pointee::Void) => {
             Pointee::Int(*bits, *sign)
         }
+        (Pointee::Void, Pointee::Float(bits)) | (Pointee::Float(bits), Pointee::Void) => {
+            Pointee::Float(*bits)
+        }
         (Pointee::Void, Pointee::Struct(id)) | (Pointee::Struct(id), Pointee::Void) => {
             Pointee::Struct(*id)
         }
@@ -154,6 +159,10 @@ fn meet_pointee(a: &Pointee, b: &Pointee) -> Pointee {
         (Pointee::Void, Pointee::Void) => Pointee::Void,
         (Pointee::Struct(id), _) | (_, Pointee::Struct(id)) => Pointee::Struct(*id),
         (Pointee::CStr, Pointee::CStr) => Pointee::CStr,
+        (Pointee::Float(b1), Pointee::Float(b2)) => Pointee::Float((*b1).min(*b2)),
+        (Pointee::Float(b), Pointee::Int(..)) | (Pointee::Int(..), Pointee::Float(b)) => {
+            Pointee::Float(*b)
+        }
         (Pointee::Int(b1, s1), Pointee::Int(b2, s2)) => {
             // Prefer narrowest specific element width only when compatible, else keep first width
             // unless unknown.
@@ -162,7 +171,7 @@ fn meet_pointee(a: &Pointee, b: &Pointee) -> Pointee {
             } else if *b2 == 0 || (*b1 == 8 && *b2 >= 32) {
                 *b1
             } else {
-                *b1.min(b2)
+                (*b1).min(*b2)
             };
             Pointee::Int(bits, meet_sign(*s1, *s2))
         }
@@ -183,9 +192,10 @@ fn meet_type(a: &TypeLat, b: &TypeLat) -> TypeLat {
                 TypeLat::Ptr(p.clone())
             }
         }
-        (TypeLat::CStr, TypeLat::Int(64, _)) | (TypeLat::Int(64, _), TypeLat::CStr) => {
-            TypeLat::CStr
-        }
+        (TypeLat::CStr, TypeLat::Int(64, _))
+        | (TypeLat::Int(64, _), TypeLat::CStr)
+        | (TypeLat::CStr, TypeLat::Int(_, SignHint::Unknown))
+        | (TypeLat::Int(_, SignHint::Unknown), TypeLat::CStr) => TypeLat::CStr,
         (TypeLat::Ptr(p), TypeLat::Int(_, SignHint::Unknown))
         | (TypeLat::Int(_, SignHint::Unknown), TypeLat::Ptr(p)) => TypeLat::Ptr(p.clone()),
         (TypeLat::Ptr(p), TypeLat::Int(64, _)) | (TypeLat::Int(64, _), TypeLat::Ptr(p)) => {
@@ -196,6 +206,11 @@ fn meet_type(a: &TypeLat, b: &TypeLat) -> TypeLat {
             TypeLat::FuncPtr
         }
         (TypeLat::Ptr(pa), TypeLat::Ptr(pb)) => TypeLat::Ptr(meet_pointee(pa, pb)),
+        (TypeLat::Float(b1), TypeLat::Float(b2)) => TypeLat::Float((*b1).min(*b2)),
+        (TypeLat::Float(b), TypeLat::Int(..))
+        | (TypeLat::Int(..), TypeLat::Float(b))
+        | (TypeLat::Float(b), TypeLat::Bool)
+        | (TypeLat::Bool, TypeLat::Float(b)) => TypeLat::Float(*b),
         (TypeLat::Bool, TypeLat::Bool) => TypeLat::Bool,
         (TypeLat::Bool, TypeLat::Int(b, _)) | (TypeLat::Int(b, _), TypeLat::Bool) => {
             if *b == 8 {
@@ -235,9 +250,23 @@ pub fn type_lat_to_c(ty: &TypeLat, structs: &[StructDef]) -> String {
         TypeLat::Bool => "int32_t".to_string(),
         TypeLat::CStr => "const char *".to_string(),
         TypeLat::FuncPtr => "void *".to_string(),
+        TypeLat::Float(bits) => {
+            if *bits <= 32 {
+                "float".to_string()
+            } else {
+                "double".to_string()
+            }
+        }
         TypeLat::Ptr(pointee) => match pointee {
             Pointee::Unknown | Pointee::Void => "void *".to_string(),
             Pointee::Int(b, s) => format!("{} *", int_c_str(*b, *s)),
+            Pointee::Float(b) => {
+                if *b <= 32 {
+                    "float *".to_string()
+                } else {
+                    "double *".to_string()
+                }
+            }
             Pointee::Struct(sid) => structs
                 .get(*sid)
                 .map_or_else(|| "void *".to_string(), |s| format!("struct {} *", s.name)),
@@ -312,15 +341,39 @@ impl TypeEnv {
                     ..
                 }
                 | SsaOp::UnaryOp {
-                    kind: UnKind::Sext, ..
+                    kind: UnKind::Sext | UnKind::FloatToInt,
+                    ..
                 } => {
                     uf.constrain(vd.id.0 as usize, TypeLat::Int(bits, SignHint::Signed));
                 }
                 SsaOp::BinOp {
                     kind: BinKind::UDiv | BinKind::URem | BinKind::Lshr,
                     ..
+                }
+                | SsaOp::UnaryOp {
+                    kind: UnKind::FloatToUint | UnKind::Popcount,
+                    ..
                 } => {
                     uf.constrain(vd.id.0 as usize, TypeLat::Int(bits, SignHint::Unsigned));
+                }
+                SsaOp::BinOp {
+                    kind: BinKind::FAdd | BinKind::FSub | BinKind::FMul | BinKind::FDiv,
+                    ..
+                }
+                | SsaOp::UnaryOp {
+                    kind:
+                        UnKind::FNeg
+                        | UnKind::FAbs
+                        | UnKind::IntToFloat
+                        | UnKind::UintToFloat
+                        | UnKind::FloatCast,
+                    ..
+                } => {
+                    let fb = if bits <= 32 { 32 } else { 64 };
+                    uf.constrain(vd.id.0 as usize, TypeLat::Float(fb));
+                }
+                SsaOp::FpParam(_) => {
+                    uf.constrain(vd.id.0 as usize, TypeLat::Float(64));
                 }
                 SsaOp::Param(_) => {
                     // Canonical GP params start at Top / Int(32|64, Unknown) so 32-bit uses narrow them.
@@ -332,6 +385,49 @@ impl TypeEnv {
                 _ => {
                     uf.constrain(vd.id.0 as usize, TypeLat::Int(bits, SignHint::Unknown));
                 }
+            }
+        }
+
+        // 1b. Precompute GP params used in explicitly narrow (32-bit/sext/sub-64 slice) operations
+        //     in a single O(V) pass so `ptr_likelihood_score` is O(1) on Param nodes.
+        let mut narrow_int_params: FxHashSet<ValueId> = FxHashSet::default();
+        let mut mark_if_param = |val: ValueId| {
+            let r = ssa.resolve(val);
+            if matches!(ssa.values[r.0 as usize].op, SsaOp::Param(_)) {
+                narrow_int_params.insert(r);
+            }
+        };
+        for vd in &ssa.values {
+            if !ssa.live_values.contains(&vd.id) {
+                continue;
+            }
+            match vd.op {
+                SsaOp::BitSlice { val, lsb: 0, width } if width.bits() < 64 => {
+                    mark_if_param(val);
+                }
+                SsaOp::UnaryOp {
+                    kind: UnKind::Sext,
+                    val,
+                    ..
+                } => {
+                    mark_if_param(val);
+                }
+                SsaOp::BinOp {
+                    lhs,
+                    rhs,
+                    width: Width::B32,
+                    ..
+                }
+                | SsaOp::Cmp {
+                    lhs,
+                    rhs,
+                    width: Width::B32,
+                    ..
+                } => {
+                    mark_if_param(lhs);
+                    mark_if_param(rhs);
+                }
+                _ => {}
             }
         }
 
@@ -352,13 +448,34 @@ impl TypeEnv {
                 let l = ssa.resolve(lhs);
                 let r = ssa.resolve(rhs);
                 if !matches!(ssa.values[r.0 as usize].op, SsaOp::Const(_, _)) {
-                    mark_ptr_chain_root(ssa, l, &mut uf, &mut array_roots);
+                    let base = if matches!(
+                        vd.op,
+                        SsaOp::BinOp {
+                            kind: BinKind::Add,
+                            ..
+                        }
+                    ) && ptr_likelihood_score(ssa, &uf, &narrow_int_params, r, 0)
+                        > ptr_likelihood_score(ssa, &uf, &narrow_int_params, l, 0)
+                    {
+                        r
+                    } else {
+                        l
+                    };
+                    if ptr_likelihood_score(ssa, &uf, &narrow_int_params, base, 0) >= 0 {
+                        mark_ptr_chain_root(
+                            ssa,
+                            base,
+                            &narrow_int_params,
+                            &mut uf,
+                            &mut array_roots,
+                        );
+                    }
                 }
             }
         }
 
         // 3. Fixed-point bidirectional constraint solving.
-        for _ in 0..4 {
+        for iter in 0..4 {
             for vd in &ssa.values {
                 if !ssa.live_values.contains(&vd.id) {
                     continue;
@@ -375,19 +492,41 @@ impl TypeEnv {
                     } => {
                         let l = ssa.resolve(*lhs);
                         let r = ssa.resolve(*rhs);
-                        let bits = width.bits().clamp(8, 64);
-                        if pred.is_signed() {
-                            constrain_scalar_use(ssa, &mut uf, l, bits, SignHint::Signed);
-                            constrain_scalar_use(ssa, &mut uf, r, bits, SignHint::Signed);
-                        } else if pred.is_unsigned() {
-                            constrain_scalar_use(ssa, &mut uf, l, bits, SignHint::Unsigned);
-                            constrain_scalar_use(ssa, &mut uf, r, bits, SignHint::Unsigned);
+                        let l_fp = match uf.get(l.0 as usize) {
+                            TypeLat::Float(fb) => Some(*fb),
+                            _ => None,
+                        };
+                        let r_fp = match uf.get(r.0 as usize) {
+                            TypeLat::Float(fb) => Some(*fb),
+                            _ => None,
+                        };
+                        if let Some(fb) = l_fp.or(r_fp) {
+                            uf.constrain(l.0 as usize, TypeLat::Float(fb));
+                            uf.constrain(r.0 as usize, TypeLat::Float(fb));
+                        } else {
+                            let bits = width.bits().clamp(8, 64);
+                            if pred.is_signed() {
+                                constrain_scalar_use(ssa, &mut uf, l, bits, SignHint::Signed);
+                                constrain_scalar_use(ssa, &mut uf, r, bits, SignHint::Signed);
+                            } else if pred.is_unsigned() {
+                                constrain_scalar_use(ssa, &mut uf, l, bits, SignHint::Unsigned);
+                                constrain_scalar_use(ssa, &mut uf, r, bits, SignHint::Unsigned);
+                            }
                         }
                     }
                     SsaOp::BitSlice { val, lsb: 0, width } => {
                         let inner = ssa.resolve(*val);
                         let w_bits = width.bits().clamp(8, 64);
-                        if !matches!(uf.get(inner.0 as usize), TypeLat::Ptr(_) | TypeLat::CStr) {
+                        if let TypeLat::Float(_) = uf.get(inner.0 as usize).clone() {
+                            let fb = if w_bits <= 32 { 32 } else { 64 };
+                            uf.constrain(vd.id.0 as usize, TypeLat::Float(fb));
+                            if w_bits == 32 || w_bits == 64 {
+                                uf.constrain(inner.0 as usize, TypeLat::Float(fb));
+                            }
+                        } else if !matches!(
+                            uf.get(inner.0 as usize),
+                            TypeLat::Ptr(_) | TypeLat::CStr | TypeLat::FuncPtr
+                        ) {
                             uf.constrain(vd.id.0 as usize, TypeLat::Int(w_bits, SignHint::Unknown));
                             if let TypeLat::Int(_, sign) = uf.get(vd.id.0 as usize).clone()
                                 && sign != SignHint::Unknown
@@ -410,6 +549,19 @@ impl TypeEnv {
                         {
                             let ity = uf.get(inner.0 as usize).clone();
                             uf.constrain(vd.id.0 as usize, ity);
+                        } else if matches!(kind, UnKind::FNeg | UnKind::FAbs) {
+                            let fb = if w_bits <= 32 { 32 } else { 64 };
+                            uf.constrain(vd.id.0 as usize, TypeLat::Float(fb));
+                            uf.constrain(inner.0 as usize, TypeLat::Float(fb));
+                        } else if matches!(
+                            kind,
+                            UnKind::FloatToInt | UnKind::FloatToUint | UnKind::FloatCast
+                        ) {
+                            let src_fb = match ssa.values[inner.0 as usize].width {
+                                Width::B32 => 32,
+                                _ => 64,
+                            };
+                            uf.constrain(inner.0 as usize, TypeLat::Float(src_fb));
                         }
                     }
                     SsaOp::Select { t_val, f_val, .. } => {
@@ -425,31 +577,61 @@ impl TypeEnv {
                     SsaOp::Load { addr, width } => {
                         let a = ssa.resolve(*addr);
                         let elem_bits = width.bits().clamp(8, 64);
-                        propagate_ptr_from_deref(
-                            ssa,
-                            &mut uf,
-                            a,
-                            elem_bits,
-                            &mut array_roots,
-                            false,
-                        );
+                        if let TypeLat::Float(fb) = uf.get(vd.id.0 as usize).clone() {
+                            propagate_ptr_from_deref_pointee(
+                                ssa,
+                                &narrow_int_params,
+                                &mut uf,
+                                a,
+                                Pointee::Float(fb),
+                                &mut array_roots,
+                            );
+                        } else {
+                            propagate_ptr_from_deref(
+                                ssa,
+                                &narrow_int_params,
+                                &mut uf,
+                                a,
+                                elem_bits,
+                                &mut array_roots,
+                                false,
+                            );
+                        }
                     }
                     SsaOp::Store { addr, val, width } => {
                         let a = ssa.resolve(*addr);
                         let v = ssa.resolve(*val);
                         let elem_bits = width.bits().clamp(8, 64);
-                        propagate_ptr_from_deref(
-                            ssa,
-                            &mut uf,
-                            a,
-                            elem_bits,
-                            &mut array_roots,
-                            true,
-                        );
-                        if let TypeLat::Int(_, sign) = uf.get(v.0 as usize).clone()
-                            && sign != SignHint::Unknown
-                        {
-                            propagate_ptr_sign(ssa, &mut uf, a, elem_bits, sign);
+                        if let TypeLat::Float(fb) = uf.get(v.0 as usize).clone() {
+                            propagate_ptr_from_deref_pointee(
+                                ssa,
+                                &narrow_int_params,
+                                &mut uf,
+                                a,
+                                Pointee::Float(fb),
+                                &mut array_roots,
+                            );
+                            if let Some((base, _)) = peel_const_offset(ssa, a) {
+                                let br = ssa.resolve(base);
+                                if matches!(uf.get(br.0 as usize), TypeLat::Ptr(_)) {
+                                    uf.constrain(br.0 as usize, TypeLat::Ptr(Pointee::Float(fb)));
+                                }
+                            }
+                        } else {
+                            propagate_ptr_from_deref(
+                                ssa,
+                                &narrow_int_params,
+                                &mut uf,
+                                a,
+                                elem_bits,
+                                &mut array_roots,
+                                true,
+                            );
+                            if let TypeLat::Int(_, sign) = uf.get(v.0 as usize).clone()
+                                && sign != SignHint::Unknown
+                            {
+                                propagate_ptr_sign(ssa, &mut uf, a, elem_bits, sign);
+                            }
                         }
                     }
                     SsaOp::Phi { incoming, .. } => {
@@ -484,6 +666,16 @@ impl TypeEnv {
                         let r = ssa.resolve(*rhs);
                         let lty = uf.get(l.0 as usize).clone();
                         let rty = uf.get(r.0 as usize).clone();
+                        if matches!(
+                            kind,
+                            BinKind::FAdd | BinKind::FSub | BinKind::FMul | BinKind::FDiv
+                        ) {
+                            let fb = if width.bits() <= 32 { 32 } else { 64 };
+                            uf.constrain(vd.id.0 as usize, TypeLat::Float(fb));
+                            uf.constrain(l.0 as usize, TypeLat::Float(fb));
+                            uf.constrain(r.0 as usize, TypeLat::Float(fb));
+                            continue;
+                        }
                         if matches!(kind, BinKind::Add | BinKind::Sub) {
                             if matches!(lty, TypeLat::Ptr(_) | TypeLat::CStr)
                                 && !matches!(rty, TypeLat::Ptr(_) | TypeLat::CStr)
@@ -491,7 +683,8 @@ impl TypeEnv {
                                 uf.unify(vd.id.0 as usize, l.0 as usize);
                                 continue;
                             }
-                            if matches!(rty, TypeLat::Ptr(_) | TypeLat::CStr)
+                            if *kind == BinKind::Add
+                                && matches!(rty, TypeLat::Ptr(_) | TypeLat::CStr)
                                 && !matches!(lty, TypeLat::Ptr(_) | TypeLat::CStr)
                             {
                                 uf.unify(vd.id.0 as usize, r.0 as usize);
@@ -514,7 +707,7 @@ impl TypeEnv {
                             constrain_scalar_use(ssa, &mut uf, r, b, s);
                         }
                     }
-                    SsaOp::Call { target, args, .. } => {
+                    SsaOp::Call { target, args, .. } if iter == 0 || iter == 3 => {
                         apply_call_type_constraints(
                             ssa,
                             index,
@@ -538,7 +731,15 @@ impl TypeEnv {
 
         // 5. Synthesize `struct struct_K` definitions for non-array pointer roots accessed
         //    at >= 2 distinct non-negative constant offsets.
-        let mut accesses_by_root: BTreeMap<usize, BTreeMap<u64, (u32, SignHint)>> = BTreeMap::new();
+        #[derive(Clone)]
+        struct PendingField {
+            bits: u32,
+            sign: SignHint,
+            ptr_target_root: Option<usize>,
+            field_ty: Option<TypeLat>,
+        }
+
+        let mut accesses_by_root: BTreeMap<usize, BTreeMap<u64, PendingField>> = BTreeMap::new();
         let mut root_has_stack_or_global: FxHashSet<usize> = FxHashSet::default();
         for vd in &ssa.values {
             let r = uf.find(vd.id.0 as usize);
@@ -566,47 +767,107 @@ impl TypeEnv {
                     }
                     let bits = width.bits().clamp(8, 64);
                     let mut sign = SignHint::Signed;
-                    if let Some(val) = val_opt {
-                        let vr = ssa.resolve(val);
-                        if let TypeLat::Int(_, vs) = uf.get(vr.0 as usize)
-                            && *vs != SignHint::Unknown
-                        {
-                            sign = *vs;
-                        }
-                    } else if let TypeLat::Int(_, ls) = uf.get(sid.0 as usize)
-                        && *ls != SignHint::Unknown
+                    let vref = val_opt.map(|v| ssa.resolve(v)).unwrap_or(sid);
+                    let vr = ssa.resolve(vref);
+                    let vroot = uf.find(vr.0 as usize);
+                    let vlat = uf.lat[vroot].clone();
+                    if let TypeLat::Int(_, vs) = &vlat
+                        && *vs != SignHint::Unknown
                     {
-                        sign = *ls;
+                        sign = *vs;
                     }
+                    let ptr_target_root = if matches!(vlat, TypeLat::Ptr(_)) {
+                        Some(vroot)
+                    } else {
+                        None
+                    };
+                    let field_ty = matches!(
+                        vlat,
+                        TypeLat::Ptr(_) | TypeLat::CStr | TypeLat::FuncPtr | TypeLat::Float(_)
+                    )
+                    .then_some(vlat);
+
                     accesses_by_root
                         .entry(br)
                         .or_default()
                         .entry(off as u64)
                         .and_modify(|cur| {
-                            if bits > cur.0 {
-                                cur.0 = bits;
+                            if bits > cur.bits {
+                                cur.bits = bits;
                             }
-                            cur.1 = meet_sign(cur.1, sign);
+                            cur.sign = meet_sign(cur.sign, sign);
+                            if cur.ptr_target_root.is_none() {
+                                cur.ptr_target_root = ptr_target_root;
+                            }
+                            if cur.field_ty.is_none() {
+                                cur.field_ty = field_ty.clone();
+                            }
                         })
-                        .or_insert((bits, sign));
+                        .or_insert(PendingField {
+                            bits,
+                            sign,
+                            ptr_target_root,
+                            field_ty,
+                        });
                 }
             }
         }
 
         let mut structs = Vec::new();
         let mut root_to_struct: FxHashMap<usize, usize> = FxHashMap::default();
+        let mut candidate_roots = Vec::new();
         for (root, field_map) in accesses_by_root {
             if field_map.len() < 2 {
                 continue;
             }
-            let sid = structs.len();
+            let sid = candidate_roots.len();
+            root_to_struct.insert(root, sid);
+            uf.lat[root] = TypeLat::Ptr(Pointee::Struct(sid));
+            candidate_roots.push((root, sid, field_map));
+        }
+        for (_root, sid, field_map) in candidate_roots {
             let fields = field_map
                 .into_iter()
-                .map(|(offset, (bits, sign))| StructField {
-                    offset,
-                    name: format!("field_{offset}"),
-                    c_type: int_c_str(bits, sign),
-                    elem_bits: bits,
+                .map(|(offset, pf)| {
+                    let c_type = if let Some(target_r) = pf.ptr_target_root
+                        && let Some(&target_sid) = root_to_struct.get(&target_r)
+                    {
+                        format!("struct struct_{target_sid} *")
+                    } else if let Some(ref fty) = pf.field_ty {
+                        match fty {
+                            TypeLat::Float(fb) => {
+                                if *fb <= 32 {
+                                    "float".to_string()
+                                } else {
+                                    "double".to_string()
+                                }
+                            }
+                            TypeLat::CStr => "const char *".to_string(),
+                            TypeLat::FuncPtr => "void *".to_string(),
+                            TypeLat::Ptr(Pointee::Unknown | Pointee::Void) => "void *".to_string(),
+                            TypeLat::Ptr(Pointee::Int(eb, es)) => {
+                                format!("{} *", int_c_str(*eb, *es))
+                            }
+                            TypeLat::Ptr(Pointee::Float(eb)) => {
+                                if *eb <= 32 {
+                                    "float *".to_string()
+                                } else {
+                                    "double *".to_string()
+                                }
+                            }
+                            TypeLat::Ptr(Pointee::CStr) => "const char **".to_string(),
+                            TypeLat::Ptr(Pointee::Struct(ts)) => format!("struct struct_{ts} *"),
+                            _ => int_c_str(pf.bits, pf.sign),
+                        }
+                    } else {
+                        int_c_str(pf.bits, pf.sign)
+                    };
+                    StructField {
+                        offset,
+                        name: format!("field_{offset}"),
+                        c_type,
+                        elem_bits: pf.bits,
+                    }
                 })
                 .collect();
             structs.push(StructDef {
@@ -614,8 +875,6 @@ impl TypeEnv {
                 name: format!("struct_{sid}"),
                 fields,
             });
-            root_to_struct.insert(root, sid);
-            uf.lat[root] = TypeLat::Ptr(Pointee::Struct(sid));
         }
 
         let mut value_types = Vec::with_capacity(n);
@@ -629,41 +888,140 @@ impl TypeEnv {
             value_types.push(ty);
         }
 
-        let n_params = ssa.max_param_used.map_or(0, |m| m as usize + 1);
-        let mut param_types = vec![TypeLat::Int(32, SignHint::Signed); n_params];
+        let mut gp_param_vals: FxHashMap<u16, ValueId> = FxHashMap::default();
+        let mut fp_param_vals: FxHashMap<u16, ValueId> = FxHashMap::default();
+        let mut used_as_64_vals: FxHashSet<ValueId> = FxHashSet::default();
         for vd in &ssa.values {
-            if let SsaOp::Param(p) = vd.op
-                && (p as usize) < n_params
-            {
-                let inferred = &value_types[vd.id.0 as usize];
-                param_types[p as usize] = finalize_param_type(ssa, vd.id, inferred);
+            match vd.op {
+                SsaOp::Param(p) => {
+                    gp_param_vals.entry(p).or_insert(vd.id);
+                }
+                SsaOp::FpParam(fp) => {
+                    fp_param_vals.entry(fp).or_insert(vd.id);
+                }
+                SsaOp::BinOp {
+                    lhs,
+                    rhs,
+                    width: Width::B64,
+                    ..
+                } if ssa.live_values.contains(&vd.id) => {
+                    let rl = ssa.resolve(lhs);
+                    let rr = ssa.resolve(rhs);
+                    if matches!(ssa.values[rl.0 as usize].op, SsaOp::Param(_)) {
+                        used_as_64_vals.insert(rl);
+                    }
+                    if matches!(ssa.values[rr.0 as usize].op, SsaOp::Param(_)) {
+                        used_as_64_vals.insert(rr);
+                    }
+                }
+                _ => {}
             }
         }
+        let param_types = if !ssa.param_slots.is_empty() {
+            ssa.param_slots
+                .iter()
+                .map(|&(is_fp, reg_slot)| {
+                    if is_fp {
+                        if let Some(&vid) = fp_param_vals.get(&reg_slot) {
+                            match &value_types[vid.0 as usize] {
+                                TypeLat::Float(fb) => TypeLat::Float(*fb),
+                                _ => TypeLat::Float(64),
+                            }
+                        } else {
+                            TypeLat::Float(64)
+                        }
+                    } else if let Some(&vid) = gp_param_vals.get(&reg_slot) {
+                        finalize_param_type(
+                            used_as_64_vals.contains(&vid),
+                            &value_types[vid.0 as usize],
+                        )
+                    } else {
+                        TypeLat::Int(32, SignHint::Signed)
+                    }
+                })
+                .collect()
+        } else {
+            let n_params = ssa.max_param_used.map_or(0, |m| m as usize + 1);
+            let mut pt = vec![TypeLat::Int(32, SignHint::Signed); n_params];
+            for vd in &ssa.values {
+                if let SsaOp::Param(p) = vd.op
+                    && (p as usize) < n_params
+                {
+                    let inferred = &value_types[vd.id.0 as usize];
+                    pt[p as usize] =
+                        finalize_param_type(used_as_64_vals.contains(&vd.id), inferred);
+                }
+            }
+            pt
+        };
 
         let ret_type = if !ssa.has_return_value {
             TypeLat::Void
-        } else {
-            let mut rty = TypeLat::Int(32, SignHint::Signed);
+        } else if ssa.return_is_fp {
+            let mut rty = TypeLat::Float(64);
             for bb in &ssa.blocks {
                 if let Terminator::Ret(Some(rv)) = bb.term {
                     let r = ssa.resolve(rv);
-                    let t = &value_types[r.0 as usize];
-                    match t {
-                        TypeLat::Ptr(_) | TypeLat::CStr | TypeLat::FuncPtr => {
-                            rty = t.clone();
+                    match &value_types[r.0 as usize] {
+                        TypeLat::Float(fb) => {
+                            rty = TypeLat::Float(*fb);
                             break;
                         }
-                        TypeLat::Int(b, SignHint::Unsigned) => {
-                            rty = TypeLat::Int((*b).max(32), SignHint::Unsigned);
-                        }
-                        TypeLat::Int(b, SignHint::Signed) if *b >= 64 => {
-                            rty = TypeLat::Int(64, SignHint::Signed);
+                        _ if ssa.values[r.0 as usize].width == Width::B32 => {
+                            rty = TypeLat::Float(32);
                         }
                         _ => {}
                     }
                 }
             }
             rty
+        } else {
+            let mut explicit_ptr: Option<TypeLat> = None;
+            let mut explicit_int: Option<TypeLat> = None;
+            let mut param_ret: Option<TypeLat> = None;
+            for bb in &ssa.blocks {
+                if let Terminator::Ret(Some(rv)) = bb.term {
+                    let r = ssa.resolve(rv);
+                    let is_param_or_zero = matches!(
+                        ssa.values[r.0 as usize].op,
+                        SsaOp::Param(_) | SsaOp::Const(0, _)
+                    );
+                    let t = &value_types[r.0 as usize];
+                    if is_param_or_zero {
+                        if param_ret.is_none() {
+                            param_ret = Some(t.clone());
+                        }
+                        continue;
+                    }
+                    match t {
+                        TypeLat::Ptr(_) | TypeLat::CStr | TypeLat::FuncPtr | TypeLat::Float(_)
+                            if explicit_ptr.is_none() =>
+                        {
+                            explicit_ptr = Some(t.clone());
+                        }
+                        TypeLat::Int(b, SignHint::Unsigned) => {
+                            explicit_int = Some(TypeLat::Int((*b).max(32), SignHint::Unsigned));
+                        }
+                        TypeLat::Int(b, SignHint::Signed)
+                            if *b >= 64
+                                && !matches!(
+                                    explicit_int,
+                                    Some(TypeLat::Int(_, SignHint::Unsigned))
+                                ) =>
+                        {
+                            explicit_int = Some(TypeLat::Int(64, SignHint::Signed));
+                        }
+                        TypeLat::Int(..) | TypeLat::Bool if explicit_int.is_none() => {
+                            explicit_int = Some(TypeLat::Int(32, SignHint::Signed));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            explicit_ptr
+                .or(explicit_int)
+                .or(param_ret)
+                .unwrap_or(TypeLat::Int(32, SignHint::Signed))
         };
 
         Self {
@@ -682,7 +1040,9 @@ impl TypeEnv {
     pub fn pointee_byte_size(&self, ssa: &SsaFunc, v: ValueId) -> Option<u64> {
         let r = ssa.resolve(v);
         match self.value_types.get(r.0 as usize)? {
-            TypeLat::Ptr(Pointee::Int(bits, _)) => Some((*bits as u64 / 8).max(1)),
+            TypeLat::Ptr(Pointee::Int(bits, _)) | TypeLat::Ptr(Pointee::Float(bits)) => {
+                Some((*bits as u64 / 8).max(1))
+            }
             TypeLat::Ptr(Pointee::CStr) => Some(8),
             _ => None,
         }
@@ -805,15 +1165,154 @@ fn is_ptr_plus_const(ssa: &SsaFunc, val: ValueId, target_phi: ValueId) -> bool {
     false
 }
 
+fn ptr_likelihood_score(
+    ssa: &SsaFunc,
+    uf: &UnionFind,
+    narrow_int_params: &FxHashSet<ValueId>,
+    v: ValueId,
+    depth: u8,
+) -> i32 {
+    let mut budget = 64usize;
+    ptr_likelihood_score_rec(ssa, uf, narrow_int_params, v, depth, &mut budget)
+}
+
+fn ptr_likelihood_score_rec(
+    ssa: &SsaFunc,
+    uf: &UnionFind,
+    narrow_int_params: &FxHashSet<ValueId>,
+    v: ValueId,
+    depth: u8,
+    budget: &mut usize,
+) -> i32 {
+    if depth > 4 || *budget == 0 {
+        return 0;
+    }
+    *budget -= 1;
+    let r = ssa.resolve(v);
+    let root = uf.find_ro(r.0 as usize);
+    let lat = &uf.lat[root];
+    if matches!(lat, TypeLat::Ptr(_) | TypeLat::CStr | TypeLat::FuncPtr) {
+        return 45;
+    }
+    if matches!(lat, TypeLat::Float(_)) {
+        return -50;
+    }
+    match &ssa.values[r.0 as usize].op {
+        SsaOp::StackAddr(_) | SsaOp::GlobalAddr(_) => 50,
+        SsaOp::Const(c, _) => {
+            if *c > 0x10000 {
+                5
+            } else {
+                -50
+            }
+        }
+        SsaOp::Param(p) => {
+            if narrow_int_params.contains(&r) {
+                -15
+            } else if *p < 8 {
+                20
+            } else {
+                5
+            }
+        }
+        SsaOp::UnaryOp {
+            kind: UnKind::Sext, ..
+        } => -30,
+        SsaOp::UnaryOp {
+            kind: UnKind::Zext | UnKind::Trunc,
+            ..
+        } => -15,
+        SsaOp::UnaryOp { .. } => -30,
+        SsaOp::BitSlice { val, lsb: 0, width } => {
+            if *width == Width::B64 {
+                ptr_likelihood_score_rec(ssa, uf, narrow_int_params, *val, depth + 1, budget)
+            } else {
+                -25
+            }
+        }
+        SsaOp::BitSlice { .. } => -25,
+        SsaOp::BinOp {
+            kind: BinKind::Add,
+            lhs,
+            rhs,
+            ..
+        } => ptr_likelihood_score_rec(ssa, uf, narrow_int_params, *lhs, depth + 1, budget).max(
+            ptr_likelihood_score_rec(ssa, uf, narrow_int_params, *rhs, depth + 1, budget),
+        ),
+        SsaOp::BinOp {
+            kind: BinKind::Sub,
+            lhs,
+            ..
+        } => ptr_likelihood_score_rec(ssa, uf, narrow_int_params, *lhs, depth + 1, budget),
+        SsaOp::BinOp { .. } => -35,
+        SsaOp::Phi { incoming, .. } => {
+            let mut has_ptr_inc = false;
+            let mut has_small_const = false;
+            for &(_, inc) in incoming.iter().take(16) {
+                let ir = ssa.resolve(inc);
+                if ir == r {
+                    continue;
+                }
+                match ssa.values[ir.0 as usize].op {
+                    SsaOp::Const(c, _) if c < 0x10000 => has_small_const = true,
+                    SsaOp::StackAddr(_) | SsaOp::GlobalAddr(_) | SsaOp::Param(_) => {
+                        if matches!(ssa.values[ir.0 as usize].op, SsaOp::Param(_))
+                            && narrow_int_params.contains(&ir)
+                        {
+                            has_small_const = true;
+                        } else {
+                            has_ptr_inc = true;
+                            break;
+                        }
+                    }
+                    _ => {
+                        let s = ptr_likelihood_score_rec(
+                            ssa,
+                            uf,
+                            narrow_int_params,
+                            ir,
+                            depth + 1,
+                            budget,
+                        );
+                        if s >= 20 {
+                            has_ptr_inc = true;
+                            break;
+                        } else if s <= -15 {
+                            has_small_const = true;
+                        }
+                    }
+                }
+            }
+            if has_ptr_inc {
+                25
+            } else if has_small_const {
+                -20
+            } else {
+                0
+            }
+        }
+        SsaOp::Load {
+            width: Width::B64, ..
+        } => 10,
+        SsaOp::Load { .. } => -25,
+        SsaOp::Call { .. } => 5,
+        _ => 0,
+    }
+}
+
 fn mark_ptr_chain_root(
     ssa: &SsaFunc,
     base: ValueId,
+    narrow_int_params: &FxHashSet<ValueId>,
     uf: &mut UnionFind,
     array_roots: &mut FxHashSet<usize>,
 ) {
     let mut stack = vec![base];
     let mut seen = FxHashSet::default();
     while let Some(cur) = stack.pop() {
+        if seen.len() >= 64 {
+            break;
+        }
         let r = ssa.resolve(cur);
         if !seen.insert(r) {
             continue;
@@ -821,28 +1320,36 @@ fn mark_ptr_chain_root(
         array_roots.insert(uf.find(r.0 as usize));
         match &ssa.values[r.0 as usize].op {
             SsaOp::BinOp {
-                kind: BinKind::Add | BinKind::Sub,
+                kind: BinKind::Add,
                 lhs,
                 rhs,
                 ..
             } => {
                 let lr = ssa.resolve(*lhs);
                 let rr = ssa.resolve(*rhs);
-                if matches!(
-                    ssa.values[lr.0 as usize].op,
-                    SsaOp::BinOp {
-                        kind: BinKind::Mul | BinKind::Shl,
-                        ..
-                    }
-                ) {
+                if ptr_likelihood_score(ssa, uf, narrow_int_params, rr, 0)
+                    > ptr_likelihood_score(ssa, uf, narrow_int_params, lr, 0)
+                {
                     stack.push(rr);
                 } else {
                     stack.push(lr);
                 }
             }
+            SsaOp::BinOp {
+                kind: BinKind::Sub,
+                lhs,
+                ..
+            } => {
+                stack.push(ssa.resolve(*lhs));
+            }
             SsaOp::Phi { incoming, .. } => {
-                for &(_, inc) in incoming {
-                    stack.push(inc);
+                for &(_, inc) in incoming.iter().take(64) {
+                    if !matches!(
+                        ssa.values[ssa.resolve(inc).0 as usize].op,
+                        SsaOp::Undef | SsaOp::Const(0, _)
+                    ) {
+                        stack.push(inc);
+                    }
                 }
             }
             _ => {}
@@ -854,7 +1361,7 @@ fn constrain_scalar_use(ssa: &SsaFunc, uf: &mut UnionFind, v: ValueId, bits: u32
     let r = ssa.resolve(v);
     if !matches!(
         uf.get(r.0 as usize),
-        TypeLat::Ptr(_) | TypeLat::CStr | TypeLat::FuncPtr
+        TypeLat::Ptr(_) | TypeLat::CStr | TypeLat::FuncPtr | TypeLat::Float(_)
     ) {
         uf.constrain(r.0 as usize, TypeLat::Int(bits, sign));
     }
@@ -868,7 +1375,7 @@ fn constrain_scalar_use(ssa: &SsaFunc, uf: &mut UnionFind, v: ValueId, bits: u32
             let inner = ssa.resolve(*val);
             if !matches!(
                 uf.get(inner.0 as usize),
-                TypeLat::Ptr(_) | TypeLat::CStr | TypeLat::FuncPtr
+                TypeLat::Ptr(_) | TypeLat::CStr | TypeLat::FuncPtr | TypeLat::Float(_)
             ) {
                 let adj_bits = if bits < 32
                     && matches!(
@@ -888,6 +1395,7 @@ fn constrain_scalar_use(ssa: &SsaFunc, uf: &mut UnionFind, v: ValueId, bits: u32
 
 fn propagate_ptr_from_deref(
     ssa: &SsaFunc,
+    narrow_int_params: &FxHashSet<ValueId>,
     uf: &mut UnionFind,
     addr: ValueId,
     elem_bits: u32,
@@ -895,9 +1403,30 @@ fn propagate_ptr_from_deref(
     is_store: bool,
 ) {
     let _ = is_store;
+    propagate_ptr_from_deref_pointee(
+        ssa,
+        narrow_int_params,
+        uf,
+        addr,
+        Pointee::Int(elem_bits, SignHint::Signed),
+        array_roots,
+    );
+}
+
+fn propagate_ptr_from_deref_pointee(
+    ssa: &SsaFunc,
+    narrow_int_params: &FxHashSet<ValueId>,
+    uf: &mut UnionFind,
+    addr: ValueId,
+    pointee: Pointee,
+    array_roots: &mut FxHashSet<usize>,
+) {
     let mut stack = vec![addr];
     let mut seen = FxHashSet::default();
     while let Some(cur) = stack.pop() {
+        if seen.len() >= 64 {
+            break;
+        }
         let r = ssa.resolve(cur);
         if !seen.insert(r) {
             continue;
@@ -911,50 +1440,52 @@ fn propagate_ptr_from_deref(
             } => {
                 let l = ssa.resolve(*lhs);
                 let rr = ssa.resolve(*rhs);
-                let (ptr_side, idx_side) = if matches!(
-                    ssa.values[l.0 as usize].op,
+                let is_add = matches!(
+                    ssa.values[r.0 as usize].op,
                     SsaOp::BinOp {
-                        kind: BinKind::Mul | BinKind::Shl,
+                        kind: BinKind::Add,
                         ..
                     }
-                ) && matches!(
-                    ssa.values[rr.0 as usize].op,
-                    SsaOp::Param(_) | SsaOp::Call { .. } | SsaOp::Phi { .. } | SsaOp::StackAddr(_)
-                ) {
-                    (rr, l)
+                );
+                let l_score = ptr_likelihood_score(ssa, uf, narrow_int_params, l, 0);
+                let r_score = ptr_likelihood_score(ssa, uf, narrow_int_params, rr, 0);
+                let (ptr_side, idx_side, p_score) = if is_add && r_score > l_score {
+                    (rr, l, r_score)
                 } else {
-                    (l, rr)
+                    (l, rr, l_score)
                 };
-                if !matches!(ssa.values[idx_side.0 as usize].op, SsaOp::Const(_, _)) {
-                    array_roots.insert(uf.find(ptr_side.0 as usize));
+                if p_score >= -10 {
+                    if !matches!(ssa.values[idx_side.0 as usize].op, SsaOp::Const(_, _)) {
+                        array_roots.insert(uf.find(ptr_side.0 as usize));
+                    }
+                    stack.push(ptr_side);
                 }
-                stack.push(ptr_side);
             }
             SsaOp::Phi { incoming, .. } => {
-                uf.constrain(
-                    r.0 as usize,
-                    TypeLat::Ptr(Pointee::Int(elem_bits, SignHint::Signed)),
-                );
+                if ptr_likelihood_score(ssa, uf, narrow_int_params, r, 0) < -10 {
+                    continue;
+                }
+                uf.constrain(r.0 as usize, TypeLat::Ptr(pointee.clone()));
                 if incoming
                     .iter()
+                    .take(64)
                     .any(|&(_, inc)| is_ptr_plus_const(ssa, inc, r))
                 {
                     array_roots.insert(uf.find(r.0 as usize));
                 }
-                for &(_, inc) in incoming {
+                for &(_, inc) in incoming.iter().take(64) {
+                    let ir = ssa.resolve(inc);
                     if !matches!(
-                        ssa.values[ssa.resolve(inc).0 as usize].op,
+                        ssa.values[ir.0 as usize].op,
                         SsaOp::Undef | SsaOp::Const(0, _)
-                    ) {
+                    ) && ptr_likelihood_score(ssa, uf, narrow_int_params, ir, 0) >= -10
+                    {
                         stack.push(inc);
                     }
                 }
             }
             SsaOp::Param(_) | SsaOp::Call { .. } => {
-                uf.constrain(
-                    r.0 as usize,
-                    TypeLat::Ptr(Pointee::Int(elem_bits, SignHint::Signed)),
-                );
+                uf.constrain(r.0 as usize, TypeLat::Ptr(pointee.clone()));
             }
             _ => {}
         }
@@ -1025,21 +1556,67 @@ fn apply_call_type_constraints(
         return;
     }
 
-    if let CallTarget::Direct(va) = target
-        && let Some(summary) = callee_cache
+    if let CallTarget::Direct(va) = target {
+        if !callee_cache.contains_key(va) && callee_cache.len() >= 256 {
+            return;
+        }
+        if let Some(summary) = callee_cache
             .entry(*va)
             .or_insert_with(|| summarize_callee(index, *va, abi, noreturn_set))
             .as_ref()
-    {
-        if !summary.returns_value {
-            uf.constrain(call_id.0 as usize, TypeLat::Void);
-        } else {
-            uf.constrain(call_id.0 as usize, TypeLat::Int(32, SignHint::Signed));
-        }
-        for &pidx in &summary.ptr_args {
-            if let Some(&arg) = args.get(pidx) {
-                let ar = ssa.resolve(arg);
-                uf.constrain(ar.0 as usize, TypeLat::Ptr(Pointee::Unknown));
+        {
+            if !summary.returns_value {
+                uf.constrain(call_id.0 as usize, TypeLat::Void);
+            } else if summary.returns_fp {
+                let fb = if ssa.values[call_id.0 as usize].width == Width::B32 {
+                    32
+                } else {
+                    64
+                };
+                uf.constrain(call_id.0 as usize, TypeLat::Float(fb));
+            } else if summary.returns_ptr {
+                if !matches!(
+                    uf.get(call_id.0 as usize),
+                    TypeLat::Ptr(_) | TypeLat::CStr | TypeLat::FuncPtr
+                ) {
+                    uf.constrain(call_id.0 as usize, TypeLat::Ptr(Pointee::Unknown));
+                }
+            } else if !matches!(
+                uf.get(call_id.0 as usize),
+                TypeLat::Ptr(_) | TypeLat::CStr | TypeLat::FuncPtr | TypeLat::Float(_)
+            ) {
+                uf.constrain(call_id.0 as usize, TypeLat::Int(32, SignHint::Signed));
+            }
+            if !abi.positional_fp_slots {
+                for idx in summary.arg_count..args.len() {
+                    if let Some(&arg) = args.get(idx) {
+                        let ar = ssa.resolve(arg);
+                        let fb = if ssa.values[ar.0 as usize].width == Width::B32 {
+                            32
+                        } else {
+                            64
+                        };
+                        uf.constrain(ar.0 as usize, TypeLat::Float(fb));
+                    }
+                }
+            } else {
+                for &fslot in &summary.fp_arg_slots {
+                    if let Some(&arg) = args.get(fslot) {
+                        let ar = ssa.resolve(arg);
+                        let fb = if ssa.values[ar.0 as usize].width == Width::B32 {
+                            32
+                        } else {
+                            64
+                        };
+                        uf.constrain(ar.0 as usize, TypeLat::Float(fb));
+                    }
+                }
+            }
+            for &pidx in &summary.ptr_args {
+                if let Some(&arg) = args.get(pidx) {
+                    let ar = ssa.resolve(arg);
+                    uf.constrain(ar.0 as usize, TypeLat::Ptr(Pointee::Unknown));
+                }
             }
         }
     }
@@ -1061,22 +1638,13 @@ fn normalize_final_type(ty: &TypeLat, op: &SsaOp) -> TypeLat {
     }
 }
 
-fn finalize_param_type(ssa: &SsaFunc, param_id: ValueId, inferred: &TypeLat) -> TypeLat {
+fn finalize_param_type(used_as_64: bool, inferred: &TypeLat) -> TypeLat {
     match inferred {
-        TypeLat::Ptr(_) | TypeLat::CStr | TypeLat::FuncPtr => inferred.clone(),
+        TypeLat::Ptr(_) | TypeLat::CStr | TypeLat::FuncPtr | TypeLat::Float(_) => inferred.clone(),
         TypeLat::Bool | TypeLat::Void | TypeLat::Top | TypeLat::Bottom => {
             TypeLat::Int(32, SignHint::Signed)
         }
         TypeLat::Int(b, sign) => {
-            // Check whether parameter is ever used as a genuine 64-bit integer outside sub-32 BitSlices.
-            let used_as_64 = ssa.values.iter().any(|vd| {
-                ssa.live_values.contains(&vd.id)
-                    && matches!(
-                        vd.op,
-                        SsaOp::BinOp { lhs, rhs, width: Width::B64, .. }
-                            if ssa.resolve(lhs) == param_id || ssa.resolve(rhs) == param_id
-                    )
-            });
             let nb = if (*b >= 64 && !used_as_64) || *b < 8 {
                 32
             } else {

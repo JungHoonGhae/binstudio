@@ -19,6 +19,7 @@ use crate::types::{
 #[derive(Clone, Debug)]
 pub enum SsaOp {
     Param(u16),
+    FpParam(u16),
     InitialSaved(u16),
     Const(u64, Width),
     Const128 {
@@ -103,6 +104,19 @@ pub enum SsaOp {
         lhs: ValueId,
         rhs: ValueId,
         elem: Width,
+        lanes: u8,
+    },
+    VecUzp2 {
+        lhs: ValueId,
+        rhs: ValueId,
+        elem: Width,
+        lanes: u8,
+    },
+    VecDot {
+        acc: ValueId,
+        lhs: ValueId,
+        rhs: ValueId,
+        signed: bool,
         lanes: u8,
     },
     VecShuffle {
@@ -200,7 +214,10 @@ pub struct SsaFunc {
     pub escaping_stack_bases: Vec<i64>,
     pub stack_array_sizes: FxHashMap<i64, usize>,
     pub max_param_used: Option<u16>,
+    pub fp_param_count: usize,
+    pub param_slots: Vec<(bool, u16)>,
     pub has_return_value: bool,
+    pub return_is_fp: bool,
     pub live_values: FxHashSet<ValueId>,
     pub adrp_total: usize,
     pub adrp_resolved: usize,
@@ -211,7 +228,7 @@ impl SsaFunc {
     pub fn resolve(&self, mut v: ValueId) -> ValueId {
         let mut steps = 0;
         while let SsaOp::Copy(inner) = self.values[v.0 as usize].op {
-            if inner == v || steps > 64 {
+            if inner == v || steps > 4096 {
                 break;
             }
             v = inner;
@@ -284,12 +301,14 @@ pub fn lower_to_ssa(mut low: LowFunc, index: &BinaryIndex) -> SsaFunc {
     if low.arch == BinaryArch::Arm64 {
         (adrp_total, adrp_resolved) = cfg_pass::propagate_adrp_pages(&mut low_blocks);
     }
+
     if jump_table::resolve_jump_tables(&mut low, &low_blocks, index) {
         low_blocks = cfg_pass::build_low_cfg(&low, &noreturn_vas);
         if low.arch == BinaryArch::Arm64 {
             (adrp_total, adrp_resolved) = cfg_pass::propagate_adrp_pages(&mut low_blocks);
         }
     }
+
     cfg_pass::split_irreducible_loops(&mut low_blocks);
 
     let mut ssa = SsaFunc {
@@ -306,7 +325,10 @@ pub fn lower_to_ssa(mut low: LowFunc, index: &BinaryIndex) -> SsaFunc {
         escaping_stack_bases: Vec::new(),
         stack_array_sizes: FxHashMap::default(),
         max_param_used: None,
+        fp_param_count: 0,
+        param_slots: Vec::new(),
         has_return_value: false,
+        return_is_fp: false,
         live_values: FxHashSet::default(),
         adrp_total,
         adrp_resolved,
@@ -329,20 +351,35 @@ pub fn lower_to_ssa(mut low: LowFunc, index: &BinaryIndex) -> SsaFunc {
     prune_unreachable(&mut ssa);
     compute_rpo(&mut ssa);
 
-    let call_sp_vals = braun_lift_blocks(&mut ssa, &low_blocks, &abi, index, &noreturn_vas);
-    strip_stack_canary(&mut ssa, index);
-    simplify::run_simplification_passes(&mut ssa, &abi, index);
-    simplify::scalarize_vectors(&mut ssa, index);
-    simplify::run_simplification_passes(&mut ssa, &abi, index);
+    let lift_out = braun_lift_blocks(&mut ssa, &low_blocks, &abi, index, &noreturn_vas);
+    let mut flag_phi_cache = FxHashMap::default();
 
-    let call_sp_offsets = resolve_call_sp_offsets(&ssa, &call_sp_vals);
+    strip_stack_canary(&mut ssa, index);
+    simplify::run_simplification_passes_with_cache(&mut ssa, &abi, index, &mut flag_phi_cache);
+
+    simplify::scalarize_vectors(&mut ssa, index);
+    simplify::run_simplification_passes_with_cache(&mut ssa, &abi, index, &mut flag_phi_cache);
+
+    let call_sp_offsets = resolve_call_sp_offsets(&ssa, &lift_out.call_sp_vals);
     promote_stack_slots(&mut ssa, &abi, index, &call_sp_offsets);
-    simplify::run_simplification_passes(&mut ssa, &abi, index);
-    recover_calls_and_abi(&mut ssa, &abi, index, &call_sp_offsets, &noreturn_vas);
-    simplify::run_simplification_passes(&mut ssa, &abi, index);
+
+    simplify::run_simplification_passes_with_cache(&mut ssa, &abi, index, &mut flag_phi_cache);
+
+    recover_calls_and_abi(
+        &mut ssa,
+        &abi,
+        index,
+        &call_sp_offsets,
+        &lift_out.call_fp_args,
+        &lift_out.ret_fp_vals,
+        &noreturn_vas,
+    );
+
+    simplify::run_simplification_passes_with_cache(&mut ssa, &abi, index, &mut flag_phi_cache);
 
     compute_dominators(&mut ssa);
     compute_post_dominators(&mut ssa);
+
     mark_live_values(&mut ssa);
 
     ssa
@@ -351,21 +388,24 @@ pub fn lower_to_ssa(mut low: LowFunc, index: &BinaryIndex) -> SsaFunc {
 pub(crate) fn compute_rpo(ssa: &mut SsaFunc) {
     let mut visited = vec![false; ssa.blocks.len()];
     let mut postorder = Vec::with_capacity(ssa.blocks.len());
-
-    fn dfs(bb: BlockId, ssa: &SsaFunc, visited: &mut [bool], postorder: &mut Vec<BlockId>) {
-        let idx = bb.0 as usize;
-        if idx >= visited.len() || visited[idx] {
-            return;
-        }
-        visited[idx] = true;
-        for &succ in &ssa.blocks[idx].succs {
-            dfs(succ, ssa, visited, postorder);
-        }
-        postorder.push(bb);
-    }
-
     if !ssa.blocks.is_empty() {
-        dfs(BlockId(0), ssa, &mut visited, &mut postorder);
+        let mut stack = vec![(0usize, 0usize)];
+        visited[0] = true;
+        while let Some(&(idx, si)) = stack.last() {
+            if si < ssa.blocks[idx].succs.len() {
+                if let Some(top) = stack.last_mut() {
+                    top.1 = si + 1;
+                }
+                let succ = ssa.blocks[idx].succs[si].0 as usize;
+                if succ < visited.len() && !visited[succ] {
+                    visited[succ] = true;
+                    stack.push((succ, 0));
+                }
+            } else {
+                stack.pop();
+                postorder.push(BlockId(idx as u32));
+            }
+        }
     }
     postorder.reverse();
     ssa.rpo = postorder;
@@ -386,16 +426,31 @@ pub(crate) fn prune_unreachable(ssa: &mut SsaFunc) {
 
 struct BraunBuilder {
     current_def: FxHashMap<(BlockId, u32), ValueId>,
+    immutable_defs: FxHashMap<u32, ValueId>,
     sealed: FxHashSet<BlockId>,
     incomplete_phis: FxHashMap<BlockId, Vec<(u32, ValueId)>>,
+    phi_users: FxHashMap<ValueId, FxHashSet<ValueId>>,
+}
+
+enum ReadFrame {
+    AddPhi {
+        bb: BlockId,
+        phi: ValueId,
+        preds: Vec<BlockId>,
+        next_idx: usize,
+        incoming: Vec<(BlockId, ValueId)>,
+        chain: Vec<BlockId>,
+    },
 }
 
 impl BraunBuilder {
     fn new() -> Self {
         Self {
             current_def: FxHashMap::default(),
+            immutable_defs: FxHashMap::default(),
             sealed: FxHashSet::default(),
             incomplete_phis: FxHashMap::default(),
+            phi_users: FxHashMap::default(),
         }
     }
 
@@ -414,58 +469,156 @@ impl BraunBuilder {
         self.current_def.insert((bb, var), val);
     }
 
+    fn record_phi_users(&mut self, phi: ValueId, incoming: &[(BlockId, ValueId)], ssa: &SsaFunc) {
+        for &(_, v) in incoming {
+            let rv = ssa.resolve(v);
+            if rv != phi && matches!(ssa.values[rv.0 as usize].op, SsaOp::Phi { .. }) {
+                self.phi_users.entry(rv).or_default().insert(phi);
+            }
+        }
+    }
+
     fn read_var(&mut self, var: u32, bb: BlockId, ssa: &mut SsaFunc, width: Width) -> ValueId {
+        if let Some(&val) = self.immutable_defs.get(&var) {
+            return ssa.resolve(val);
+        }
         if let Some(&val) = self.current_def.get(&(bb, var)) {
             return ssa.resolve(val);
         }
         let cw = Self::canonical_width(var, width);
-        self.read_var_recursive(var, bb, ssa, cw)
+        self.read_var_iterative(var, bb, ssa, cw)
     }
 
-    fn read_var_recursive(
+    fn read_var_iterative(
         &mut self,
         var: u32,
-        bb: BlockId,
+        start_bb: BlockId,
         ssa: &mut SsaFunc,
         width: Width,
     ) -> ValueId {
-        let preds = ssa.blocks[bb.0 as usize].preds.clone();
-        let val = if !self.sealed.contains(&bb) {
-            let addr = ssa.blocks[bb.0 as usize].start_va;
-            let phi = ssa.new_value(
-                bb,
-                addr,
-                width,
-                SsaOp::Phi {
-                    var_hint: var,
+        let mut frames: Vec<ReadFrame> = Vec::new();
+        let mut cur_bb = start_bb;
+
+        'outer: loop {
+            let mut chain: Vec<BlockId> = Vec::new();
+            let mut chain_set: FxHashSet<BlockId> = FxHashSet::default();
+            let mut val = loop {
+                if let Some(&v) = self.current_def.get(&(cur_bb, var)) {
+                    break ssa.resolve(v);
+                }
+                if !self.sealed.contains(&cur_bb) {
+                    let addr = ssa.blocks[cur_bb.0 as usize].start_va;
+                    let phi = ssa.new_value(
+                        cur_bb,
+                        addr,
+                        width,
+                        SsaOp::Phi {
+                            var_hint: var,
+                            incoming: Vec::new(),
+                        },
+                    );
+                    ssa.blocks[cur_bb.0 as usize].phis.push(phi);
+                    self.incomplete_phis
+                        .entry(cur_bb)
+                        .or_default()
+                        .push((var, phi));
+                    self.write_var(var, cur_bb, phi);
+                    break phi;
+                }
+                let preds = &ssa.blocks[cur_bb.0 as usize].preds;
+                if preds.is_empty() {
+                    let addr = ssa.blocks[cur_bb.0 as usize].start_va;
+                    let undef = ssa.new_value(cur_bb, addr, width, SsaOp::Undef);
+                    self.write_var(var, cur_bb, undef);
+                    break undef;
+                }
+                if preds.len() == 1 {
+                    if !chain_set.insert(cur_bb) {
+                        let addr = ssa.blocks[cur_bb.0 as usize].start_va;
+                        let undef = ssa.new_value(cur_bb, addr, width, SsaOp::Undef);
+                        self.write_var(var, cur_bb, undef);
+                        break undef;
+                    }
+                    chain.push(cur_bb);
+                    cur_bb = preds[0];
+                    continue;
+                }
+                let preds_owned = preds.clone();
+                let addr = ssa.blocks[cur_bb.0 as usize].start_va;
+                let phi = ssa.new_value(
+                    cur_bb,
+                    addr,
+                    width,
+                    SsaOp::Phi {
+                        var_hint: var,
+                        incoming: Vec::new(),
+                    },
+                );
+                ssa.blocks[cur_bb.0 as usize].phis.push(phi);
+                self.write_var(var, cur_bb, phi);
+                for &b in &chain {
+                    self.write_var(var, b, phi);
+                }
+                let first_pred = preds_owned[0];
+                frames.push(ReadFrame::AddPhi {
+                    bb: cur_bb,
+                    phi,
+                    preds: preds_owned,
+                    next_idx: 0,
                     incoming: Vec::new(),
-                },
-            );
-            ssa.blocks[bb.0 as usize].phis.push(phi);
-            self.incomplete_phis.entry(bb).or_default().push((var, phi));
-            phi
-        } else if preds.is_empty() {
-            let addr = ssa.blocks[bb.0 as usize].start_va;
-            ssa.new_value(bb, addr, width, SsaOp::Undef)
-        } else if preds.len() == 1 {
-            self.read_var(var, preds[0], ssa, width)
-        } else {
-            let addr = ssa.blocks[bb.0 as usize].start_va;
-            let phi = ssa.new_value(
-                bb,
-                addr,
-                width,
-                SsaOp::Phi {
-                    var_hint: var,
-                    incoming: Vec::new(),
-                },
-            );
-            ssa.blocks[bb.0 as usize].phis.push(phi);
-            self.write_var(var, bb, phi);
-            self.add_phi_operands(var, phi, bb, ssa, width)
-        };
-        self.write_var(var, bb, val);
-        val
+                    chain,
+                });
+                cur_bb = first_pred;
+                continue 'outer;
+            };
+
+            for b in chain {
+                self.write_var(var, b, val);
+            }
+
+            loop {
+                val = ssa.resolve(val);
+                let Some(top) = frames.last_mut() else {
+                    return val;
+                };
+                match top {
+                    ReadFrame::AddPhi {
+                        preds,
+                        next_idx,
+                        incoming,
+                        ..
+                    } => {
+                        let done_pred = preds[*next_idx];
+                        incoming.push((done_pred, val));
+                        *next_idx += 1;
+                        if *next_idx < preds.len() {
+                            cur_bb = preds[*next_idx];
+                            break;
+                        }
+                        let ReadFrame::AddPhi {
+                            bb,
+                            phi,
+                            incoming,
+                            chain: frame_chain,
+                            ..
+                        } = frames.pop().unwrap();
+                        if let SsaOp::Phi {
+                            incoming: ref mut inc,
+                            ..
+                        } = ssa.values[phi.0 as usize].op
+                        {
+                            *inc = incoming.clone();
+                        }
+                        self.record_phi_users(phi, &incoming, ssa);
+                        val = self.try_remove_trivial_phi(phi, ssa);
+                        self.write_var(var, bb, val);
+                        for b in frame_chain {
+                            self.write_var(var, b, val);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn add_phi_operands(
@@ -487,58 +640,74 @@ impl BraunBuilder {
             ..
         } = ssa.values[phi.0 as usize].op
         {
-            *inc = incoming;
+            *inc = incoming.clone();
         }
+        self.record_phi_users(phi, &incoming, ssa);
         self.try_remove_trivial_phi(phi, ssa)
     }
 
-    fn try_remove_trivial_phi(&mut self, phi: ValueId, ssa: &mut SsaFunc) -> ValueId {
-        let incoming = match &ssa.values[phi.0 as usize].op {
-            SsaOp::Phi { incoming, .. } => incoming.clone(),
-            _ => return ssa.resolve(phi),
-        };
-        let mut same: Option<ValueId> = None;
-        for &(_, op) in &incoming {
-            let r = ssa.resolve(op);
-            if Some(r) == same || r == phi {
+    fn try_remove_trivial_phi(&mut self, root_phi: ValueId, ssa: &mut SsaFunc) -> ValueId {
+        let mut wl = vec![root_phi];
+        let mut root_rep = None;
+
+        while let Some(phi) = wl.pop() {
+            let incoming = match &ssa.values[phi.0 as usize].op {
+                SsaOp::Phi { incoming, .. } => incoming.clone(),
+                _ => {
+                    if phi == root_phi && root_rep.is_none() {
+                        root_rep = Some(ssa.resolve(phi));
+                    }
+                    continue;
+                }
+            };
+            let mut same: Option<ValueId> = None;
+            let mut non_trivial = false;
+            for &(_, op) in &incoming {
+                let r = ssa.resolve(op);
+                if Some(r) == same || r == phi {
+                    continue;
+                }
+                if same.is_some() {
+                    non_trivial = true;
+                    break;
+                }
+                same = Some(r);
+            }
+            if non_trivial {
+                if phi == root_phi && root_rep.is_none() {
+                    root_rep = Some(phi);
+                }
                 continue;
             }
-            if same.is_some() {
-                return phi;
+            let rep_raw = match same {
+                Some(v) => v,
+                None => ssa.new_value(
+                    ssa.values[phi.0 as usize].block,
+                    ssa.values[phi.0 as usize].addr,
+                    ssa.values[phi.0 as usize].width,
+                    SsaOp::Undef,
+                ),
+            };
+            let replacement = ssa.resolve(rep_raw);
+            ssa.values[phi.0 as usize].op = SsaOp::Copy(replacement);
+            let bb = ssa.values[phi.0 as usize].block;
+            ssa.blocks[bb.0 as usize].phis.retain(|&p| p != phi);
+            if phi == root_phi {
+                root_rep = Some(replacement);
             }
-            same = Some(r);
-        }
-        let replacement = match same {
-            Some(v) => v,
-            None => ssa.new_value(
-                ssa.values[phi.0 as usize].block,
-                ssa.values[phi.0 as usize].addr,
-                ssa.values[phi.0 as usize].width,
-                SsaOp::Undef,
-            ),
-        };
-        ssa.values[phi.0 as usize].op = SsaOp::Copy(replacement);
-        let bb = ssa.values[phi.0 as usize].block;
-        ssa.blocks[bb.0 as usize].phis.retain(|&p| p != phi);
-        for val in self.current_def.values_mut() {
-            if *val == phi {
-                *val = replacement;
-            }
-        }
-        let phi_users: Vec<ValueId> = ssa
-            .values
-            .iter()
-            .filter_map(|vd| match &vd.op {
-                SsaOp::Phi { incoming, .. } if incoming.iter().any(|&(_, u)| u == phi) => {
-                    Some(vd.id)
+            if let Some(users) = self.phi_users.remove(&phi) {
+                let rep_is_phi = matches!(ssa.values[replacement.0 as usize].op, SsaOp::Phi { .. });
+                for user in users {
+                    if user != phi && matches!(ssa.values[user.0 as usize].op, SsaOp::Phi { .. }) {
+                        if rep_is_phi {
+                            self.phi_users.entry(replacement).or_default().insert(user);
+                        }
+                        wl.push(user);
+                    }
                 }
-                _ => None,
-            })
-            .collect();
-        for user in phi_users {
-            self.try_remove_trivial_phi(user, ssa);
+            }
         }
-        replacement
+        ssa.resolve(root_rep.unwrap_or(root_phi))
     }
 
     fn seal_block(&mut self, bb: BlockId, ssa: &mut SsaFunc) {
@@ -569,32 +738,78 @@ fn resolve_call_target(target: &CallTarget, index: &BinaryIndex) -> CallTarget {
     }
 }
 
+struct LiftOutputs {
+    call_sp_vals: FxHashMap<ValueId, ValueId>,
+    call_fp_args: FxHashMap<ValueId, Vec<ValueId>>,
+    ret_fp_vals: FxHashMap<BlockId, ValueId>,
+}
+
 fn braun_lift_blocks(
     ssa: &mut SsaFunc,
     low_blocks: &[LowBlock],
     abi: &AbiProfile,
     index: &BinaryIndex,
     noreturn_vas: &FxHashSet<u64>,
-) -> FxHashMap<ValueId, ValueId> {
+) -> LiftOutputs {
     let mut builder = BraunBuilder::new();
     let mut call_sp_vals = FxHashMap::default();
+    let mut call_fp_args: FxHashMap<ValueId, Vec<ValueId>> = FxHashMap::default();
+    let mut ret_fp_vals: FxHashMap<BlockId, ValueId> = FxHashMap::default();
     let entry_bb = BlockId(0);
     let entry_va = ssa.start_va;
 
+    // Identify registers that are never written in any reachable LowBlock so `read_var`
+    // can resolve them in O(1) directly to their entry definition without walking huge CFGs.
+    let mut writable_vars: FxHashSet<u32> = FxHashSet::default();
+    let mut has_calls = false;
+    for &bb in &ssa.rpo {
+        let lb = &low_blocks[bb.0 as usize];
+        for insn in &lb.insns {
+            match &insn.kind {
+                LowInsnKind::Assign { dst, .. } => {
+                    writable_vars.insert(*dst as u32);
+                }
+                LowInsnKind::SetFlags(_) => {
+                    writable_vars.insert(REG_FLAGS as u32);
+                }
+                LowInsnKind::Call { .. } => {
+                    has_calls = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if has_calls {
+        writable_vars.insert(abi.ret_reg as u32);
+        writable_vars.insert(abi.fp_ret_reg as u32);
+    }
+
+    let mut bind_entry = |var: u32, val: ValueId| {
+        if !writable_vars.contains(&var) {
+            builder.immutable_defs.insert(var, val);
+        } else {
+            builder.write_var(var, entry_bb, val);
+        }
+    };
+
     let sp_val = ssa.new_value(entry_bb, entry_va, Width::B64, SsaOp::StackAddr(0));
-    builder.write_var(abi.sp_reg as u32, entry_bb, sp_val);
+    bind_entry(abi.sp_reg as u32, sp_val);
 
     for (idx, &reg) in abi.arg_regs.iter().enumerate() {
         let p = ssa.new_value(entry_bb, entry_va, Width::B64, SsaOp::Param(idx as u16));
-        builder.write_var(reg as u32, entry_bb, p);
+        bind_entry(reg as u32, p);
+    }
+    for (idx, &freg) in abi.fp_arg_regs.iter().enumerate() {
+        let fp = ssa.new_value(entry_bb, entry_va, Width::B64, SsaOp::FpParam(idx as u16));
+        bind_entry(freg as u32, fp);
     }
     for &reg in abi.callee_saved {
         let s = ssa.new_value(entry_bb, entry_va, Width::B64, SsaOp::InitialSaved(reg));
-        builder.write_var(reg as u32, entry_bb, s);
+        bind_entry(reg as u32, s);
     }
     for &reg in abi.callee_saved_vec {
         let s = ssa.new_value(entry_bb, entry_va, Width::B128, SsaOp::InitialSaved(reg));
-        builder.write_var(reg as u32, entry_bb, s);
+        bind_entry(reg as u32, s);
     }
 
     let rpo = ssa.rpo.clone();
@@ -670,6 +885,10 @@ fn braun_lift_blocks(
                     for &areg in abi.arg_regs {
                         args.push(builder.read_var(areg as u32, bb, ssa, Width::B64));
                     }
+                    let mut fp_args = Vec::with_capacity(abi.fp_arg_regs.len());
+                    for &freg in abi.fp_arg_regs {
+                        fp_args.push(builder.read_var(freg as u32, bb, ssa, Width::B256));
+                    }
                     let resolved_target = resolve_call_target(target, index);
                     let call_val = ssa.emit_stmt(
                         bb,
@@ -682,7 +901,9 @@ fn braun_lift_blocks(
                         },
                     );
                     call_sp_vals.insert(call_val, sp_at_call);
+                    call_fp_args.insert(call_val, fp_args);
                     builder.write_var(abi.ret_reg as u32, bb, call_val);
+                    builder.write_var(abi.fp_ret_reg as u32, bb, call_val);
                     let nr = *is_noreturn
                         || matches!(target, CallTarget::Direct(va) if noreturn_vas.contains(va));
                     if nr {
@@ -724,6 +945,10 @@ fn braun_lift_blocks(
                         for &areg in abi.arg_regs {
                             args.push(builder.read_var(areg as u32, bb, ssa, Width::B64));
                         }
+                        let mut fp_args = Vec::with_capacity(abi.fp_arg_regs.len());
+                        for &freg in abi.fp_arg_regs {
+                            fp_args.push(builder.read_var(freg as u32, bb, ssa, Width::B256));
+                        }
                         let resolved_target = resolve_call_target(target, index);
                         let call_v = ssa.emit_stmt(
                             bb,
@@ -736,6 +961,7 @@ fn braun_lift_blocks(
                             },
                         );
                         call_sp_vals.insert(call_v, sp_at_call);
+                        call_fp_args.insert(call_v, fp_args);
                         let nr = *is_noreturn
                             || matches!(target, CallTarget::Direct(va) if noreturn_vas.contains(va));
                         ssa.blocks[bb.0 as usize].term = if nr {
@@ -779,6 +1005,8 @@ fn braun_lift_blocks(
                     }
                     LowInsnKind::Ret => {
                         let rv = builder.read_var(abi.ret_reg as u32, bb, ssa, Width::B64);
+                        let fp_rv = builder.read_var(abi.fp_ret_reg as u32, bb, ssa, Width::B256);
+                        ret_fp_vals.insert(bb, fp_rv);
                         ssa.blocks[bb.0 as usize].term = Terminator::Ret(Some(rv));
                     }
                     LowInsnKind::Trap | LowInsnKind::IndirectJump(_) => {
@@ -798,7 +1026,11 @@ fn braun_lift_blocks(
         builder.seal_block(bb, ssa);
     }
 
-    call_sp_vals
+    LiftOutputs {
+        call_sp_vals,
+        call_fp_args,
+        ret_fp_vals,
+    }
 }
 
 fn emit_low_expr(
@@ -1034,6 +1266,58 @@ fn emit_low_expr(
                 },
             )
         }
+        LowExpr::VecUzp2 {
+            lhs,
+            rhs,
+            elem,
+            lanes,
+        } => {
+            let lv = emit_low_expr(builder, ssa, bb, addr, lhs);
+            let rv = emit_low_expr(builder, ssa, bb, addr, rhs);
+            let total_bits = (*lanes as u32) * elem.bits();
+            let vw = if total_bits <= 64 {
+                Width::B64
+            } else if total_bits <= 128 {
+                Width::B128
+            } else {
+                Width::B256
+            };
+            ssa.new_value(
+                bb,
+                addr,
+                vw,
+                SsaOp::VecUzp2 {
+                    lhs: lv,
+                    rhs: rv,
+                    elem: *elem,
+                    lanes: *lanes,
+                },
+            )
+        }
+        LowExpr::VecDot {
+            acc,
+            lhs,
+            rhs,
+            signed,
+            lanes,
+        } => {
+            let av = emit_low_expr(builder, ssa, bb, addr, acc);
+            let lv = emit_low_expr(builder, ssa, bb, addr, lhs);
+            let rv = emit_low_expr(builder, ssa, bb, addr, rhs);
+            let vw = if *lanes <= 2 { Width::B64 } else { Width::B128 };
+            ssa.new_value(
+                bb,
+                addr,
+                vw,
+                SsaOp::VecDot {
+                    acc: av,
+                    lhs: lv,
+                    rhs: rv,
+                    signed: *signed,
+                    lanes: *lanes,
+                },
+            )
+        }
         LowExpr::VecShuffle {
             lhs,
             rhs,
@@ -1196,7 +1480,7 @@ fn emit_assign_with_flags(
             builder.write_var(dst as u32, bb, assigned_val);
             emit_low_flag_op(builder, ssa, bb, addr, fop)
         }
-        LowFlagOp::BitTest { .. } | LowFlagOp::Ccmp { .. } => {
+        LowFlagOp::BitTest { .. } | LowFlagOp::Ccmp { .. } | LowFlagOp::FloatCmp { .. } => {
             let fv = emit_low_flag_op(builder, ssa, bb, addr, fop);
             builder.write_var(dst as u32, bb, assigned_val);
             fv
@@ -1487,6 +1771,22 @@ fn emit_low_flag_op(
                     nzcv: *nzcv,
                     width: *width,
                     is_add: *is_add,
+                },
+            )
+        }
+        LowFlagOp::FloatCmp { lhs, rhs, width } => {
+            let lv = emit_low_expr(builder, ssa, bb, addr, lhs);
+            let rv = emit_low_expr(builder, ssa, bb, addr, rhs);
+            ssa.new_value(
+                bb,
+                addr,
+                *width,
+                SsaOp::SetFlags {
+                    kind: FlagOpKind::FloatCmp,
+                    lhs: lv,
+                    rhs: rv,
+                    width: *width,
+                    res: None,
                 },
             )
         }
@@ -1930,19 +2230,32 @@ fn promote_stack_slots(
     }
 
     let mut promotable_offs = FxHashSet::default();
+    let mut store_blocks: FxHashMap<i64, FxHashSet<BlockId>> = FxHashMap::default();
+    let mut load_blocks: FxHashMap<i64, FxHashSet<BlockId>> = FxHashMap::default();
     for bb in &ssa.blocks {
         for &sid in &bb.stmts {
             if call_arg_stores.contains(&sid) {
                 continue;
             }
             match ssa.values[sid.0 as usize].op {
-                SsaOp::Store { addr, .. } | SsaOp::Load { addr, .. } => {
+                SsaOp::Store { addr, .. } => {
                     let a = ssa.resolve(addr);
                     if let SsaOp::StackAddr(off) = ssa.values[a.0 as usize].op
                         && !is_escaping(off)
                         && !spill_offs.contains(&off)
                     {
                         promotable_offs.insert(off);
+                        store_blocks.entry(off).or_default().insert(bb.id);
+                    }
+                }
+                SsaOp::Load { addr, .. } => {
+                    let a = ssa.resolve(addr);
+                    if let SsaOp::StackAddr(off) = ssa.values[a.0 as usize].op
+                        && !is_escaping(off)
+                        && !spill_offs.contains(&off)
+                    {
+                        promotable_offs.insert(off);
+                        load_blocks.entry(off).or_default().insert(bb.id);
                     }
                 }
                 _ => {}
@@ -1954,10 +2267,63 @@ fn promote_stack_slots(
         return;
     }
 
+    // Partition stack slots into:
+    // (1) never-stored offsets (every load reads Undef directly without CFG walking),
+    // (2) single-block local offsets (every load reads prior in-block store),
+    // (3) genuine cross-block / multi-block slots handled via BraunBuilder.
+    let mut never_stored_offs = FxHashSet::default();
+    let mut local_only_offs = FxHashSet::default();
+    let mut cross_block_offs = Vec::new();
+    for &off in &promotable_offs {
+        let Some(sb) = store_blocks.get(&off) else {
+            never_stored_offs.insert(off);
+            continue;
+        };
+        let lb_opt = load_blocks.get(&off);
+        if sb.len() == 1 && lb_opt.is_none_or(|lb| lb.is_empty() || (lb.len() == 1 && lb == sb)) {
+            let the_bb = *sb.iter().next().unwrap();
+            let mut safe_local = true;
+            if lb_opt.is_some_and(|lb| !lb.is_empty())
+                && !ssa.blocks[the_bb.0 as usize].preds.is_empty()
+            {
+                // Verify no Load precedes the first Store in this single block when preds exist.
+                let mut seen_store = false;
+                for &sid in &ssa.blocks[the_bb.0 as usize].stmts {
+                    if call_arg_stores.contains(&sid) {
+                        continue;
+                    }
+                    match ssa.values[sid.0 as usize].op {
+                        SsaOp::Store { addr, .. } => {
+                            let a = ssa.resolve(addr);
+                            if matches!(ssa.values[a.0 as usize].op, SsaOp::StackAddr(o) if o == off)
+                            {
+                                seen_store = true;
+                            }
+                        }
+                        SsaOp::Load { addr, .. } => {
+                            let a = ssa.resolve(addr);
+                            if matches!(ssa.values[a.0 as usize].op, SsaOp::StackAddr(o) if o == off)
+                                && !seen_store
+                            {
+                                safe_local = false;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if safe_local {
+                local_only_offs.insert(off);
+                continue;
+            }
+        }
+        cross_block_offs.push(off);
+    }
+    cross_block_offs.sort_unstable();
+
     let mut off_to_var: FxHashMap<i64, u32> = FxHashMap::default();
-    let mut sorted_offs: Vec<i64> = promotable_offs.into_iter().collect();
-    sorted_offs.sort_unstable();
-    for (i, off) in sorted_offs.iter().enumerate() {
+    for (i, off) in cross_block_offs.iter().enumerate() {
         off_to_var.insert(*off, 10_000 + i as u32);
     }
 
@@ -1966,11 +2332,14 @@ fn promote_stack_slots(
     let mut visited = FxHashSet::default();
 
     for &bb in &rpo {
-        let preds = ssa.blocks[bb.0 as usize].preds.clone();
-        if preds.iter().all(|p| visited.contains(p)) {
-            builder.seal_block(bb, ssa);
+        if !off_to_var.is_empty() {
+            let preds = ssa.blocks[bb.0 as usize].preds.clone();
+            if preds.iter().all(|p| visited.contains(p)) {
+                builder.seal_block(bb, ssa);
+            }
         }
 
+        let mut local_vals: FxHashMap<i64, ValueId> = FxHashMap::default();
         let stmts = ssa.blocks[bb.0 as usize].stmts.clone();
         let mut kept = Vec::with_capacity(stmts.len());
         for sid in stmts {
@@ -1983,23 +2352,41 @@ fn promote_stack_slots(
             match op {
                 SsaOp::Store { addr, val, .. } => {
                     let a = ssa.resolve(addr);
-                    if let SsaOp::StackAddr(off) = ssa.values[a.0 as usize].op
-                        && let Some(&var) = off_to_var.get(&off)
-                    {
-                        let vv = ssa.resolve(val);
-                        builder.write_var(var, bb, vv);
-                        continue;
+                    if let SsaOp::StackAddr(off) = ssa.values[a.0 as usize].op {
+                        if let Some(&var) = off_to_var.get(&off) {
+                            let vv = ssa.resolve(val);
+                            builder.write_var(var, bb, vv);
+                            continue;
+                        }
+                        if local_only_offs.contains(&off) {
+                            local_vals.insert(off, ssa.resolve(val));
+                            continue;
+                        }
                     }
                     kept.push(sid);
                 }
                 SsaOp::Load { addr, .. } => {
                     let a = ssa.resolve(addr);
-                    if let SsaOp::StackAddr(off) = ssa.values[a.0 as usize].op
-                        && let Some(&var) = off_to_var.get(&off)
-                    {
-                        let loaded_val = builder.read_var(var, bb, ssa, width);
-                        ssa.values[sid.0 as usize].op = SsaOp::Copy(loaded_val);
-                        continue;
+                    if let SsaOp::StackAddr(off) = ssa.values[a.0 as usize].op {
+                        if let Some(&var) = off_to_var.get(&off) {
+                            let loaded_val = builder.read_var(var, bb, ssa, width);
+                            ssa.values[sid.0 as usize].op = SsaOp::Copy(loaded_val);
+                            continue;
+                        }
+                        if local_only_offs.contains(&off) {
+                            let loaded = local_vals.get(&off).copied().unwrap_or_else(|| {
+                                let insn_addr = ssa.values[sid.0 as usize].addr;
+                                ssa.new_value(bb, insn_addr, width, SsaOp::Undef)
+                            });
+                            ssa.values[sid.0 as usize].op = SsaOp::Copy(loaded);
+                            continue;
+                        }
+                        if never_stored_offs.contains(&off) {
+                            let insn_addr = ssa.values[sid.0 as usize].addr;
+                            let undef = ssa.new_value(bb, insn_addr, width, SsaOp::Undef);
+                            ssa.values[sid.0 as usize].op = SsaOp::Copy(undef);
+                            continue;
+                        }
                     }
                     kept.push(sid);
                 }
@@ -2010,8 +2397,10 @@ fn promote_stack_slots(
         visited.insert(bb);
     }
 
-    for &bb in &rpo {
-        builder.seal_block(bb, ssa);
+    if !off_to_var.is_empty() {
+        for &bb in &rpo {
+            builder.seal_block(bb, ssa);
+        }
     }
 }
 
@@ -2052,10 +2441,13 @@ fn recover_calls_and_abi(
     abi: &AbiProfile,
     index: &BinaryIndex,
     call_sp_offsets: &FxHashMap<ValueId, i64>,
+    call_fp_args: &FxHashMap<ValueId, Vec<ValueId>>,
+    ret_fp_vals: &FxHashMap<BlockId, ValueId>,
     noreturn_vas: &FxHashSet<u64>,
 ) {
     let mut callee_cache: FxHashMap<u64, Option<CalleeSummary>> = FxHashMap::default();
     let mut void_calls: FxHashSet<ValueId> = FxHashSet::default();
+    let mut fp_calls: FxHashSet<ValueId> = FxHashSet::default();
 
     for bb_idx in 0..ssa.blocks.len() {
         let stmts = ssa.blocks[bb_idx].stmts.clone();
@@ -2067,8 +2459,10 @@ fn recover_calls_and_abi(
             };
             let cname = resolved_call_name(&target, index);
             let sp_call = call_sp_offsets.get(&sid).copied();
+            let fp_args = call_fp_args.get(&sid).map(Vec::as_slice).unwrap_or(&[]);
             let mut recovered_args = Vec::new();
             let mut returns_value = true;
+            let mut returns_fp = false;
 
             if let Some(sig) = lookup_stdlib_sig(&cname) {
                 returns_value =
@@ -2141,23 +2535,56 @@ fn recover_calls_and_abi(
                     .clone()
             {
                 returns_value = summary.returns_value;
-                let from_regs = summary.arg_count.min(abi.arg_regs.len());
-                for &arg in args.iter().take(from_regs) {
-                    recovered_args.push(ssa.resolve(arg));
-                }
-                let on_stack = summary.arg_count.saturating_sub(abi.arg_regs.len());
-                if on_stack > 0
-                    && let Some(sp) = sp_call
-                {
-                    collect_pre_call_stack_args(
-                        ssa,
-                        &stmts,
-                        pos,
-                        sp + abi.shadow_space_bytes as i64,
-                        on_stack,
-                        &mut recovered_args,
-                        &mut consumed_store_ids,
-                    );
+                returns_fp = summary.returns_fp;
+                if abi.positional_fp_slots {
+                    let total_slots = summary.arg_count.max(summary.fp_arg_count);
+                    let reg_slots = total_slots.min(abi.arg_regs.len());
+                    for slot in 0..reg_slots {
+                        if summary.fp_arg_slots.contains(&slot)
+                            && let Some(&fp_a) = fp_args.get(slot)
+                        {
+                            recovered_args.push(ssa.resolve(fp_a));
+                        } else if let Some(&gp_a) = args.get(slot) {
+                            recovered_args.push(ssa.resolve(gp_a));
+                        }
+                    }
+                    let on_stack = total_slots.saturating_sub(abi.arg_regs.len());
+                    if on_stack > 0
+                        && let Some(sp) = sp_call
+                    {
+                        collect_pre_call_stack_args(
+                            ssa,
+                            &stmts,
+                            pos,
+                            sp + abi.shadow_space_bytes as i64,
+                            on_stack,
+                            &mut recovered_args,
+                            &mut consumed_store_ids,
+                        );
+                    }
+                } else {
+                    let from_regs = summary.arg_count.min(abi.arg_regs.len());
+                    for &arg in args.iter().take(from_regs) {
+                        recovered_args.push(ssa.resolve(arg));
+                    }
+                    let on_stack = summary.arg_count.saturating_sub(abi.arg_regs.len());
+                    if on_stack > 0
+                        && let Some(sp) = sp_call
+                    {
+                        collect_pre_call_stack_args(
+                            ssa,
+                            &stmts,
+                            pos,
+                            sp + abi.shadow_space_bytes as i64,
+                            on_stack,
+                            &mut recovered_args,
+                            &mut consumed_store_ids,
+                        );
+                    }
+                    let from_fp = summary.fp_arg_count.min(fp_args.len());
+                    for &farg in fp_args.iter().take(from_fp) {
+                        recovered_args.push(ssa.resolve(farg));
+                    }
                 }
             } else {
                 // Caller-side register-def fallback for unknown external / indirect calls.
@@ -2189,6 +2616,9 @@ fn recover_calls_and_abi(
             if !returns_value {
                 void_calls.insert(sid);
             }
+            if returns_fp {
+                fp_calls.insert(sid);
+            }
             if let SsaOp::Call {
                 args: ref mut old_args,
                 ret_width: ref mut rw,
@@ -2207,30 +2637,255 @@ fn recover_calls_and_abi(
         }
     }
 
-    let mut ret_is_defined = false;
+    // Also inspect TailCall return terminators so call args are recovered cleanly.
+    for bb_idx in 0..ssa.blocks.len() {
+        if let Terminator::Ret(Some(rv)) = ssa.blocks[bb_idx].term
+            && let r = ssa.resolve(rv)
+            && matches!(ssa.values[r.0 as usize].op, SsaOp::Call { .. })
+            && let Some(last_id) = ssa.blocks[bb_idx].stmts.last().copied()
+            && ssa.resolve(last_id) == r
+            && void_calls.contains(&r)
+        {
+            ssa.blocks[bb_idx].term = Terminator::Ret(None);
+        }
+    }
+
+    // Collect non-Ret uses and stored values so we recognize scratch store-address or partial
+    // undef-Phi return registers (`void_store_out`).
+    let mut non_ret_uses = FxHashSet::default();
+    let mut non_store_addr_uses = FxHashSet::default();
+    let mut stored_vals = FxHashSet::default();
     for bb in &ssa.blocks {
-        if let Terminator::Ret(Some(rv)) = bb.term {
-            let r = ssa.resolve(rv);
-            if !void_calls.contains(&r)
+        for &sid in &bb.stmts {
+            match &ssa.values[sid.0 as usize].op {
+                SsaOp::Store { addr, val, .. } => {
+                    non_ret_uses.insert(ssa.resolve(*addr));
+                    non_ret_uses.insert(ssa.resolve(*val));
+                    non_store_addr_uses.insert(ssa.resolve(*val));
+                    stored_vals.insert(ssa.resolve(*val));
+                }
+                SsaOp::Call { args, .. } => {
+                    for &a in args {
+                        let ar = ssa.resolve(a);
+                        non_ret_uses.insert(ar);
+                        non_store_addr_uses.insert(ar);
+                    }
+                }
+                SsaOp::BinOp { lhs, rhs, .. }
+                | SsaOp::Cmp { lhs, rhs, .. }
+                | SsaOp::SetFlags { lhs, rhs, .. } => {
+                    for u in [*lhs, *rhs] {
+                        let ur = ssa.resolve(u);
+                        non_ret_uses.insert(ur);
+                        non_store_addr_uses.insert(ur);
+                    }
+                }
+                SsaOp::UnaryOp { val, .. }
+                | SsaOp::BitSlice { val, .. }
+                | SsaOp::Load { addr: val, .. } => {
+                    let ur = ssa.resolve(*val);
+                    non_ret_uses.insert(ur);
+                    non_store_addr_uses.insert(ur);
+                }
+                SsaOp::Select {
+                    cond, t_val, f_val, ..
+                } => {
+                    for u in [*cond, *t_val, *f_val] {
+                        let ur = ssa.resolve(u);
+                        non_ret_uses.insert(ur);
+                        non_store_addr_uses.insert(ur);
+                    }
+                }
+                SsaOp::FlagCond { flags, .. } => {
+                    let ur = ssa.resolve(*flags);
+                    non_ret_uses.insert(ur);
+                    non_store_addr_uses.insert(ur);
+                }
+                _ => {}
+            }
+        }
+        match &bb.term {
+            Terminator::Branch { cond, .. } => {
+                let ur = ssa.resolve(*cond);
+                non_ret_uses.insert(ur);
+                non_store_addr_uses.insert(ur);
+            }
+            Terminator::Switch { val, .. } => {
+                let ur = ssa.resolve(*val);
+                non_ret_uses.insert(ur);
+                non_store_addr_uses.insert(ur);
+            }
+            _ => {}
+        }
+    }
+
+    let (gp_caller_ok, fp_caller_ok) = index
+        .function_by_va(ssa.start_va)
+        .map(|(fid, _)| callgraph::any_caller_reads_gp_fp_return(index, fid, abi))
+        .unwrap_or((None, None));
+
+    let mut gp_ret_defined = false;
+    let mut fp_ret_defined = false;
+    let mut fp_explicit_found = false;
+    let mut gp_explicit_found = false;
+    let mut chosen_fp_blocks: Vec<(BlockId, ValueId)> = Vec::new();
+
+    for bb in &ssa.blocks {
+        let Terminator::Ret(Some(rv)) = bb.term else {
+            continue;
+        };
+        let gp_r = ssa.resolve(rv);
+        let gp_is_explicit = !void_calls.contains(&gp_r)
+            && !matches!(
+                ssa.values[gp_r.0 as usize].op,
+                SsaOp::Undef | SsaOp::InitialSaved(_) | SsaOp::Param(_)
+            )
+            && (!non_ret_uses.contains(&gp_r) || non_store_addr_uses.contains(&gp_r))
+            && !is_undef_plus_stored_phi(ssa, gp_r, &stored_vals);
+
+        let gp_param_only =
+            matches!(ssa.values[gp_r.0 as usize].op, SsaOp::Param(_)) && gp_caller_ok == Some(true);
+        let gp_ok = gp_is_explicit || gp_param_only;
+
+        if let Some(&fp_raw) = ret_fp_vals.get(&bb.id) {
+            let fp_r = ssa.resolve(fp_raw);
+            let fp_is_explicit = !void_calls.contains(&fp_r)
                 && !matches!(
-                    ssa.values[r.0 as usize].op,
+                    ssa.values[fp_r.0 as usize].op,
                     SsaOp::Undef | SsaOp::InitialSaved(_)
                 )
+                && (!matches!(ssa.values[fp_r.0 as usize].op, SsaOp::FpParam(0))
+                    || fp_caller_ok == Some(true))
+                && is_fp_ssa_value(ssa, fp_r, &fp_calls);
+
+            if fp_is_explicit
+                && (!gp_is_explicit
+                    || (non_ret_uses.contains(&gp_r) && !non_ret_uses.contains(&fp_r)))
             {
-                ret_is_defined = true;
+                chosen_fp_blocks.push((bb.id, fp_r));
+                fp_ret_defined = true;
+                fp_explicit_found = true;
+                continue;
+            }
+        }
+
+        if gp_is_explicit {
+            gp_explicit_found = true;
+        }
+        if gp_ok {
+            gp_ret_defined = true;
+        }
+    }
+
+    if fp_ret_defined && (!gp_ret_defined || (fp_explicit_found && !gp_explicit_found)) {
+        for (bid, fp_r) in chosen_fp_blocks {
+            ssa.blocks[bid.0 as usize].term = Terminator::Ret(Some(fp_r));
+        }
+        ssa.return_is_fp = true;
+        ssa.has_return_value = fp_caller_ok != Some(false);
+    } else {
+        ssa.return_is_fp = false;
+        ssa.has_return_value = gp_ret_defined && gp_caller_ok != Some(false);
+    }
+
+    mark_live_values(ssa);
+
+    let mut gp_live = std::collections::BTreeSet::new();
+    let mut fp_live = std::collections::BTreeSet::new();
+    for &vid in &ssa.live_values {
+        match ssa.values[vid.0 as usize].op {
+            SsaOp::Param(p) => {
+                gp_live.insert(p);
+            }
+            SsaOp::FpParam(fp) => {
+                fp_live.insert(fp);
+            }
+            _ => {}
+        }
+    }
+
+    let mut param_slots = Vec::new();
+    if abi.positional_fp_slots {
+        let max_slot = gp_live.iter().chain(fp_live.iter()).copied().max();
+        if let Some(m) = max_slot {
+            for slot in 0..=m {
+                if fp_live.contains(&slot) && !gp_live.contains(&slot) {
+                    param_slots.push((true, slot));
+                } else {
+                    param_slots.push((false, slot));
+                }
+            }
+        }
+    } else {
+        if let Some(&mgp) = gp_live.iter().max() {
+            for slot in 0..=mgp {
+                param_slots.push((false, slot));
+            }
+        }
+        if let Some(&mfp) = fp_live.iter().max() {
+            for slot in 0..=mfp {
+                param_slots.push((true, slot));
             }
         }
     }
-    ssa.has_return_value = ret_is_defined;
 
-    mark_live_values(ssa);
-    let mut max_p: Option<u16> = None;
-    for &vid in &ssa.live_values {
-        if let SsaOp::Param(p) = ssa.values[vid.0 as usize].op {
-            max_p = Some(max_p.map_or(p, |m| m.max(p)));
+    ssa.fp_param_count = fp_live.iter().max().map_or(0, |&m| m as usize + 1);
+    ssa.max_param_used = (!param_slots.is_empty()).then(|| (param_slots.len() - 1) as u16);
+    ssa.param_slots = param_slots;
+}
+
+fn is_undef_plus_stored_phi(ssa: &SsaFunc, v: ValueId, stored_vals: &FxHashSet<ValueId>) -> bool {
+    if let SsaOp::Phi { incoming, .. } = &ssa.values[v.0 as usize].op {
+        let has_undef = incoming
+            .iter()
+            .any(|&(_, iv)| matches!(ssa.values[ssa.resolve(iv).0 as usize].op, SsaOp::Undef));
+        let all_def_stored = incoming.iter().all(|&(_, iv)| {
+            let r = ssa.resolve(iv);
+            matches!(ssa.values[r.0 as usize].op, SsaOp::Undef) || stored_vals.contains(&r)
+        });
+        return has_undef && all_def_stored;
+    }
+    false
+}
+
+fn is_fp_ssa_value(ssa: &SsaFunc, v: ValueId, fp_calls: &FxHashSet<ValueId>) -> bool {
+    let mut stack = vec![v];
+    let mut seen = FxHashSet::default();
+    while let Some(cur) = stack.pop() {
+        let r = ssa.resolve(cur);
+        if !seen.insert(r) {
+            continue;
+        }
+        match &ssa.values[r.0 as usize].op {
+            SsaOp::FpParam(_) => return true,
+            SsaOp::BinOp {
+                kind: BinKind::FAdd | BinKind::FSub | BinKind::FMul | BinKind::FDiv,
+                ..
+            } => return true,
+            SsaOp::UnaryOp {
+                kind:
+                    UnKind::FNeg
+                    | UnKind::FAbs
+                    | UnKind::IntToFloat
+                    | UnKind::UintToFloat
+                    | UnKind::FloatCast,
+                ..
+            } => return true,
+            SsaOp::Call { .. } if fp_calls.contains(&r) => return true,
+            SsaOp::Phi { incoming, .. } => {
+                for &(_, iv) in incoming {
+                    stack.push(iv);
+                }
+            }
+            SsaOp::Select { t_val, f_val, .. } => {
+                stack.push(*t_val);
+                stack.push(*f_val);
+            }
+            SsaOp::Copy(inner) | SsaOp::BitSlice { val: inner, .. } => stack.push(*inner),
+            _ => {}
         }
     }
-    ssa.max_param_used = max_p;
+    false
 }
 
 fn count_printf_specifiers(fmt: &str) -> usize {
@@ -2329,7 +2984,13 @@ fn mark_live_values(ssa: &mut SsaFunc) {
             SsaOp::BinOp { lhs, rhs, .. }
             | SsaOp::Cmp { lhs, rhs, .. }
             | SsaOp::VecBinOp { lhs, rhs, .. }
-            | SsaOp::VecUzp1 { lhs, rhs, .. } => {
+            | SsaOp::VecUzp1 { lhs, rhs, .. }
+            | SsaOp::VecUzp2 { lhs, rhs, .. } => {
+                push_dep(lhs);
+                push_dep(rhs);
+            }
+            SsaOp::VecDot { acc, lhs, rhs, .. } => {
+                push_dep(acc);
                 push_dep(lhs);
                 push_dep(rhs);
             }
@@ -2392,6 +3053,7 @@ fn mark_live_values(ssa: &mut SsaFunc) {
                 }
             }
             SsaOp::Param(_)
+            | SsaOp::FpParam(_)
             | SsaOp::InitialSaved(_)
             | SsaOp::Const(_, _)
             | SsaOp::Const128 { .. }
@@ -2490,10 +3152,14 @@ fn compute_dominators(ssa: &mut SsaFunc) {
 
 fn compute_post_dominators(ssa: &mut SsaFunc) {
     let n = ssa.blocks.len();
+    let mut in_rpo = vec![false; n];
+    for &b in &ssa.rpo {
+        in_rpo[b.0 as usize] = true;
+    }
     let mut exit_nodes: Vec<BlockId> = ssa
         .blocks
         .iter()
-        .filter(|b| b.succs.is_empty() && ssa.rpo.contains(&b.id))
+        .filter(|b| b.succs.is_empty() && in_rpo[b.id.0 as usize])
         .map(|b| b.id)
         .collect();
     if exit_nodes.is_empty() {
@@ -2504,7 +3170,7 @@ fn compute_post_dominators(ssa: &mut SsaFunc) {
     let v_exit = n;
     let mut rev_succs = vec![Vec::<usize>::new(); n + 1];
     for b in &ssa.blocks {
-        if !ssa.rpo.contains(&b.id) {
+        if !in_rpo[b.id.0 as usize] {
             continue;
         }
         for &s in &b.succs {
@@ -2517,17 +3183,23 @@ fn compute_post_dominators(ssa: &mut SsaFunc) {
 
     let mut visited = vec![false; n + 1];
     let mut rev_postorder = Vec::with_capacity(n + 1);
-    fn dfs_rev(u: usize, rev_succs: &[Vec<usize>], visited: &mut [bool], out: &mut Vec<usize>) {
-        if visited[u] {
-            return;
+    let mut stack = vec![(v_exit, 0usize)];
+    visited[v_exit] = true;
+    while let Some(&(u, si)) = stack.last() {
+        if si < rev_succs[u].len() {
+            if let Some(top) = stack.last_mut() {
+                top.1 = si + 1;
+            }
+            let v = rev_succs[u][si];
+            if !visited[v] {
+                visited[v] = true;
+                stack.push((v, 0));
+            }
+        } else {
+            stack.pop();
+            rev_postorder.push(u);
         }
-        visited[u] = true;
-        for &v in &rev_succs[u] {
-            dfs_rev(v, rev_succs, visited, out);
-        }
-        out.push(u);
     }
-    dfs_rev(v_exit, &rev_succs, &mut visited, &mut rev_postorder);
     rev_postorder.reverse();
 
     let mut rpo_num = vec![usize::MAX; n + 1];

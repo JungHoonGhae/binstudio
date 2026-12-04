@@ -1465,3 +1465,45 @@ fn test_x86_64_setcc_subregister_does_not_inflate_callee_arity() {
         "reading 64-bit %rcx after 8-bit setae %cl must still report arg_count == 4"
     );
 }
+
+#[test]
+fn test_x86_64_sse2_fp_blend_folds_to_select() {
+    // movapd xmm2, xmm0; cmpltsd xmm2, xmm1; andpd xmm0, xmm2; andnpd xmm2, xmm1; orpd xmm0, xmm2; ret
+    let code: &[u8] = &[
+        0x66, 0x0f, 0x28, 0xd0, 0xf2, 0x0f, 0xc2, 0xd1, 0x01, 0x66, 0x0f, 0x54, 0xc2, 0x66, 0x0f,
+        0x55, 0xd1, 0x66, 0x0f, 0x56, 0xc2, 0xc3,
+    ];
+    let index = make_elf64(62, 0, code, &[]);
+    let low = lift_x86_64_function(
+        &index,
+        "fp_blend_min",
+        0x401000,
+        0x401000 + code.len() as u64,
+        code,
+    );
+    let ssa = lower_to_ssa(low, &index);
+    let has_live_fp_select = ssa.values.iter().any(|vd| {
+        ssa.live_values.contains(&vd.id)
+            && matches!(vd.op, SsaOp::Select { .. })
+            && vd.width == Width::B64
+    });
+    assert!(
+        has_live_fp_select,
+        "expected cmpltsd+andpd+andnpd+orpd blend to fold to live F64 SsaOp::Select: {:?}",
+        ssa.values
+    );
+}
+
+#[test]
+fn test_callgraph_independent_gp_fp_return_summary() {
+    // addsd xmm0, xmm1; ret
+    let code: &[u8] = &[0xf2, 0x0f, 0x58, 0xc1, 0xc3];
+    let index = make_elf64(62, 0, code, &[]);
+    let abi = AbiProfile::for_binary(index.arch, index.format);
+    let summary =
+        hexveil_ir::callgraph::summarize_callee(&index, 0x401000, &abi, &Default::default())
+            .expect("summary for fp_add");
+    assert_eq!(summary.fp_arg_count, 2, "expected xmm0,xmm1 FP args");
+    assert!(summary.returns_fp, "expected FP return on addsd xmm0, xmm1");
+    assert_eq!(summary.arg_count, 0, "expected 0 GP args for pure FP leaf");
+}

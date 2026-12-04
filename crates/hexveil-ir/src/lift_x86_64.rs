@@ -558,8 +558,30 @@ fn vec_move_zero_extend_vex(mn: Mnemonic) -> bool {
             | Mnemonic::Vpbroadcastd
             | Mnemonic::Vpunpckldq
             | Mnemonic::Vpunpckhdq
-            | Mnemonic::Vpunpcklqdq
-            | Mnemonic::Vpunpckhqdq
+    ) || matches!(
+        mn,
+        Mnemonic::Vmovupd
+            | Mnemonic::Vmovapd
+            | Mnemonic::Vmovss
+            | Mnemonic::Vmovsd
+            | Mnemonic::Vaddss
+            | Mnemonic::Vaddsd
+            | Mnemonic::Vsubss
+            | Mnemonic::Vsubsd
+            | Mnemonic::Vmulss
+            | Mnemonic::Vmulsd
+            | Mnemonic::Vdivss
+            | Mnemonic::Vdivsd
+            | Mnemonic::Vcvtsi2ss
+            | Mnemonic::Vcvtsi2sd
+            | Mnemonic::Vcvtss2sd
+            | Mnemonic::Vcvtsd2ss
+            | Mnemonic::Vminss
+            | Mnemonic::Vminsd
+            | Mnemonic::Vmaxss
+            | Mnemonic::Vmaxsd
+            | Mnemonic::Vandps
+            | Mnemonic::Vandpd
     )
 }
 
@@ -583,7 +605,12 @@ fn read_reg_as_width(reg: Register, target_w: Width) -> LowExpr {
         return LowExpr::Intrinsic(format!("{reg:?}"));
     };
     if id >= REG_VEC_BASE {
-        return LowExpr::Reg(id, rw);
+        let w = if matches!(target_w, Width::B32 | Width::B64) {
+            target_w
+        } else {
+            rw
+        };
+        return LowExpr::Reg(id, w);
     }
     let raw = if rw == Width::B64 {
         LowExpr::Reg(id, Width::B64)
@@ -764,6 +791,76 @@ fn write_op(
         }
         _ => None,
     }
+}
+
+fn op_is_vec(insn: &Instruction, op_idx: u32) -> bool {
+    insn.op_kind(op_idx) == OpKind::Register
+        && reg_to_id_width(insn.op_register(op_idx)).is_some_and(|x| x.0 >= REG_VEC_BASE)
+}
+
+fn write_scalar_fp_op(
+    insn: &Instruction,
+    op_idx: u32,
+    val: LowExpr,
+    fw: Width,
+    va: u64,
+    insns: &mut Vec<LowInsn>,
+) {
+    match insn.op_kind(op_idx) {
+        OpKind::Register => {
+            if let Some((id, _, _)) = reg_to_id_width(insn.op_register(op_idx)) {
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::Assign { dst: id, expr: val },
+                });
+            }
+        }
+        OpKind::Memory => {
+            insns.push(LowInsn {
+                addr: va,
+                kind: LowInsnKind::Store {
+                    addr: mem_addr_expr(insn),
+                    val,
+                    width: fw,
+                },
+            });
+        }
+        _ => {}
+    }
+}
+
+fn is_fp_neg_mem_op(index: &BinaryIndex, insn: &Instruction) -> bool {
+    let mem_idx = if insn.op_count() >= 3 { 2 } else { 1 };
+    if insn.op_kind(mem_idx) != OpKind::Memory || !insn.is_ip_rel_memory_operand() {
+        return false;
+    }
+    let va = insn.ip_rel_memory_address();
+    let Some(bytes) = index.read_bytes_at_va(va, 8) else {
+        return false;
+    };
+    if bytes.len() >= 8
+        && u64::from_le_bytes(bytes[..8].try_into().unwrap()) == 0x8000_0000_0000_0000
+    {
+        return true;
+    }
+    bytes.len() >= 4 && u32::from_le_bytes(bytes[..4].try_into().unwrap()) == 0x8000_0000
+}
+
+fn is_fp_abs_mem_op(index: &BinaryIndex, insn: &Instruction) -> bool {
+    let mem_idx = if insn.op_count() >= 3 { 2 } else { 1 };
+    if insn.op_kind(mem_idx) != OpKind::Memory || !insn.is_ip_rel_memory_operand() {
+        return false;
+    }
+    let va = insn.ip_rel_memory_address();
+    let Some(bytes) = index.read_bytes_at_va(va, 8) else {
+        return false;
+    };
+    if bytes.len() >= 8
+        && u64::from_le_bytes(bytes[..8].try_into().unwrap()) == 0x7fff_ffff_ffff_ffff
+    {
+        return true;
+    }
+    bytes.len() >= 4 && u32::from_le_bytes(bytes[..4].try_into().unwrap()) == 0x7fff_ffff
 }
 
 fn is_cold_split_of(index: &BinaryIndex, parent_name: &str, target: u64) -> bool {
@@ -1035,12 +1132,353 @@ fn lift_one_x64(
         | Mnemonic::Movdqa
         | Mnemonic::Movups
         | Mnemonic::Movaps
+        | Mnemonic::Movupd
+        | Mnemonic::Movapd
         | Mnemonic::Vmovdqu
         | Mnemonic::Vmovdqa
         | Mnemonic::Vmovups
-        | Mnemonic::Vmovaps => {
+        | Mnemonic::Vmovaps
+        | Mnemonic::Vmovupd
+        | Mnemonic::Vmovapd => {
             let rhs = read_op(insn, 1, op0_w);
             write_op(insn, 0, rhs, va, insns);
+        }
+        Mnemonic::Movss | Mnemonic::Vmovss | Mnemonic::Movsd | Mnemonic::Vmovsd
+            if insn.op_count() >= 2 && (op_is_vec(insn, 0) || op_is_vec(insn, 1)) =>
+        {
+            let fw = if matches!(mn, Mnemonic::Movss | Mnemonic::Vmovss) {
+                Width::B32
+            } else {
+                Width::B64
+            };
+            let src_idx = if insn.op_count() >= 3 { 2 } else { 1 };
+            let rhs = read_op(insn, src_idx, fw);
+            write_scalar_fp_op(insn, 0, rhs, fw, va, insns);
+        }
+        Mnemonic::Addss
+        | Mnemonic::Vaddss
+        | Mnemonic::Addsd
+        | Mnemonic::Vaddsd
+        | Mnemonic::Subss
+        | Mnemonic::Vsubss
+        | Mnemonic::Subsd
+        | Mnemonic::Vsubsd
+        | Mnemonic::Mulss
+        | Mnemonic::Vmulss
+        | Mnemonic::Mulsd
+        | Mnemonic::Vmulsd
+        | Mnemonic::Divss
+        | Mnemonic::Vdivss
+        | Mnemonic::Divsd
+        | Mnemonic::Vdivsd => {
+            let is_ss = matches!(
+                mn,
+                Mnemonic::Addss
+                    | Mnemonic::Vaddss
+                    | Mnemonic::Subss
+                    | Mnemonic::Vsubss
+                    | Mnemonic::Mulss
+                    | Mnemonic::Vmulss
+                    | Mnemonic::Divss
+                    | Mnemonic::Vdivss
+            );
+            let fw = if is_ss { Width::B32 } else { Width::B64 };
+            let kind = match mn {
+                Mnemonic::Addss | Mnemonic::Vaddss | Mnemonic::Addsd | Mnemonic::Vaddsd => {
+                    BinKind::FAdd
+                }
+                Mnemonic::Subss | Mnemonic::Vsubss | Mnemonic::Subsd | Mnemonic::Vsubsd => {
+                    BinKind::FSub
+                }
+                Mnemonic::Mulss | Mnemonic::Vmulss | Mnemonic::Mulsd | Mnemonic::Vmulsd => {
+                    BinKind::FMul
+                }
+                _ => BinKind::FDiv,
+            };
+            let (l_idx, r_idx) = if insn.op_count() >= 3 { (1, 2) } else { (0, 1) };
+            let lhs = read_op(insn, l_idx, fw);
+            let rhs = read_op(insn, r_idx, fw);
+            let expr = LowExpr::BinOp(kind, Box::new(lhs), Box::new(rhs), fw);
+            write_scalar_fp_op(insn, 0, expr, fw, va, insns);
+        }
+        Mnemonic::Ucomiss
+        | Mnemonic::Vucomiss
+        | Mnemonic::Ucomisd
+        | Mnemonic::Vucomisd
+        | Mnemonic::Comiss
+        | Mnemonic::Vcomiss
+        | Mnemonic::Comisd
+        | Mnemonic::Vcomisd => {
+            let fw = if matches!(
+                mn,
+                Mnemonic::Ucomiss | Mnemonic::Vucomiss | Mnemonic::Comiss | Mnemonic::Vcomiss
+            ) {
+                Width::B32
+            } else {
+                Width::B64
+            };
+            let lhs = read_op(insn, 0, fw);
+            let rhs = read_op(insn, 1, fw);
+            insns.push(LowInsn {
+                addr: va,
+                kind: LowInsnKind::SetFlags(LowFlagOp::FloatCmp {
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                    width: fw,
+                }),
+            });
+        }
+        Mnemonic::Cvtsi2ss | Mnemonic::Vcvtsi2ss | Mnemonic::Cvtsi2sd | Mnemonic::Vcvtsi2sd => {
+            let dst_w = if matches!(mn, Mnemonic::Cvtsi2ss | Mnemonic::Vcvtsi2ss) {
+                Width::B32
+            } else {
+                Width::B64
+            };
+            let src_idx = if insn.op_count() >= 3 { 2 } else { 1 };
+            let src_w = match insn.op_kind(src_idx) {
+                OpKind::Register => reg_to_id_width(insn.op_register(src_idx))
+                    .map(|x| x.1)
+                    .unwrap_or(Width::B32),
+                OpKind::Memory => mem_width(insn),
+                _ => Width::B32,
+            };
+            let rhs = read_op(insn, src_idx, src_w);
+            let expr = LowExpr::UnaryOp(UnKind::IntToFloat, Box::new(rhs), dst_w);
+            write_scalar_fp_op(insn, 0, expr, dst_w, va, insns);
+        }
+        Mnemonic::Cvttss2si
+        | Mnemonic::Vcvttss2si
+        | Mnemonic::Cvtss2si
+        | Mnemonic::Vcvtss2si
+        | Mnemonic::Cvttsd2si
+        | Mnemonic::Vcvttsd2si
+        | Mnemonic::Cvtsd2si
+        | Mnemonic::Vcvtsd2si => {
+            let src_w = if matches!(
+                mn,
+                Mnemonic::Cvttss2si
+                    | Mnemonic::Vcvttss2si
+                    | Mnemonic::Cvtss2si
+                    | Mnemonic::Vcvtss2si
+            ) {
+                Width::B32
+            } else {
+                Width::B64
+            };
+            let rhs = read_op(insn, 1, src_w);
+            let expr = LowExpr::UnaryOp(UnKind::FloatToInt, Box::new(rhs), op0_w);
+            write_op(insn, 0, expr, va, insns);
+        }
+        Mnemonic::Cvtss2sd | Mnemonic::Vcvtss2sd | Mnemonic::Cvtsd2ss | Mnemonic::Vcvtsd2ss => {
+            let dst_w = if matches!(mn, Mnemonic::Cvtss2sd | Mnemonic::Vcvtss2sd) {
+                Width::B64
+            } else {
+                Width::B32
+            };
+            let src_w = if dst_w == Width::B64 {
+                Width::B32
+            } else {
+                Width::B64
+            };
+            let src_idx = if insn.op_count() >= 3 { 2 } else { 1 };
+            let rhs = read_op(insn, src_idx, src_w);
+            let expr = LowExpr::UnaryOp(UnKind::FloatCast, Box::new(rhs), dst_w);
+            write_scalar_fp_op(insn, 0, expr, dst_w, va, insns);
+        }
+        Mnemonic::Minss
+        | Mnemonic::Vminss
+        | Mnemonic::Minsd
+        | Mnemonic::Vminsd
+        | Mnemonic::Maxss
+        | Mnemonic::Vmaxss
+        | Mnemonic::Maxsd
+        | Mnemonic::Vmaxsd => {
+            let fw = if matches!(
+                mn,
+                Mnemonic::Minss | Mnemonic::Vminss | Mnemonic::Maxss | Mnemonic::Vmaxss
+            ) {
+                Width::B32
+            } else {
+                Width::B64
+            };
+            let pred = if matches!(
+                mn,
+                Mnemonic::Minss | Mnemonic::Vminss | Mnemonic::Minsd | Mnemonic::Vminsd
+            ) {
+                CmpPred::Slt
+            } else {
+                CmpPred::Sgt
+            };
+            let (l_idx, r_idx) = if insn.op_count() >= 3 { (1, 2) } else { (0, 1) };
+            let lhs = read_op(insn, l_idx, fw);
+            let rhs = read_op(insn, r_idx, fw);
+            insns.push(LowInsn {
+                addr: va,
+                kind: LowInsnKind::SetFlags(LowFlagOp::FloatCmp {
+                    lhs: Box::new(lhs.clone()),
+                    rhs: Box::new(rhs.clone()),
+                    width: fw,
+                }),
+            });
+            let expr = LowExpr::Select {
+                cond: LowCond::Flag(pred),
+                t_val: Box::new(lhs),
+                f_val: Box::new(rhs),
+                width: fw,
+            };
+            write_scalar_fp_op(insn, 0, expr, fw, va, insns);
+        }
+        Mnemonic::Rol | Mnemonic::Ror => {
+            let lhs = read_op(insn, 0, op0_w);
+            let w_bits = op0_w.bits() as u64;
+            let cnt_raw = read_op(insn, 1, op0_w);
+            let mask_c = LowExpr::Const(w_bits - 1, op0_w);
+            let sh = LowExpr::BinOp(
+                BinKind::And,
+                Box::new(cnt_raw),
+                Box::new(mask_c.clone()),
+                op0_w,
+            );
+            let inv_sh = LowExpr::BinOp(
+                BinKind::And,
+                Box::new(LowExpr::BinOp(
+                    BinKind::Sub,
+                    Box::new(LowExpr::Const(w_bits, op0_w)),
+                    Box::new(sh.clone()),
+                    op0_w,
+                )),
+                Box::new(mask_c),
+                op0_w,
+            );
+            let (l_sh, r_sh) = if mn == Mnemonic::Rol {
+                (sh, inv_sh)
+            } else {
+                (inv_sh, sh)
+            };
+            let expr = LowExpr::BinOp(
+                BinKind::Or,
+                Box::new(LowExpr::BinOp(
+                    BinKind::Shl,
+                    Box::new(lhs.clone()),
+                    Box::new(l_sh),
+                    op0_w,
+                )),
+                Box::new(LowExpr::BinOp(
+                    BinKind::Lshr,
+                    Box::new(lhs),
+                    Box::new(r_sh),
+                    op0_w,
+                )),
+                op0_w,
+            );
+            write_op(insn, 0, expr, va, insns);
+        }
+        Mnemonic::Popcnt => {
+            let src_w = op0_w;
+            let rhs = read_op(insn, 1, src_w);
+            let expr = LowExpr::UnaryOp(UnKind::Popcount, Box::new(rhs), src_w);
+            write_op(insn, 0, expr, va, insns);
+        }
+        Mnemonic::Andps | Mnemonic::Andpd | Mnemonic::Vandps | Mnemonic::Vandpd
+            if is_fp_abs_mem_op(index, insn) =>
+        {
+            let fw = if matches!(mn, Mnemonic::Andps | Mnemonic::Vandps) {
+                Width::B32
+            } else {
+                Width::B64
+            };
+            let src_idx = if insn.op_count() >= 3 { 1 } else { 0 };
+            let expr = LowExpr::UnaryOp(UnKind::FAbs, Box::new(read_op(insn, src_idx, fw)), fw);
+            write_scalar_fp_op(insn, 0, expr, fw, va, insns);
+        }
+        Mnemonic::Andps | Mnemonic::Andpd | Mnemonic::Vandps | Mnemonic::Vandpd => {
+            let fw = if matches!(mn, Mnemonic::Andps | Mnemonic::Vandps) {
+                Width::B32
+            } else {
+                Width::B64
+            };
+            let (l_idx, r_idx) = if insn.op_count() >= 3 { (1, 2) } else { (0, 1) };
+            let lhs = read_op(insn, l_idx, fw);
+            let rhs = read_op(insn, r_idx, fw);
+            let expr = LowExpr::BinOp(BinKind::And, Box::new(lhs), Box::new(rhs), fw);
+            write_scalar_fp_op(insn, 0, expr, fw, va, insns);
+        }
+        Mnemonic::Andnps | Mnemonic::Andnpd | Mnemonic::Vandnps | Mnemonic::Vandnpd => {
+            let fw = if matches!(mn, Mnemonic::Andnps | Mnemonic::Vandnps) {
+                Width::B32
+            } else {
+                Width::B64
+            };
+            let (l_idx, r_idx) = if insn.op_count() >= 3 { (1, 2) } else { (0, 1) };
+            let lhs = read_op(insn, l_idx, fw);
+            let rhs = read_op(insn, r_idx, fw);
+            let expr = LowExpr::BinOp(
+                BinKind::And,
+                Box::new(LowExpr::UnaryOp(UnKind::Not, Box::new(lhs), fw)),
+                Box::new(rhs),
+                fw,
+            );
+            write_scalar_fp_op(insn, 0, expr, fw, va, insns);
+        }
+        Mnemonic::Orps | Mnemonic::Orpd | Mnemonic::Vorps | Mnemonic::Vorpd => {
+            let fw = if matches!(mn, Mnemonic::Orps | Mnemonic::Vorps) {
+                Width::B32
+            } else {
+                Width::B64
+            };
+            let (l_idx, r_idx) = if insn.op_count() >= 3 { (1, 2) } else { (0, 1) };
+            let lhs = read_op(insn, l_idx, fw);
+            let rhs = read_op(insn, r_idx, fw);
+            let expr = LowExpr::BinOp(BinKind::Or, Box::new(lhs), Box::new(rhs), fw);
+            write_scalar_fp_op(insn, 0, expr, fw, va, insns);
+        }
+        Mnemonic::Cmpss | Mnemonic::Vcmpss | Mnemonic::Cmpsd | Mnemonic::Vcmpsd
+            if insn.op_count() >= 3 =>
+        {
+            let fw = if matches!(mn, Mnemonic::Cmpss | Mnemonic::Vcmpss) {
+                Width::B32
+            } else {
+                Width::B64
+            };
+            let (l_idx, r_idx) = if insn.op_count() >= 4 { (1, 2) } else { (0, 1) };
+            let pred = match insn.immediate8() & 0x7 {
+                0 => CmpPred::Eq,
+                1 => CmpPred::Slt,
+                2 => CmpPred::Sle,
+                4 => CmpPred::Ne,
+                5 => CmpPred::Sge,
+                6 => CmpPred::Sgt,
+                _ => CmpPred::Eq,
+            };
+            let lhs = read_op(insn, l_idx, fw);
+            let rhs = read_op(insn, r_idx, fw);
+            insns.push(LowInsn {
+                addr: va,
+                kind: LowInsnKind::SetFlags(LowFlagOp::FloatCmp {
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                    width: fw,
+                }),
+            });
+            let expr = LowExpr::Select {
+                cond: LowCond::Flag(pred),
+                t_val: Box::new(LowExpr::Const(fw.mask(), fw)),
+                f_val: Box::new(LowExpr::Const(0, fw)),
+                width: fw,
+            };
+            write_scalar_fp_op(insn, 0, expr, fw, va, insns);
+        }
+        Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Vxorps | Mnemonic::Vxorpd
+            if is_fp_neg_mem_op(index, insn) =>
+        {
+            let fw = if matches!(mn, Mnemonic::Xorps | Mnemonic::Vxorps) {
+                Width::B32
+            } else {
+                Width::B64
+            };
+            let src_idx = if insn.op_count() >= 3 { 1 } else { 0 };
+            let expr = LowExpr::UnaryOp(UnKind::FNeg, Box::new(read_op(insn, src_idx, fw)), fw);
+            write_scalar_fp_op(insn, 0, expr, fw, va, insns);
         }
         Mnemonic::Movzx => {
             let src_w = match insn.op1_kind() {

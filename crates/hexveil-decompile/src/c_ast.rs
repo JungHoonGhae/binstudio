@@ -1,6 +1,8 @@
 //! Structured C AST, precedence-aware printer, byte-stride pointer
 //! normalization, cycle-safe Phi copies, and expression complexity bounding.
 
+use std::collections::VecDeque;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::DecompiledLine;
@@ -91,7 +93,7 @@ impl CBinOp {
     }
 
     #[inline]
-    fn is_cmp(self) -> bool {
+    pub(crate) fn is_cmp(self) -> bool {
         matches!(
             self,
             Self::Lt | Self::Le | Self::Gt | Self::Ge | Self::Eq | Self::Ne
@@ -117,6 +119,7 @@ pub enum CExpr {
     Var(String),
     IntLit(i64),
     UintLit(u64),
+    FloatLit(String),
     StrLit(String),
     Call {
         func: String,
@@ -157,6 +160,7 @@ impl CExpr {
             Self::Var(_)
             | Self::IntLit(_)
             | Self::UintLit(_)
+            | Self::FloatLit(_)
             | Self::StrLit(_)
             | Self::Call { .. }
             | Self::Index { .. }
@@ -169,7 +173,11 @@ impl CExpr {
 
     pub fn depth(&self) -> usize {
         match self {
-            Self::Var(_) | Self::IntLit(_) | Self::UintLit(_) | Self::StrLit(_) => 1,
+            Self::Var(_)
+            | Self::IntLit(_)
+            | Self::UintLit(_)
+            | Self::FloatLit(_)
+            | Self::StrLit(_) => 1,
             Self::Call { args, .. } => 1 + args.iter().map(CExpr::depth).max().unwrap_or(0),
             Self::Index { base, idx } => 1 + base.depth().max(idx.depth()),
             Self::Member { ptr, .. } => 1 + ptr.depth(),
@@ -225,7 +233,7 @@ impl CExpr {
                 t_val.collect_vars(out);
                 f_val.collect_vars(out);
             }
-            Self::IntLit(_) | Self::UintLit(_) | Self::StrLit(_) => {}
+            Self::IntLit(_) | Self::UintLit(_) | Self::FloatLit(_) | Self::StrLit(_) => {}
         }
     }
 
@@ -271,6 +279,7 @@ impl CExpr {
                 }
             }
             Self::UintLit(v) => format!("{v}u"),
+            Self::FloatLit(s) => s.clone(),
             Self::StrLit(s) => format!("\"{}\"", escape_c_string(s)),
             Self::Call { func, args } => {
                 let rendered: Vec<String> = args.iter().map(CExpr::render).collect();
@@ -496,8 +505,8 @@ pub struct LocalDecl {
     pub rva: Option<u64>,
 }
 
-/// Emits parallel Phi copies in cycle-safe topological order, breaking true swap
-/// cycles via a fresh temporary variable declared in `temp_decls`.
+/// Emits parallel Phi copies in cycle-safe topological order (`O(M)`), breaking true
+/// swap cycles via a fresh temporary variable declared in `temp_decls`.
 pub fn emit_parallel_phi_copies(
     mut moves: Vec<(String, CExpr, String)>,
     rva: Option<u64>,
@@ -506,57 +515,145 @@ pub fn emit_parallel_phi_copies(
     out: &mut Vec<CStmt>,
 ) {
     moves.retain(|(dst, rhs, _)| !matches!(rhs, CExpr::Var(s) if s == dst));
-    while !moves.is_empty() {
-        let mut emitted = None;
-        for (idx, (dst, _, _)) in moves.iter().enumerate() {
-            let read_later = moves.iter().enumerate().any(|(j, (_, rhs, _))| {
-                if j == idx {
-                    return false;
+    let m = moves.len();
+    if m == 0 {
+        return;
+    }
+
+    let mut rhs_vars: Vec<FxHashSet<String>> = Vec::with_capacity(m);
+    let mut dst_to_indices: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+    let mut var_readers: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+    let mut other_read_count: FxHashMap<String, usize> = FxHashMap::default();
+
+    for (i, (dst, rhs, _)) in moves.iter().enumerate() {
+        dst_to_indices.entry(dst.clone()).or_default().push(i);
+        let mut vars = FxHashSet::default();
+        rhs.collect_vars(&mut vars);
+        vars.remove(dst);
+        for v in &vars {
+            var_readers.entry(v.clone()).or_default().push(i);
+            *other_read_count.entry(v.clone()).or_default() += 1;
+        }
+        rhs_vars.push(vars);
+    }
+
+    let mut slots: Vec<Option<(String, CExpr, String)>> = moves.into_iter().map(Some).collect();
+    let mut in_ready = vec![false; m];
+    let mut ready = VecDeque::new();
+    for (i, slot) in slots.iter().enumerate() {
+        let dst = &slot.as_ref().unwrap().0;
+        if other_read_count.get(dst).copied().unwrap_or(0) == 0 {
+            ready.push_back(i);
+            in_ready[i] = true;
+        }
+    }
+
+    let unblock_reads = |idx: usize,
+                         rhs_vars: &[FxHashSet<String>],
+                         other_read_count: &mut FxHashMap<String, usize>,
+                         dst_to_indices: &FxHashMap<String, Vec<usize>>,
+                         slots: &[Option<(String, CExpr, String)>],
+                         in_ready: &mut [bool],
+                         ready: &mut VecDeque<usize>| {
+        for v in &rhs_vars[idx] {
+            if let Some(cnt) = other_read_count.get_mut(v) {
+                if *cnt > 0 {
+                    *cnt -= 1;
                 }
-                let mut vars = FxHashSet::default();
-                rhs.collect_vars(&mut vars);
-                vars.contains(dst)
-            });
-            if !read_later {
-                emitted = Some(idx);
-                break;
+                if *cnt == 0
+                    && let Some(cands) = dst_to_indices.get(v)
+                {
+                    for &k in cands {
+                        if slots[k].is_some() && !in_ready[k] {
+                            in_ready[k] = true;
+                            ready.push_back(k);
+                        }
+                    }
+                }
             }
+        }
+    };
+
+    let mut remaining = m;
+    let mut scan = 0usize;
+    while remaining > 0 {
+        if let Some(i) = ready.pop_front() {
+            let Some((dst, rhs, _)) = slots[i].take() else {
+                continue;
+            };
+            remaining -= 1;
+            out.push(CStmt::Assign {
+                lhs: CExpr::Var(dst),
+                rhs,
+                rva,
+            });
+            unblock_reads(
+                i,
+                &rhs_vars,
+                &mut other_read_count,
+                &dst_to_indices,
+                &slots,
+                &mut in_ready,
+                &mut ready,
+            );
+            continue;
         }
 
-        if let Some(idx) = emitted {
-            let (dst, rhs, _) = moves.remove(idx);
-            out.push(CStmt::Assign {
-                lhs: CExpr::Var(dst),
-                rhs,
-                rva,
-            });
-        } else {
-            // Break cycle by snapshotting `moves[0].0` into `phi_tmp_K`.
-            let (dst, rhs, ty) = moves.remove(0);
-            let tmp_name = format!("phi_tmp_{}", *next_temp);
-            *next_temp += 1;
-            temp_decls.push(LocalDecl {
-                c_type: ty,
-                name: tmp_name.clone(),
-                init: None,
-                array_len: None,
-                rva,
-            });
-            out.push(CStmt::Assign {
-                lhs: CExpr::Var(tmp_name.clone()),
-                rhs: CExpr::Var(dst.clone()),
-                rva,
-            });
-            let repl = CExpr::Var(tmp_name);
-            for (_, other_rhs, _) in &mut moves {
-                other_rhs.substitute_var(&dst, &repl);
-            }
-            out.push(CStmt::Assign {
-                lhs: CExpr::Var(dst),
-                rhs,
-                rva,
-            });
+        while scan < m && slots[scan].is_none() {
+            scan += 1;
         }
+        let i = scan;
+        let (dst, rhs, ty) = slots[i].take().unwrap();
+        remaining -= 1;
+
+        let tmp_name = format!("phi_tmp_{}", *next_temp);
+        *next_temp += 1;
+        temp_decls.push(LocalDecl {
+            c_type: ty,
+            name: tmp_name.clone(),
+            init: None,
+            array_len: None,
+            rva,
+        });
+        out.push(CStmt::Assign {
+            lhs: CExpr::Var(tmp_name.clone()),
+            rhs: CExpr::Var(dst.clone()),
+            rva,
+        });
+        let repl = CExpr::Var(tmp_name);
+        if let Some(readers) = var_readers.get(&dst) {
+            for &j in readers {
+                if j != i
+                    && let Some((_, ref mut other_rhs, _)) = slots[j]
+                {
+                    other_rhs.substitute_var(&dst, &repl);
+                    rhs_vars[j].remove(&dst);
+                }
+            }
+        }
+        other_read_count.insert(dst.clone(), 0);
+        if let Some(cands) = dst_to_indices.get(&dst) {
+            for &k in cands {
+                if k != i && slots[k].is_some() && !in_ready[k] {
+                    in_ready[k] = true;
+                    ready.push_back(k);
+                }
+            }
+        }
+        out.push(CStmt::Assign {
+            lhs: CExpr::Var(dst),
+            rhs,
+            rva,
+        });
+        unblock_reads(
+            i,
+            &rhs_vars,
+            &mut other_read_count,
+            &dst_to_indices,
+            &slots,
+            &mut in_ready,
+            &mut ready,
+        );
     }
 }
 
@@ -826,11 +923,30 @@ fn infer_temp_c_type(e: &CExpr, var_types: &FxHashMap<String, String>) -> String
         let ty = infer_temp_c_type(expr, var_types);
         ty.ends_with('*').then_some(ty)
     };
+    let fp_ty_of = |lhs: &CExpr, rhs: &CExpr| -> Option<String> {
+        let lt = infer_temp_c_type(lhs, var_types);
+        let rt = infer_temp_c_type(rhs, var_types);
+        if lt == "double" || rt == "double" {
+            Some("double".to_string())
+        } else if lt == "float" || rt == "float" {
+            Some("float".to_string())
+        } else {
+            None
+        }
+    };
     match e {
         CExpr::Var(name) => var_types
             .get(name)
             .cloned()
             .unwrap_or_else(|| "int64_t".to_string()),
+        CExpr::FloatLit(s) => {
+            if s.ends_with('f') {
+                "float".to_string()
+            } else {
+                "double".to_string()
+            }
+        }
+        CExpr::StrLit(_) => "const char *".to_string(),
         CExpr::Cast { c_type, .. } => c_type.clone(),
         CExpr::Binary {
             op: CBinOp::Add,
@@ -838,15 +954,35 @@ fn infer_temp_c_type(e: &CExpr, var_types: &FxHashMap<String, String>) -> String
             rhs,
         } => ptr_ty_of(lhs)
             .or_else(|| ptr_ty_of(rhs))
+            .or_else(|| fp_ty_of(lhs, rhs))
             .unwrap_or_else(|| "int64_t".to_string()),
         CExpr::Binary {
             op: CBinOp::Sub,
             lhs,
-            ..
-        } => ptr_ty_of(lhs).unwrap_or_else(|| "int64_t".to_string()),
+            rhs,
+        } => ptr_ty_of(lhs)
+            .or_else(|| fp_ty_of(lhs, rhs))
+            .unwrap_or_else(|| "int64_t".to_string()),
+        CExpr::Binary {
+            op: CBinOp::Mul | CBinOp::Div,
+            lhs,
+            rhs,
+        } => fp_ty_of(lhs, rhs).unwrap_or_else(|| "int64_t".to_string()),
         CExpr::Cond { t_val, f_val, .. } => ptr_ty_of(t_val)
             .or_else(|| ptr_ty_of(f_val))
+            .or_else(|| fp_ty_of(t_val, f_val))
             .unwrap_or_else(|| "int64_t".to_string()),
+        CExpr::Unary {
+            op: CUnOp::Neg,
+            inner,
+        } => {
+            let it = infer_temp_c_type(inner, var_types);
+            if it == "float" || it == "double" {
+                it
+            } else {
+                "int64_t".to_string()
+            }
+        }
         CExpr::Unary {
             op: CUnOp::AddrOf, ..
         } => "void *".to_string(),
