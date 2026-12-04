@@ -168,6 +168,93 @@ pub enum SsaOp {
     Undef,
 }
 
+impl SsaOp {
+    /// Calls `f` with each value the operation reads, the incoming values of a phi included.
+    pub fn for_each_operand(&self, mut f: impl FnMut(ValueId)) {
+        match self {
+            Self::BinOp { lhs, rhs, .. }
+            | Self::Cmp { lhs, rhs, .. }
+            | Self::VecBinOp { lhs, rhs, .. }
+            | Self::VecUzp1 { lhs, rhs, .. }
+            | Self::VecUzp2 { lhs, rhs, .. } => {
+                f(*lhs);
+                f(*rhs);
+            }
+            Self::VecDot { acc, lhs, rhs, .. } => {
+                f(*acc);
+                f(*lhs);
+                f(*rhs);
+            }
+            Self::VecShuffle { lhs, rhs, .. } => {
+                f(*lhs);
+                if let Some(r) = rhs {
+                    f(*r);
+                }
+            }
+            Self::SetFlags { lhs, rhs, res, .. } => {
+                f(*lhs);
+                f(*rhs);
+                if let Some(rv) = res {
+                    f(*rv);
+                }
+            }
+            Self::Ccmp {
+                prev_flags,
+                lhs,
+                rhs,
+                ..
+            } => {
+                f(*prev_flags);
+                f(*lhs);
+                f(*rhs);
+            }
+            Self::UnaryOp { val, .. }
+            | Self::BitSlice { val, .. }
+            | Self::VecSplat { val, .. }
+            | Self::VecReduceAdd { vec: val, .. }
+            | Self::VecExtractLane { vec: val, .. }
+            | Self::Load { addr: val, .. }
+            | Self::Copy(val) => f(*val),
+            Self::BitInsert { base, val, .. } | Self::VecInsertLane { vec: base, val, .. } => {
+                f(*base);
+                f(*val);
+            }
+            Self::FlagCond { flags, .. } => f(*flags),
+            Self::Select {
+                cond, t_val, f_val, ..
+            } => {
+                f(*cond);
+                f(*t_val);
+                f(*f_val);
+            }
+            Self::Store { addr, val, .. } => {
+                f(*addr);
+                f(*val);
+            }
+            Self::Call { callee, args, .. } => {
+                for &a in args.iter().chain(callee) {
+                    f(a);
+                }
+            }
+            Self::Phi { incoming, .. } => {
+                for &(_, v) in incoming {
+                    f(v);
+                }
+            }
+            Self::Param(_)
+            | Self::FpParam(_)
+            | Self::InitialSaved(_)
+            | Self::Const(_, _)
+            | Self::Const128 { .. }
+            | Self::StackAddr(_)
+            | Self::GlobalAddr(_)
+            | Self::Intrinsic(_)
+            | Self::Undef
+            | Self::EntryValue(_) => {}
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ValueDef {
     pub id: ValueId,
@@ -3224,95 +3311,12 @@ fn mark_live_values(ssa: &mut SsaFunc) {
     }
 
     while let Some(vid) = wl.pop_front() {
-        let mut push_dep = |d: ValueId| {
+        ssa.values[vid.0 as usize].op.for_each_operand(|d| {
             let r = ssa.resolve(d);
             if live.insert(r) {
                 wl.push_back(r);
             }
-        };
-        match ssa.values[vid.0 as usize].op.clone() {
-            SsaOp::BinOp { lhs, rhs, .. }
-            | SsaOp::Cmp { lhs, rhs, .. }
-            | SsaOp::VecBinOp { lhs, rhs, .. }
-            | SsaOp::VecUzp1 { lhs, rhs, .. }
-            | SsaOp::VecUzp2 { lhs, rhs, .. } => {
-                push_dep(lhs);
-                push_dep(rhs);
-            }
-            SsaOp::VecDot { acc, lhs, rhs, .. } => {
-                push_dep(acc);
-                push_dep(lhs);
-                push_dep(rhs);
-            }
-            SsaOp::VecShuffle { lhs, rhs, .. } => {
-                push_dep(lhs);
-                if let Some(r) = rhs {
-                    push_dep(r);
-                }
-            }
-            SsaOp::SetFlags { lhs, rhs, res, .. } => {
-                push_dep(lhs);
-                push_dep(rhs);
-                if let Some(rv) = res {
-                    push_dep(rv);
-                }
-            }
-            SsaOp::Ccmp {
-                prev_flags,
-                lhs,
-                rhs,
-                ..
-            } => {
-                push_dep(prev_flags);
-                push_dep(lhs);
-                push_dep(rhs);
-            }
-            SsaOp::UnaryOp { val, .. }
-            | SsaOp::BitSlice { val, .. }
-            | SsaOp::VecSplat { val, .. }
-            | SsaOp::VecReduceAdd { vec: val, .. }
-            | SsaOp::VecExtractLane { vec: val, .. }
-            | SsaOp::Load { addr: val, .. }
-            | SsaOp::Copy(val) => {
-                push_dep(val);
-            }
-            SsaOp::BitInsert { base, val, .. } | SsaOp::VecInsertLane { vec: base, val, .. } => {
-                push_dep(base);
-                push_dep(val);
-            }
-            SsaOp::FlagCond { flags, .. } => push_dep(flags),
-            SsaOp::Select {
-                cond, t_val, f_val, ..
-            } => {
-                push_dep(cond);
-                push_dep(t_val);
-                push_dep(f_val);
-            }
-            SsaOp::Store { addr, val, .. } => {
-                push_dep(addr);
-                push_dep(val);
-            }
-            SsaOp::Call { callee, args, .. } => {
-                for a in args.into_iter().chain(callee) {
-                    push_dep(a);
-                }
-            }
-            SsaOp::Phi { incoming, .. } => {
-                for (_, v) in incoming {
-                    push_dep(v);
-                }
-            }
-            SsaOp::Param(_)
-            | SsaOp::FpParam(_)
-            | SsaOp::InitialSaved(_)
-            | SsaOp::Const(_, _)
-            | SsaOp::Const128 { .. }
-            | SsaOp::StackAddr(_)
-            | SsaOp::GlobalAddr(_)
-            | SsaOp::Intrinsic(_)
-            | SsaOp::Undef
-            | SsaOp::EntryValue(_) => {}
-        }
+        });
     }
 
     ssa.live_values = live.clone();

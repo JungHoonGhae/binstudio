@@ -1435,3 +1435,467 @@ fn test_decompile_flag_conditions_execute() {
         );
     }
 }
+
+/// Loops and branches whose C needs the phi copies of every edge where the edge goes: a `break`
+/// and the loop condition that leave with different values, a `goto` into a loop, a switch or a
+/// compare tree whose arms merge, a short-circuit condition whose arms carry values, a loop
+/// condition tested after the copies of its back edge, and a value of the first loop read after
+/// a second one. Each function is built at `-O1` and `-O2`, and the decompiled C runs against the
+/// original.
+const CONTROL_FLOW_C: &str = r#"
+#include <stdint.h>
+#include <stddef.h>
+#ifndef FN
+#define FN(name) name
+#endif
+#define NI __attribute__((noinline))
+
+NI int64_t FN(sw_merge)(int64_t x, int64_t y) {
+    int64_t r = y;
+    switch (x) {
+    case 0: r = y * 3; break;
+    case 1: r = y + 7; break;
+    case 2: r = y ^ 5; break;
+    case 3: break;
+    case 4: r = 11; break;
+    case 5: r = y - 2; break;
+    case 6: r = y << 2; break;
+    }
+    return r + x;
+}
+
+NI int64_t FN(find7)(const int64_t *a, int64_t n) {
+    int64_t i = 0, r = -1;
+    if (n <= 0) return -2;
+    do {
+        if (a[i] == 7) { r = i * 10; break; }
+        i++;
+    } while (i < n);
+    return r + i;
+}
+
+NI int64_t FN(cmp_tree)(int64_t x, int64_t y) {
+    int64_t r;
+    if (x == 10) r = y + 1;
+    else if (x == 20) r = y * 2;
+    else if (x == 30) r = y - 3;
+    else if (x == 40) r = y;
+    else r = 0;
+    return r * 5 + x;
+}
+
+NI int64_t FN(shared_tail)(int64_t a, int64_t b, int64_t c) {
+    int64_t x = 0;
+    if (a > 5) { x = a; if (b > 3) goto tail; x += b; }
+    else if (c & 1) { x = c * 2; goto tail; }
+    x = x * 3 + 1;
+tail:
+    return x + a - b;
+}
+
+NI int64_t FN(sc_phi)(int64_t a, int64_t b, int64_t c) {
+    int64_t r = c;
+    if (a > 0 && b > 0) r = a + b;
+    else if (a < -5 || b < -5) r = a - b;
+    return r * 2;
+}
+
+NI int64_t FN(sw_loop)(const char *s) {
+    int64_t acc = 0, depth = 0;
+    for (; *s; s++) {
+        switch (*s) {
+        case '(': depth++; break;
+        case ')': if (depth == 0) return -1; depth--; break;
+        case 'a': acc += depth; break;
+        case 'b': acc -= depth; continue;
+        case 'z': goto done;
+        default: acc ^= 1; break;
+        }
+        acc += 2;
+    }
+done:
+    return acc * 100 + depth;
+}
+
+NI int64_t FN(minmax)(const int64_t *a, int64_t n) {
+    int64_t lo = a[0], hi = a[0];
+    for (int64_t i = 1; i < n; i++) {
+        if (a[i] < lo) lo = a[i];
+        else if (a[i] > hi) hi = a[i];
+    }
+    return hi * 1000 + lo;
+}
+
+NI int64_t FN(find_val)(const int64_t *a, int64_t n, int64_t key) {
+    int64_t r = -1;
+    for (int64_t i = 0; i < n; i++) {
+        if (a[i] == key) { r = i * 3; break; }
+    }
+    return r;
+}
+
+NI int64_t FN(two_exits)(const int64_t *a, int64_t n) {
+    int64_t s = 0, i;
+    for (i = 0; i < n; i++) {
+        if (a[i] < 0) { s = -s; goto neg; }
+        if (a[i] == 0) break;
+        s += a[i];
+    }
+    return s + i;
+neg:
+    return s * 2 - i;
+}
+
+NI int64_t FN(cont_mid)(const int64_t *a, int64_t n) {
+    int64_t s = 0;
+    int64_t i = 0;
+    while (i < n) {
+        int64_t v = a[i++];
+        if (v & 1) continue;
+        if (v > 50) { s -= v; continue; }
+        s += v;
+    }
+    return s;
+}
+
+NI int64_t FN(break_both)(const int64_t *a, int64_t n, int64_t m) {
+    int64_t s = 0;
+    for (int64_t i = 0; i < n; i++) {
+        for (int64_t j = 0; j < m; j++) {
+            int64_t v = a[i * m + j];
+            if (v == 99) goto out;
+            if (v < 0) break;
+            s += v;
+        }
+        s *= 2;
+    }
+out:
+    return s;
+}
+
+NI int64_t FN(sw_fall)(int64_t x, int64_t y) {
+    int64_t r = 1;
+    switch (x) {
+    case 0: r += y;
+    case 1: r *= 3;
+    case 2: r -= 1; break;
+    case 3: r = y; break;
+    case 7: return y * 7;
+    default: r = -y;
+    }
+    return r;
+}
+
+NI int64_t FN(dw_cond)(int64_t a, int64_t b) {
+    int64_t n = 0;
+    do {
+        a = a * 3 + 1;
+        b -= 2;
+        n++;
+    } while ((a & 7) != 0 && (b > 0 || n < 4));
+    return n * 1000 + (a & 255);
+}
+
+NI int64_t FN(ret_dup)(int64_t a, int64_t b) {
+    if (a > 10) {
+        if (b > 10) return a + b;
+        a = a - b;
+    } else if (b < 0) {
+        a = -a;
+    } else {
+        return b;
+    }
+    return a * 2;
+}
+
+NI int64_t FN(hexval)(const char *s) {
+    int64_t v = 0;
+    for (;;) {
+        char c = *s++;
+        int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else break;
+        v = v * 16 + d;
+    }
+    return v;
+}
+
+NI int64_t FN(gcd)(int64_t a, int64_t b) {
+    if (a < 0) a = -a;
+    if (b < 0) b = -b;
+    while (b != 0) { int64_t t = a % b; a = b; b = t; }
+    return a;
+}
+
+NI int64_t FN(collatz_len)(int64_t n) {
+    int64_t k = 0;
+    if (n <= 0) return -1;
+    while (n != 1) {
+        if (n & 1) n = 3 * n + 1; else n /= 2;
+        k++;
+        if (k > 1000) return -2;
+    }
+    return k;
+}
+
+NI int64_t FN(bsearch_i)(const int64_t *a, int64_t n, int64_t key) {
+    int64_t lo = 0, hi = n - 1;
+    while (lo <= hi) {
+        int64_t mid = lo + (hi - lo) / 2;
+        if (a[mid] == key) return mid;
+        if (a[mid] < key) lo = mid + 1; else hi = mid - 1;
+    }
+    return -(lo + 1);
+}
+
+NI int64_t FN(goto_into)(int64_t n, int64_t k) {
+    int64_t s = 0;
+    if (k & 1) goto mid;
+    while (n > 0) {
+        s += 3;
+    mid:
+        s += n;
+        n -= 2;
+    }
+    return s;
+}
+
+NI int64_t FN(trim_len)(const char *s) {
+    int64_t len = 0, last = -1;
+    while (s[len]) {
+        if (s[len] != ' ' && s[len] != '\t') last = len;
+        len++;
+    }
+    return last + 1;
+}
+
+NI int64_t FN(last_sum)(const int64_t *a, int64_t n) {
+    int64_t i = 0, s = 1, t;
+    do { t = s + a[i]; s = t * 3; i++; } while (i < n);
+    return t + i;
+}
+
+NI int64_t FN(find_or_sum)(const int64_t *a, int64_t n, int64_t k) {
+    int64_t s = 0, i = 0;
+    while (i < n) {
+        if (a[i] == k) { s = -s - 1; break; }
+        s += a[i];
+        i++;
+    }
+    return s * 7 + i;
+}
+
+NI int64_t FN(scan_then_sum)(const int64_t *a, int64_t n) {
+    int64_t i = 0;
+    while (i < n && a[i] != 0) i++;
+    int64_t s = 0;
+    for (int64_t j = i; j < n; j++) s += a[j] * (j - i + 1);
+    return s * 100 + i;
+}
+
+NI int64_t FN(two_scans)(const char *s, const char *t) {
+    const char *p = s, *q = t;
+    do { p++; } while (*p != ',');
+    do { q++; } while (*q != ';');
+    return (p - s) * 100 + (q - t);
+}
+
+#ifndef CONTROL_FLOW_REFERENCE
+int main(void) { return 0; }
+#endif
+"#;
+
+/// The checks of each `CONTROL_FLOW_C` function: `CHECK(decompiled, original)`.
+const CONTROL_FLOW_CHECKS: &[(&str, &str)] = &[
+    (
+        "sw_merge",
+        r#"for (int64_t x = -2; x < 10; x++) for (int64_t y = -3; y < 4; y++) CHECK(sw_merge(x, y), ref_sw_merge(x, y));"#,
+    ),
+    (
+        "find7",
+        r#"int64_t a[] = {1, 2, 7, 4, 7, 9};
+for (int64_t s = 0; s < 6; s++) for (int64_t n = -1; n <= 6 - s; n++) CHECK(find7((void *)(a + s), n), ref_find7(a + s, n));"#,
+    ),
+    (
+        "cmp_tree",
+        r#"for (int64_t x = -5; x < 50; x++) for (int64_t y = -2; y < 3; y++) CHECK(cmp_tree(x, y), ref_cmp_tree(x, y));"#,
+    ),
+    (
+        "shared_tail",
+        r#"for (int64_t a = 3; a < 9; a++) for (int64_t b = 0; b < 6; b++) for (int64_t c = -2; c < 3; c++) CHECK(shared_tail(a, b, c), ref_shared_tail(a, b, c));"#,
+    ),
+    (
+        "sc_phi",
+        r#"for (int64_t a = -8; a < 4; a++) for (int64_t b = -8; b < 4; b++) CHECK(sc_phi(a, b, 9), ref_sc_phi(a, b, 9));"#,
+    ),
+    (
+        "sw_loop",
+        r#"const char *t[] = {"", "(a)", "((a)b)", ")", "a(b)z(", "xyz", "(((a", "b(a)a", "z"};
+for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++) CHECK(sw_loop((void *)t[i]), ref_sw_loop(t[i]));"#,
+    ),
+    (
+        "minmax",
+        r#"int64_t a[] = {5, 3, 9, -2, 11, 4, 4, 20};
+for (int64_t n = 1; n <= 8; n++) CHECK(minmax((void *)a, n), ref_minmax(a, n));"#,
+    ),
+    (
+        "find_val",
+        r#"int64_t a[] = {4, 9, 7, 1, 7, 3};
+for (int64_t n = 0; n <= 6; n++) for (int64_t k = 0; k < 11; k++) CHECK(find_val((void *)a, n, k), ref_find_val(a, n, k));"#,
+    ),
+    (
+        "two_exits",
+        r#"int64_t a[] = {4, 9, 0, 1, -7, 3, 5, -1, 2};
+for (int64_t s = 0; s < 9; s++) for (int64_t n = 0; n <= 9 - s; n++) CHECK(two_exits((void *)(a + s), n), ref_two_exits(a + s, n));"#,
+    ),
+    (
+        "cont_mid",
+        r#"int64_t a[] = {4, 9, 60, 1, 70, 3, 8, 52, 2, 0};
+for (int64_t n = 0; n <= 10; n++) CHECK(cont_mid((void *)a, n), ref_cont_mid(a, n));"#,
+    ),
+    (
+        "break_both",
+        r#"int64_t a[] = {1, 2, 3, -1, 5, 6, 7, 8, 99, 10, 11, 12, 13, 14, 15, 16};
+for (int64_t n = 0; n <= 4; n++) for (int64_t m = 0; m <= 4; m++) CHECK(break_both((void *)a, n, m), ref_break_both(a, n, m));"#,
+    ),
+    (
+        "sw_fall",
+        r#"for (int64_t x = -2; x < 10; x++) for (int64_t y = -3; y < 4; y++) CHECK(sw_fall(x, y), ref_sw_fall(x, y));"#,
+    ),
+    (
+        "dw_cond",
+        r#"for (int64_t a = -5; a < 20; a++) for (int64_t b = -3; b < 12; b++) CHECK(dw_cond(a, b), ref_dw_cond(a, b));"#,
+    ),
+    (
+        "ret_dup",
+        r#"for (int64_t a = 5; a < 16; a++) for (int64_t b = -3; b < 14; b++) CHECK(ret_dup(a, b), ref_ret_dup(a, b));"#,
+    ),
+    (
+        "hexval",
+        r#"const char *t[] = {"", "0", "ff", "1A2b", "dead beef", "g", "7fZ", "FFFFFF"};
+for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++) CHECK(hexval((void *)t[i]), ref_hexval(t[i]));"#,
+    ),
+    (
+        "gcd",
+        r#"for (int64_t a = -12; a < 30; a += 5) for (int64_t b = -9; b < 40; b += 3) CHECK(gcd(a, b), ref_gcd(a, b));"#,
+    ),
+    (
+        "collatz_len",
+        r#"for (int64_t n = -2; n < 60; n++) CHECK(collatz_len(n), ref_collatz_len(n));"#,
+    ),
+    (
+        "bsearch_i",
+        r#"int64_t a[] = {1, 3, 5, 7, 9, 11, 13};
+for (int64_t n = 0; n <= 7; n++) for (int64_t k = 0; k < 15; k++) CHECK(bsearch_i((void *)a, n, k), ref_bsearch_i(a, n, k));"#,
+    ),
+    (
+        "goto_into",
+        r#"for (int64_t n = -2; n < 12; n++) for (int64_t k = 0; k < 4; k++) CHECK(goto_into(n, k), ref_goto_into(n, k));"#,
+    ),
+    (
+        "trim_len",
+        r#"const char *t[] = {"", " ", "a", "a ", " a\t ", "ab  c\t\t", "\t\t"};
+for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++) CHECK(trim_len((void *)t[i]), ref_trim_len(t[i]));"#,
+    ),
+    (
+        "last_sum",
+        r#"int64_t a[] = {4, -9, 7, 1, 7, 3};
+for (int64_t n = 1; n <= 6; n++) CHECK(last_sum((void *)a, n), ref_last_sum(a, n));"#,
+    ),
+    (
+        "find_or_sum",
+        r#"int64_t a[] = {4, 9, 7, 1, 7, 3};
+for (int64_t n = 0; n <= 6; n++) for (int64_t k = 0; k < 11; k++) CHECK(find_or_sum((void *)a, n, k), ref_find_or_sum(a, n, k));"#,
+    ),
+    (
+        "scan_then_sum",
+        r#"int64_t a[] = {4, 9, 0, 1, 7, 3, 0, 2};
+for (int64_t s = 0; s < 8; s++) for (int64_t n = 0; n <= 8 - s; n++) CHECK(scan_then_sum((void *)(a + s), n), ref_scan_then_sum(a + s, n));"#,
+    ),
+    (
+        "two_scans",
+        r#"const char *u[] = {"a,;", "ab,", "abc,x;", "abcdef,"};
+const char *w[] = {"x;", "xy;", "x,y;"};
+for (unsigned i = 0; i < 4; i++) for (unsigned j = 0; j < 3; j++) CHECK(two_scans((void *)u[i], (void *)w[j]), ref_two_scans(u[i], w[j]));"#,
+    ),
+];
+
+#[test]
+fn test_decompile_control_flow_execute() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("control_flow.c");
+    std::fs::write(&src, CONTROL_FLOW_C).unwrap();
+    let print_c = std::env::var("BINSTUDIO_PRINT_DEC").is_ok();
+
+    let x64_cc = find_x86_64_compiler();
+    let mut configs: Vec<(String, &str, &str)> = Vec::new();
+    for opt in ["-O1", "-O2"] {
+        configs.push((format!("native{opt}"), "clang", opt));
+        if let Some(cc) = &x64_cc {
+            configs.push((format!("x64{opt}"), cc, opt));
+        }
+    }
+
+    // Every build runs before the test fails, so one run shows all that fail.
+    let mut failed = Vec::new();
+    for (tag, cc, opt) in configs {
+        let bin = dir.path().join(format!("control_flow_{tag}"));
+        let st = Command::new(cc)
+            .arg(opt)
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .status()
+            .expect("compile control-flow fixture");
+        assert!(st.success(), "{cc} {tag} failed");
+        let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+
+        let mut code = String::from(
+            "#include <stdio.h>\n\
+             #include <unistd.h>\n\
+             static int bad;\n\
+             #define CHECK(d, r) do { long long d_ = (long long)(d), r_ = (long long)(r); \\\n\
+                 if (d_ != r_ && bad++ < 8) printf(\"%s: got %lld, want %lld\\n\", #d, d_, r_); } while (0)\n\
+             #define FN(name) ref_##name\n\
+             #define CONTROL_FLOW_REFERENCE\n",
+        );
+        code.push_str(CONTROL_FLOW_C);
+        let mut main_body = String::from("alarm(10);\n");
+        let mut checked = 0;
+        for (name, checks) in CONTROL_FLOW_CHECKS {
+            let dec = decompile_function(&idx, find_func(&idx, name)).unwrap();
+            if print_c {
+                eprintln!("=== {tag} {name} ===\n{}\n", dec.c_code);
+            }
+            // A warning marks what the C does not model (an unlifted instruction, say), a
+            // cause this test does not cover.
+            if !dec.warnings.is_empty() {
+                continue;
+            }
+            code.push_str(&dec.c_code);
+            code.push('\n');
+            main_body.push_str(&format!("{{\n{checks}\n}}\n"));
+            checked += 1;
+        }
+        assert!(
+            checked + 3 >= CONTROL_FLOW_CHECKS.len(),
+            "{tag}: {checked} of {} functions decompile without a warning",
+            CONTROL_FLOW_CHECKS.len()
+        );
+        main_body.push_str("if (bad) return 1;\n");
+        let run = std::panic::catch_unwind(|| {
+            execute_decompiled_fn(
+                dir.path(),
+                &format!("control_flow_{tag}"),
+                &code,
+                &main_body,
+            )
+        });
+        if run.is_err() {
+            failed.push(tag);
+        }
+    }
+    assert!(failed.is_empty(), "decompiled C is wrong for {failed:?}");
+}

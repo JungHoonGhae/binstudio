@@ -37,7 +37,15 @@ pub(crate) enum SailrChoice {
     FalseEdge,
 }
 
-type CmpSwitchTree = (CExpr, Vec<(i64, BlockId)>, Option<BlockId>, Vec<BlockId>);
+/// A tree of compares on one value read as a `switch`: the scrutinee, the cases, the default,
+/// the tree blocks under the root, and the tree block each target is entered from.
+type CmpSwitchTree = (
+    CExpr,
+    Vec<(i64, BlockId)>,
+    Option<BlockId>,
+    Vec<BlockId>,
+    FxHashMap<BlockId, BlockId>,
+);
 
 #[derive(Clone, Copy, Debug)]
 struct EdgeScore {
@@ -58,7 +66,10 @@ struct StructCtx<'a> {
     phi_names: FxHashMap<ValueId, String>,
     array_names: FxHashMap<i64, String>,
     unpromoted_stack_names: FxHashMap<i64, String>,
-    post_phi_alias: FxHashMap<ValueId, String>,
+    /// The values the back edge copies of a `do { } while (cond)` loop write into its header
+    /// phis, each with the phi's name and the loop header: after the copies, the phi's variable
+    /// holds the value.
+    post_phi_alias: FxHashMap<ValueId, (String, BlockId)>,
     loops: FxHashMap<BlockId, NaturalLoop>,
     emitted_blocks: FxHashSet<BlockId>,
     dup_budget: FxHashMap<BlockId, usize>,
@@ -502,7 +513,7 @@ impl<'a> StructCtx<'a> {
 
     fn val_expr(&self, vid: ValueId) -> CExpr {
         let r = self.ssa.resolve(vid);
-        if let Some(alias) = self.post_phi_alias.get(&r) {
+        if let Some((alias, _)) = self.post_phi_alias.get(&r) {
             return CExpr::Var(alias.clone());
         }
         if let Some(name) = self.phi_names.get(&r) {
@@ -520,7 +531,7 @@ impl<'a> StructCtx<'a> {
             return CExpr::Var(format!("v_{}", r.0));
         }
         if depth > 0 {
-            if let Some(alias) = self.post_phi_alias.get(&r) {
+            if let Some((alias, _)) = self.post_phi_alias.get(&r) {
                 return CExpr::Var(alias.clone());
             }
             if let Some(name) = self.phi_names.get(&r) {
@@ -1515,6 +1526,16 @@ impl<'a> StructCtx<'a> {
         Some(dup_stmts)
     }
 
+    /// Whether `bb` is in the body of the loop that `loop_ctx` structures (any block, outside a
+    /// loop).
+    fn in_loop_body(&self, bb: BlockId, loop_ctx: Option<LoopCtx>) -> bool {
+        loop_ctx.is_none_or(|l| {
+            self.loops
+                .get(&l.header)
+                .is_none_or(|lp| lp.nodes.contains(&bb))
+        })
+    }
+
     fn is_trivial_return_target(&self, bb: BlockId) -> bool {
         let b = &self.ssa.blocks[bb.0 as usize];
         matches!(b.term, Terminator::Ret(_))
@@ -1617,8 +1638,10 @@ impl<'a> StructCtx<'a> {
                 Terminator::Jump(next) => {
                     if let Some(lctx) = loop_ctx {
                         if next == lctx.header {
+                            // The top of the loop emits `continue`, unless the code after this
+                            // statement list is the header anyway (`stop`).
                             self.emit_phi_copies_into(bb, next, out);
-                            cur = None;
+                            cur = Some(next);
                             continue;
                         }
                         if Some(next) == lctx.exit && !lctx.inside_switch {
@@ -1652,6 +1675,7 @@ impl<'a> StructCtx<'a> {
                         self.val_expr(val),
                         &cases,
                         default,
+                        &FxHashMap::default(),
                         stop,
                         loop_ctx,
                         out,
@@ -1669,7 +1693,6 @@ impl<'a> StructCtx<'a> {
         outer_loop: Option<LoopCtx>,
         out: &mut Vec<CStmt>,
     ) -> Option<BlockId> {
-        self.post_phi_alias.clear();
         let hdr = lp.header;
         let hdr_va = Some(self.ssa.blocks[hdr.0 as usize].start_va);
         let hdr_term = self.ssa.blocks[hdr.0 as usize].term.clone();
@@ -1708,12 +1731,34 @@ impl<'a> StructCtx<'a> {
                     }),
                     &mut body,
                 );
-                out.push(CStmt::While {
-                    cond: cond_expr,
-                    body,
-                    rva: hdr_va,
-                });
-                self.emit_phi_copies_into(hdr, exit_bb, out);
+                let mut exit_copies = Vec::new();
+                self.emit_phi_copies_into(hdr, exit_bb, &mut exit_copies);
+                if !exit_copies.is_empty() && stmt_list_breaks(&body) {
+                    // A `break` lands after the loop too: the copies of the header's exit edge go
+                    // before that exit alone.
+                    exit_copies.push(CStmt::Break { rva: hdr_va });
+                    body.insert(
+                        0,
+                        CStmt::If {
+                            cond: cond_expr.negate(),
+                            then_body: exit_copies,
+                            else_body: Vec::new(),
+                            rva: hdr_va,
+                        },
+                    );
+                    out.push(CStmt::While {
+                        cond: CExpr::IntLit(1),
+                        body,
+                        rva: hdr_va,
+                    });
+                } else {
+                    out.push(CStmt::While {
+                        cond: cond_expr,
+                        body,
+                        rva: hdr_va,
+                    });
+                    out.extend(exit_copies);
+                }
                 return if Some(exit_bb) == stop {
                     None
                 } else {
@@ -1723,7 +1768,6 @@ impl<'a> StructCtx<'a> {
         }
 
         // Bottom-tested / multi-block `do { ... } while (...);`.
-        let saved_aliases = self.post_phi_alias.clone();
         let single_self_loop = lp.latches.len() == 1 && lp.latches[0] == hdr;
         out.push(CStmt::Label {
             name: format!("L_bb_{}", hdr.0),
@@ -1732,8 +1776,11 @@ impl<'a> StructCtx<'a> {
         self.emitted_blocks.insert(hdr);
         let mut body = self.block_stmts(hdr);
 
-        if single_self_loop && let Terminator::Branch { cond, t_bb, f_bb } = hdr_term {
-            let exit_target = if t_bb == hdr { f_bb } else { t_bb };
+        if single_self_loop
+            && let Terminator::Branch { cond, t_bb, f_bb } = hdr_term
+            && let exit_target = if t_bb == hdr { f_bb } else { t_bb }
+            && !self.latch_copies_clobber_exit_reads(lp, hdr, exit_target)
+        {
             let cond_expr =
                 self.emit_latch_condition_and_copies(hdr, hdr, cond, t_bb == hdr, &mut body);
             out.push(CStmt::DoWhile {
@@ -1742,9 +1789,6 @@ impl<'a> StructCtx<'a> {
                 rva: hdr_va,
             });
             self.emit_phi_copies_into(hdr, exit_target, out);
-            if !self.ssa.dominates(hdr, exit_target) {
-                self.post_phi_alias = saved_aliases;
-            }
             return if Some(exit_target) == stop {
                 None
             } else {
@@ -1763,7 +1807,7 @@ impl<'a> StructCtx<'a> {
                 cond,
                 t_bb,
                 f_bb,
-                lp.exit,
+                Some(hdr),
                 Some(LoopCtx {
                     header: hdr,
                     exit: lp.exit,
@@ -1780,7 +1824,8 @@ impl<'a> StructCtx<'a> {
                 self.val_expr(val),
                 &cases,
                 default,
-                lp.exit,
+                &FxHashMap::default(),
+                Some(hdr),
                 Some(LoopCtx {
                     header: hdr,
                     exit: lp.exit,
@@ -1791,30 +1836,39 @@ impl<'a> StructCtx<'a> {
             _ => None,
         };
 
+        let latch_test = if let Some(c_bb) = cont {
+            self.structurize_do_body(c_bb, lp, &mut body)
+        } else if lp.latches.len() == 1
+            && lp.latches[0] != hdr
+            && !self.emitted_blocks.contains(&lp.latches[0])
+            && stmt_list_always_exits(&body)
+        {
+            // The body falls off its end at the header, so the latch can follow it only when no
+            // path falls off: then the latch is reached by `goto` alone. A latch structured in
+            // the body has tested its condition there, and its test is not the loop condition.
+            self.structurize_do_body(lp.latches[0], lp, &mut body)
+        } else {
+            None
+        };
+
         let mut loop_cond = CExpr::IntLit(1);
         let mut exit_target = lp.exit;
-        if let Some(c_bb) = cont {
-            if let Some((latch_cond, latch_exit)) = self.structurize_do_body(c_bb, lp, &mut body) {
+        let mut exit_copies = Vec::new();
+        if let Some((latch_cond, latch_exit)) = latch_test {
+            exit_target = Some(latch_exit);
+            self.emit_phi_copies_into(lp.latches[0], latch_exit, &mut exit_copies);
+            if !exit_copies.is_empty() && stmt_list_breaks(&body) {
+                // A `break` lands after the loop too: the copies of the latch's exit edge go
+                // before that exit alone.
+                exit_copies.push(CStmt::Break { rva: hdr_va });
+                body.push(CStmt::If {
+                    cond: latch_cond.negate(),
+                    then_body: std::mem::take(&mut exit_copies),
+                    else_body: Vec::new(),
+                    rva: hdr_va,
+                });
+            } else {
                 loop_cond = latch_cond;
-                exit_target = latch_exit;
-            }
-        } else if lp.latches.len() == 1 && lp.latches[0] != hdr {
-            let latch = lp.latches[0];
-            if !self.emitted_blocks.contains(&latch) {
-                if let Some((lc, le)) = self.structurize_do_body(latch, lp, &mut body) {
-                    loop_cond = lc;
-                    exit_target = le;
-                }
-            } else if let Terminator::Branch { cond, t_bb, f_bb } =
-                self.ssa.blocks[latch.0 as usize].term
-            {
-                if t_bb == hdr {
-                    loop_cond = self.val_expr(cond);
-                    exit_target = Some(f_bb);
-                } else if f_bb == hdr {
-                    loop_cond = self.val_expr(cond).negate();
-                    exit_target = Some(t_bb);
-                }
             }
         }
 
@@ -1823,35 +1877,19 @@ impl<'a> StructCtx<'a> {
             cond: loop_cond,
             rva: hdr_va,
         });
+        out.extend(exit_copies);
 
-        if let Some(et) = exit_target {
-            if lp.latches.len() == 1 {
-                self.emit_phi_copies_into(lp.latches[0], et, out);
-                if !self.ssa.dominates(lp.latches[0], et) {
-                    self.post_phi_alias = saved_aliases;
-                }
-            } else {
-                self.post_phi_alias = saved_aliases;
-            }
-            if outer_loop.is_some_and(|o| Some(et) == o.exit || Some(et) == stop) {
-                return Some(et);
-            }
-        } else {
-            self.post_phi_alias = saved_aliases;
+        if let Some(et) = exit_target
+            && outer_loop.is_some_and(|o| Some(et) == o.exit || Some(et) == stop)
+        {
+            return Some(et);
         }
         exit_target.filter(|&e| Some(e) != stop)
     }
 
-    fn emit_latch_condition_and_copies(
-        &mut self,
-        latch: BlockId,
-        hdr: BlockId,
-        cond: ValueId,
-        cond_true_continues: bool,
-        body: &mut Vec<CStmt>,
-    ) -> CExpr {
-        // Alias post-update values equal to backedge Phi incoming values so post-update loop tests
-        // like `while (v0 != 1)` and post-loop exit uses reference the canonical Phi name directly.
+    /// The values the copies of the back edge `latch -> hdr` write into the header phis, each
+    /// with the phi's name: after the copies, the phi's variable holds the value.
+    fn back_edge_aliases(&self, latch: BlockId, hdr: BlockId) -> Vec<(ValueId, String)> {
         let mut aliases: Vec<(ValueId, String)> = Vec::new();
         for &pid in &self.ssa.blocks[hdr.0 as usize].phis {
             if let Some(canon) = self.phi_names.get(&pid)
@@ -1905,6 +1943,93 @@ impl<'a> StructCtx<'a> {
                 }
             }
         }
+        aliases
+    }
+
+    /// Whether the code after `do { } while (cond)`, which leaves the loop at the exit `exit` of
+    /// `latch`, would read a value of the last iteration through a variable that the copies of
+    /// the back edge overwrite: that form runs the copies before the loop condition. A value the
+    /// copies write into a phi is read as the phi after them, which holds on the exit edge, and
+    /// after the loop only where nothing else reaches.
+    fn latch_copies_clobber_exit_reads(
+        &self,
+        lp: &NaturalLoop,
+        latch: BlockId,
+        exit: BlockId,
+    ) -> bool {
+        let overwritten: FxHashSet<String> = self
+            .phi_moves_for_edge(latch, lp.header)
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .collect();
+        if overwritten.is_empty() {
+            return false;
+        }
+        let copied: FxHashSet<ValueId> = self
+            .back_edge_aliases(latch, lp.header)
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
+        let exit_alone = self.ssa.blocks[exit.0 as usize].preds == [latch];
+        // A value of the loop read at `at` after the loop, or on the exit edge (`None`).
+        let clobbered = |v: ValueId, at: Option<BlockId>| {
+            let r = self.ssa.resolve(v);
+            if !lp.nodes.contains(&self.ssa.values[r.0 as usize].block) {
+                return false;
+            }
+            if copied.contains(&r) {
+                return at.is_some_and(|b| !(exit_alone && self.ssa.dominates(exit, b)));
+            }
+            let mut vars = FxHashSet::default();
+            self.val_expr(r).collect_vars(&mut vars);
+            !vars.is_disjoint(&overwritten)
+        };
+        for vd in &self.ssa.values {
+            if lp.nodes.contains(&vd.block) || !self.ssa.live_values.contains(&vd.id) {
+                continue;
+            }
+            let mut found = false;
+            if let SsaOp::Phi { incoming, .. } = &vd.op {
+                for &(p, v) in incoming {
+                    // The copies of an edge out of the loop run where it leaves: a `break` before
+                    // the back edge copies, the exit of the latch after them.
+                    if !lp.nodes.contains(&p) {
+                        found |= clobbered(v, Some(p));
+                    } else if p == latch && vd.block == exit {
+                        found |= clobbered(v, None);
+                    }
+                }
+            } else {
+                vd.op
+                    .for_each_operand(|v| found |= clobbered(v, Some(vd.block)));
+            }
+            if found {
+                return true;
+            }
+        }
+        self.ssa.blocks.iter().any(|b| {
+            !lp.nodes.contains(&b.id)
+                && match b.term {
+                    Terminator::Branch { cond: v, .. }
+                    | Terminator::Switch { val: v, .. }
+                    | Terminator::IndirectJump { target: v, .. }
+                    | Terminator::Ret(Some(v)) => clobbered(v, Some(b.id)),
+                    _ => false,
+                }
+        })
+    }
+
+    fn emit_latch_condition_and_copies(
+        &mut self,
+        latch: BlockId,
+        hdr: BlockId,
+        cond: ValueId,
+        cond_true_continues: bool,
+        body: &mut Vec<CStmt>,
+    ) -> CExpr {
+        // Alias post-update values equal to backedge Phi incoming values so post-update loop tests
+        // like `while (v0 != 1)` and post-loop exit uses reference the canonical Phi name directly.
+        let aliases = self.back_edge_aliases(latch, hdr);
 
         // Check whether `cond` reads a pre-update Phi overwritten by `latch -> hdr` copies.
         let cr = self.ssa.resolve(cond);
@@ -1912,7 +2037,7 @@ impl<'a> StructCtx<'a> {
         let cond_expr_raw = if overwritten.is_empty() {
             self.emit_phi_copies_into(latch, hdr, body);
             for (rv, pname) in &aliases {
-                self.post_phi_alias.insert(*rv, pname.clone());
+                self.post_phi_alias.insert(*rv, (pname.clone(), hdr));
             }
             self.val_expr(cr)
         } else {
@@ -1934,7 +2059,7 @@ impl<'a> StructCtx<'a> {
             });
             self.emit_phi_copies_into(latch, hdr, body);
             for (rv, pname) in &aliases {
-                self.post_phi_alias.insert(*rv, pname.clone());
+                self.post_phi_alias.insert(*rv, (pname.clone(), hdr));
             }
             CExpr::Var(cond_tmp)
         };
@@ -1946,15 +2071,32 @@ impl<'a> StructCtx<'a> {
         }
     }
 
+    /// Structures the loop body from `start` to the latch. Returns the loop condition and the
+    /// exit of the latch when the latch test is the loop condition (`do { } while (cond)`), and
+    /// `None` when the loop is `do { } while (1)`.
     fn structurize_do_body(
         &mut self,
         start: BlockId,
         lp: &NaturalLoop,
         body: &mut Vec<CStmt>,
-    ) -> Option<(CExpr, Option<BlockId>)> {
+    ) -> Option<(CExpr, BlockId)> {
         let mut cur = Some(start);
         while let Some(bb) = cur {
-            if bb == lp.header || !lp.nodes.contains(&bb) {
+            if bb == lp.header {
+                break;
+            }
+            if !lp.nodes.contains(&bb) {
+                // The path leaves the loop: `break` at its exit, or the code out of the loop.
+                self.structurize_from(
+                    bb,
+                    Some(lp.header),
+                    Some(LoopCtx {
+                        header: lp.header,
+                        exit: lp.exit,
+                        inside_switch: false,
+                    }),
+                    body,
+                );
                 break;
             }
             let bb_va = Some(self.ssa.blocks[bb.0 as usize].start_va);
@@ -1976,21 +2118,26 @@ impl<'a> StructCtx<'a> {
             let term = self.ssa.blocks[bb.0 as usize].term.clone();
             match term {
                 Terminator::Jump(next) => {
-                    if next == lp.header {
-                        self.emit_phi_copies_into(bb, next, body);
-                        return Some((CExpr::IntLit(1), lp.exit));
-                    }
                     self.emit_phi_copies_into(bb, next, body);
+                    if next == lp.header {
+                        break;
+                    }
                     cur = Some(next);
                 }
                 Terminator::Branch { cond, t_bb, f_bb } => {
+                    let cond_true_cont = t_bb == lp.header;
+                    let exit_bb = if cond_true_cont { f_bb } else { t_bb };
+                    // The code after the loop is the latch's exit, and a `break` goes there too:
+                    // the latch test is the loop condition only when `break` goes to that exit,
+                    // or nothing breaks, and the code after the loop does not need the values
+                    // that the copies before the condition overwrite.
                     let is_single_latch_test = lp.latches.len() == 1
                         && lp.latches[0] == bb
-                        && ((t_bb == lp.header && !lp.nodes.contains(&f_bb))
-                            || (f_bb == lp.header && !lp.nodes.contains(&t_bb)));
+                        && (t_bb == lp.header || f_bb == lp.header)
+                        && !lp.nodes.contains(&exit_bb)
+                        && (Some(exit_bb) == lp.exit || !stmt_list_breaks(body))
+                        && !self.latch_copies_clobber_exit_reads(lp, bb, exit_bb);
                     if is_single_latch_test {
-                        let cond_true_cont = t_bb == lp.header;
-                        let exit_bb = if cond_true_cont { f_bb } else { t_bb };
                         let cond_expr = self.emit_latch_condition_and_copies(
                             bb,
                             lp.header,
@@ -1998,14 +2145,14 @@ impl<'a> StructCtx<'a> {
                             cond_true_cont,
                             body,
                         );
-                        return Some((cond_expr, Some(exit_bb)));
+                        return Some((cond_expr, exit_bb));
                     }
                     cur = self.structurize_branch(
                         bb,
                         cond,
                         t_bb,
                         f_bb,
-                        lp.exit,
+                        Some(lp.header),
                         Some(LoopCtx {
                             header: lp.header,
                             exit: lp.exit,
@@ -2024,7 +2171,8 @@ impl<'a> StructCtx<'a> {
                         self.val_expr(val),
                         &cases,
                         default,
-                        lp.exit,
+                        &FxHashMap::default(),
+                        Some(lp.header),
                         Some(LoopCtx {
                             header: lp.header,
                             exit: lp.exit,
@@ -2081,11 +2229,13 @@ impl<'a> StructCtx<'a> {
         }
 
         // P4b: Recover binary comparison tree `switch` when pure decision tree tests >= 3 constants on 1 var.
-        if let Some((scrut, cases, def_bb, interior_bbs)) = self.try_extract_cmp_switch_tree(bb) {
+        if let Some((scrut, cases, def_bb, interior_bbs, edge_srcs)) =
+            self.try_extract_cmp_switch_tree(bb)
+        {
             for ib in interior_bbs {
                 self.emitted_blocks.insert(ib);
             }
-            return self.emit_switch(bb, scrut, &cases, def_bb, stop, loop_ctx, out);
+            return self.emit_switch(bb, scrut, &cases, def_bb, &edge_srcs, stop, loop_ctx, out);
         }
 
         // P1: Sound short-circuit `&&` / `||` (must verify identical Phi values on shared target!).
@@ -2101,7 +2251,7 @@ impl<'a> StructCtx<'a> {
     #[allow(clippy::too_many_arguments)]
     fn try_absorb_switch_guard(
         &mut self,
-        _bb: BlockId,
+        bb: BlockId,
         cond: ValueId,
         t_bb: BlockId,
         f_bb: BlockId,
@@ -2149,6 +2299,8 @@ impl<'a> StructCtx<'a> {
             if has_side {
                 continue;
             }
+            // The default is entered from the guard; when the jump table also enters it, both
+            // edges have to carry the same phi values for one arm to stand for them.
             if let Terminator::Switch {
                 val,
                 ref cases,
@@ -2156,15 +2308,19 @@ impl<'a> StructCtx<'a> {
             } = swb.term
                 && peel_scrutinee_root(self.ssa, val) == guard_lhs_root
                 && default.is_none_or(|d| d == def_cand)
+                && (!swb.succs.contains(&def_cand)
+                    || self.phis_equal_on_edge_pair(bb, sw_cand, def_cand))
             {
                 let scrut = self.val_expr(val);
                 let cases_clone = cases.clone();
                 self.emitted_blocks.insert(sw_cand);
+                let edge_srcs = FxHashMap::from_iter([(def_cand, bb)]);
                 let res = self.emit_switch(
                     sw_cand,
                     scrut,
                     &cases_clone,
                     Some(def_cand),
+                    &edge_srcs,
                     stop,
                     loop_ctx,
                     out,
@@ -2244,10 +2400,23 @@ impl<'a> StructCtx<'a> {
         let mut case_map: BTreeMap<i64, BlockId> = BTreeMap::new();
         let mut interior = Vec::new();
         let mut defaults: FxHashSet<BlockId> = FxHashSet::default();
-        let mut wl: Vec<(BlockId, Option<i64>, Option<i64>)> = vec![(root_bb, None, None)];
+        // Each worklist entry carries the tree block whose edge reaches it. A target entered
+        // from two tree blocks takes one arm only when both edges carry the same phi values.
+        let mut wl: Vec<(BlockId, Option<i64>, Option<i64>, BlockId)> =
+            vec![(root_bb, None, None, root_bb)];
         let mut seen = FxHashSet::default();
+        let mut edge_srcs: FxHashMap<BlockId, BlockId> = FxHashMap::default();
+        let mut one_arm_per_target = true;
+        let mut enter = |target: BlockId, src: BlockId| match edge_srcs.get(&target) {
+            Some(&prev) => {
+                one_arm_per_target &= self.phis_equal_on_edge_pair(prev, src, target);
+            }
+            None => {
+                edge_srcs.insert(target, src);
+            }
+        };
 
-        while let Some((b, lo, hi)) = wl.pop() {
+        while let Some((b, lo, hi, from)) = wl.pop() {
             if let (Some(l), Some(h)) = (lo, hi) {
                 if l > h {
                     continue;
@@ -2261,10 +2430,12 @@ impl<'a> StructCtx<'a> {
                     } else {
                         case_map.insert(l, b);
                     }
+                    enter(b, from);
                     continue;
                 }
             }
             if defaults.contains(&b) {
+                enter(b, from);
                 continue;
             }
             if !seen.insert(b) || seen.len() > 96 {
@@ -2278,6 +2449,7 @@ impl<'a> StructCtx<'a> {
                     || self.loops.contains_key(&b)
                 {
                     defaults.insert(b);
+                    enter(b, from);
                     continue;
                 }
                 let has_side = blk.stmts.iter().any(|&sid| {
@@ -2288,6 +2460,7 @@ impl<'a> StructCtx<'a> {
                 });
                 if has_side {
                     defaults.insert(b);
+                    enter(b, from);
                     continue;
                 }
             }
@@ -2311,6 +2484,7 @@ impl<'a> StructCtx<'a> {
                             return None;
                         }
                         case_map.insert(kval, match_bb);
+                        enter(match_bb, b);
                         let next_lo = if lo == Some(kval) {
                             kval.checked_add(1)
                         } else {
@@ -2321,7 +2495,7 @@ impl<'a> StructCtx<'a> {
                         } else {
                             hi
                         };
-                        wl.push((fall_bb, next_lo, next_hi));
+                        wl.push((fall_bb, next_lo, next_hi, b));
                     }
                     CmpPred::Slt | CmpPred::Sle | CmpPred::Sgt | CmpPred::Sge => {
                         let ((t_lo, t_hi), (f_lo, f_hi)) = match pred {
@@ -2343,8 +2517,8 @@ impl<'a> StructCtx<'a> {
                             ),
                             _ => unreachable!(),
                         };
-                        wl.push((t_bb, t_lo, t_hi));
-                        wl.push((f_bb, f_lo, f_hi));
+                        wl.push((t_bb, t_lo, t_hi, b));
+                        wl.push((f_bb, f_lo, f_hi, b));
                     }
                     CmpPred::Ult | CmpPred::Ule | CmpPred::Ugt | CmpPred::Uge => {
                         if kval < 0 {
@@ -2370,26 +2544,30 @@ impl<'a> StructCtx<'a> {
                                 ),
                                 _ => unreachable!(),
                             };
-                            wl.push((t_bb, t_lo, t_hi));
-                            wl.push((f_bb, f_lo, f_hi));
+                            wl.push((t_bb, t_lo, t_hi, b));
+                            wl.push((f_bb, f_lo, f_hi, b));
                         } else {
                             // Unsigned range guard from unbounded `lo`: `[0, k]` vs outside.
                             match pred {
                                 CmpPred::Ugt => {
                                     defaults.insert(t_bb);
-                                    wl.push((f_bb, Some(0), Some(kval)));
+                                    enter(t_bb, b);
+                                    wl.push((f_bb, Some(0), Some(kval), b));
                                 }
                                 CmpPred::Ule => {
-                                    wl.push((t_bb, Some(0), Some(kval)));
+                                    wl.push((t_bb, Some(0), Some(kval), b));
                                     defaults.insert(f_bb);
+                                    enter(f_bb, b);
                                 }
                                 CmpPred::Ult if kval > 0 => {
-                                    wl.push((t_bb, Some(0), Some(kval - 1)));
+                                    wl.push((t_bb, Some(0), Some(kval - 1), b));
                                     defaults.insert(f_bb);
+                                    enter(f_bb, b);
                                 }
                                 CmpPred::Uge if kval > 0 => {
                                     defaults.insert(t_bb);
-                                    wl.push((f_bb, Some(0), Some(kval - 1)));
+                                    enter(t_bb, b);
+                                    wl.push((f_bb, Some(0), Some(kval - 1), b));
                                 }
                                 _ => return None,
                             }
@@ -2402,13 +2580,14 @@ impl<'a> StructCtx<'a> {
                 && let Terminator::Jump(next) = blk.term
             {
                 interior.push(b);
-                wl.push((next, lo, hi));
+                wl.push((next, lo, hi, b));
             } else {
                 defaults.insert(b);
+                enter(b, from);
             }
         }
 
-        if case_map.len() < 3 || defaults.len() > 1 {
+        if case_map.len() < 3 || defaults.len() > 1 || !one_arm_per_target {
             return None;
         }
         let cases: Vec<(i64, BlockId)> = case_map.into_iter().collect();
@@ -2417,9 +2596,12 @@ impl<'a> StructCtx<'a> {
             cases,
             defaults.into_iter().next(),
             interior,
+            edge_srcs,
         ))
     }
 
+    /// Emits a `switch` on `scrutinee`. A case or default target is entered from `sw_bb`, or from
+    /// the block `edge_srcs` maps it to when the `switch` stands for a tree of compares.
     #[allow(clippy::too_many_arguments)]
     fn emit_switch(
         &mut self,
@@ -2427,13 +2609,15 @@ impl<'a> StructCtx<'a> {
         scrutinee: CExpr,
         cases: &[(i64, BlockId)],
         default: Option<BlockId>,
+        edge_srcs: &FxHashMap<BlockId, BlockId>,
         stop: Option<BlockId>,
         loop_ctx: Option<LoopCtx>,
         out: &mut Vec<CStmt>,
     ) -> Option<BlockId> {
         let sw_va = Some(self.ssa.blocks[sw_bb.0 as usize].start_va);
-        let merge = self.ssa.ipdom[sw_bb.0 as usize];
+        let merge = self.ssa.ipdom[sw_bb.0 as usize].filter(|&m| self.in_loop_body(m, loop_ctx));
         let effective_stop = merge.or(stop);
+        let src_of = |target: BlockId| edge_srcs.get(&target).copied().unwrap_or(sw_bb);
 
         // Group cases by target block while keeping case labels sorted ascending.
         let mut groups: BTreeMap<usize, (BlockId, Vec<i64>)> = BTreeMap::new();
@@ -2464,16 +2648,25 @@ impl<'a> StructCtx<'a> {
                 default_consumed = true;
             }
             if Some(target) == effective_stop {
+                let mut body = Vec::new();
+                self.emit_phi_copies_into(src_of(target), target, &mut body);
+                body.push(CStmt::Break { rva: sw_va });
                 arms.push(SwitchArm {
                     cases: cvals,
                     has_default: is_def,
-                    body: vec![CStmt::Break { rva: sw_va }],
+                    body,
                     rva: sw_va,
                 });
                 continue;
             }
             let mut body = Vec::new();
-            self.emit_arm_target(sw_bb, target, effective_stop, sw_loop_ctx, &mut body);
+            self.emit_arm_target(
+                src_of(target),
+                target,
+                effective_stop,
+                sw_loop_ctx,
+                &mut body,
+            );
             arms.push(SwitchArm {
                 cases: cvals,
                 has_default: is_def,
@@ -2484,16 +2677,31 @@ impl<'a> StructCtx<'a> {
 
         if let Some(def_bb) = default
             && !default_consumed
-            && Some(def_bb) != effective_stop
         {
             let mut body = Vec::new();
-            self.emit_arm_target(sw_bb, def_bb, effective_stop, sw_loop_ctx, &mut body);
-            arms.push(SwitchArm {
-                cases: Vec::new(),
-                has_default: true,
-                body,
-                rva: Some(self.ssa.blocks[def_bb.0 as usize].start_va),
-            });
+            if Some(def_bb) == effective_stop {
+                // The default arm is needed only for the phi copies of its edge.
+                self.emit_phi_copies_into(src_of(def_bb), def_bb, &mut body);
+                if !body.is_empty() {
+                    body.push(CStmt::Break { rva: sw_va });
+                }
+            } else {
+                self.emit_arm_target(
+                    src_of(def_bb),
+                    def_bb,
+                    effective_stop,
+                    sw_loop_ctx,
+                    &mut body,
+                );
+            }
+            if !body.is_empty() {
+                arms.push(SwitchArm {
+                    cases: Vec::new(),
+                    has_default: true,
+                    body,
+                    rva: Some(self.ssa.blocks[def_bb.0 as usize].start_va),
+                });
+            }
         }
 
         out.push(CStmt::Switch {
@@ -2700,11 +2908,7 @@ impl<'a> StructCtx<'a> {
                     rva: bb_va,
                 });
                 self.emit_phi_copies_into(edge_src, f_bb, out);
-                return if f_bb == lctx.header {
-                    None
-                } else {
-                    Some(f_bb)
-                };
+                return Some(f_bb);
             }
             if Some(f_bb) == lctx.exit {
                 let mut then_body = Vec::new();
@@ -2717,44 +2921,31 @@ impl<'a> StructCtx<'a> {
                     rva: bb_va,
                 });
                 self.emit_phi_copies_into(edge_src, t_bb, out);
-                return if t_bb == lctx.header {
-                    None
-                } else {
-                    Some(t_bb)
-                };
+                return Some(t_bb);
             }
         }
 
-        if Some(t_bb) == stop {
-            let mut then_body = Vec::new();
-            self.emit_phi_copies_into(edge_src, f_bb, &mut then_body);
-            self.structurize_from(f_bb, stop, loop_ctx, &mut then_body);
-            out.push(CStmt::If {
-                cond: cond_expr.negate(),
-                then_body,
-                else_body: Vec::new(),
-                rva: bb_va,
-            });
-            return None;
-        }
-        if Some(f_bb) == stop {
-            let mut then_body = Vec::new();
-            self.emit_phi_copies_into(edge_src, t_bb, &mut then_body);
-            self.structurize_from(t_bb, stop, loop_ctx, &mut then_body);
-            out.push(CStmt::If {
-                cond: cond_expr,
-                then_body,
-                else_body: Vec::new(),
-                rva: bb_va,
-            });
-            return None;
-        }
+        // The arms leave the condition from `edge_src`: for `a && b` that is the block testing `b`,
+        // and the merge of `bb` alone can be that block. Inside a loop, a merge outside the loop
+        // does not follow the `if` in the loop body.
+        let merge = self.ssa.ipdom[edge_src.0 as usize].filter(|&m| self.in_loop_body(m, loop_ctx));
 
-        let merge = self.ssa.ipdom[bb.0 as usize];
-        if merge == Some(t_bb) {
+        // One arm is the block after the `if` (the region's `stop`, or the merge): the `if` holds
+        // the other arm, and the phi copies of the edge into the block after it run only on the
+        // path that skips that arm.
+        let join = [stop, merge]
+            .into_iter()
+            .flatten()
+            .find_map(|b| [t_bb, f_bb].into_iter().find(|&arm| arm == b));
+        if let Some(join_bb) = join {
+            let (cond, arm_bb) = if join_bb == t_bb {
+                (cond_expr.negate(), f_bb)
+            } else {
+                (cond_expr, t_bb)
+            };
             let mut then_body = Vec::new();
-            self.emit_phi_copies_into(edge_src, f_bb, &mut then_body);
-            self.structurize_from(f_bb, merge, loop_ctx, &mut then_body);
+            self.emit_phi_copies_into(edge_src, arm_bb, &mut then_body);
+            self.structurize_from(arm_bb, Some(join_bb), loop_ctx, &mut then_body);
             let then_exits = matches!(
                 then_body.last(),
                 Some(
@@ -2766,46 +2957,22 @@ impl<'a> StructCtx<'a> {
             );
             let mut else_body = Vec::new();
             if !then_exits {
-                self.emit_phi_copies_into(edge_src, t_bb, &mut else_body);
+                self.emit_phi_copies_into(edge_src, join_bb, &mut else_body);
             }
             out.push(CStmt::If {
-                cond: cond_expr.negate(),
+                cond,
                 then_body,
                 else_body,
                 rva: bb_va,
             });
             if then_exits {
-                self.emit_phi_copies_into(edge_src, t_bb, out);
+                self.emit_phi_copies_into(edge_src, join_bb, out);
             }
-            return Some(t_bb);
-        }
-        if merge == Some(f_bb) {
-            let mut then_body = Vec::new();
-            self.emit_phi_copies_into(edge_src, t_bb, &mut then_body);
-            self.structurize_from(t_bb, merge, loop_ctx, &mut then_body);
-            let then_exits = matches!(
-                then_body.last(),
-                Some(
-                    CStmt::Return { .. }
-                        | CStmt::Break { .. }
-                        | CStmt::Continue { .. }
-                        | CStmt::Goto { .. }
-                )
-            );
-            let mut else_body = Vec::new();
-            if !then_exits {
-                self.emit_phi_copies_into(edge_src, f_bb, &mut else_body);
-            }
-            out.push(CStmt::If {
-                cond: cond_expr,
-                then_body,
-                else_body,
-                rva: bb_va,
-            });
-            if then_exits {
-                self.emit_phi_copies_into(edge_src, f_bb, out);
-            }
-            return Some(f_bb);
+            return if Some(join_bb) == stop {
+                None
+            } else {
+                Some(join_bb)
+            };
         }
 
         // P5: Consult SAILR H1/H2/H3 edge virtualization ONLY when an arm is already
@@ -2819,8 +2986,9 @@ impl<'a> StructCtx<'a> {
                 SailrChoice::TrueEdge => (true, t_bb, f_bb),
                 SailrChoice::FalseEdge => (false, f_bb, t_bb),
             };
+            // `cont_bb` follows the `if`, so a copy of `virt_bb` has to end in a jump: no `stop`.
             let dup_opt = if self.emitted_blocks.contains(&virt_bb) {
-                self.try_duplicate_tail(edge_src, virt_bb, stop, loop_ctx)
+                self.try_duplicate_tail(edge_src, virt_bb, None, loop_ctx)
             } else {
                 None
             };
@@ -2992,7 +3160,24 @@ impl<'a> StructCtx<'a> {
             let Some(miss_id) = next_miss else {
                 break;
             };
+            // In a loop body, a block printed here runs before the back edge copies: it reads
+            // the values they copy as themselves, not as the phis.
+            let loops = &self.loops;
+            let inside: Vec<(ValueId, (String, BlockId))> = self
+                .post_phi_alias
+                .iter()
+                .filter(|(_, (_, hdr))| {
+                    loops
+                        .get(hdr)
+                        .is_some_and(|lp| lp.nodes.contains(&BlockId(miss_id)))
+                })
+                .map(|(&v, alias)| (v, alias.clone()))
+                .collect();
+            for (v, _) in &inside {
+                self.post_phi_alias.remove(v);
+            }
             self.structurize_from(BlockId(miss_id), None, None, &mut body_stmts);
+            self.post_phi_alias.extend(inside);
         }
 
         let mut known_var_types: FxHashMap<String, String> = FxHashMap::default();
@@ -3959,6 +4144,20 @@ fn count_recovered_postdom(ssa: &SsaFunc, src: BlockId, drop_dst: BlockId) -> us
         }
     }
     reach_no_edge.iter().filter(|&&r| r).count()
+}
+
+/// Whether a statement list leaves the loop it is the body of with `break`. A `break` in a loop
+/// or `switch` inside the list leaves that statement instead.
+fn stmt_list_breaks(stmts: &[CStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        CStmt::Break { .. } => true,
+        CStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => stmt_list_breaks(then_body) || stmt_list_breaks(else_body),
+        _ => false,
+    })
 }
 
 fn stmt_list_always_exits(stmts: &[CStmt]) -> bool {
