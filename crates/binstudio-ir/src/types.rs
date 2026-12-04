@@ -69,11 +69,11 @@ pub enum BinKind {
     FSub,
     FMul,
     FDiv,
-    /// The high half of the full product of two unsigned values: `umulh`, or the `rdx` of a
-    /// 64-bit `mul`.
+    /// The high half of the full product of two unsigned values: `umulh`, or the `rdx` (`edx`,
+    /// `dx`) of an x86 `mul`.
     UMulHi,
-    /// The high half of the full product of two signed values: `smulh`, or the `rdx` of a
-    /// 64-bit one-operand `imul`.
+    /// The high half of the full product of two signed values: `smulh`, or the `rdx` (`edx`,
+    /// `dx`) of an x86 one-operand `imul`.
     SMulHi,
 }
 
@@ -106,6 +106,17 @@ pub enum CmpPred {
     Sle,
     Sgt,
     Sge,
+    /// The sign flag (x86 `s`, arm64 `mi`) is set, or clear. This and the two pairs below name a
+    /// flag rather than a comparison: only a `FlagCond` reads them, and `simplify` replaces it
+    /// with what the instruction that set the flags makes of that flag (`is_flag_only`).
+    Negative,
+    NonNegative,
+    /// The overflow flag (x86 `o`, arm64 `vs`) is set, or clear.
+    Overflow,
+    NoOverflow,
+    /// The x86 parity flag (`p`) is set, or clear.
+    Parity,
+    NoParity,
 }
 
 impl CmpPred {
@@ -121,7 +132,26 @@ impl CmpPred {
             CmpPred::Sle => CmpPred::Sgt,
             CmpPred::Sgt => CmpPred::Sle,
             CmpPred::Sge => CmpPred::Slt,
+            CmpPred::Negative => CmpPred::NonNegative,
+            CmpPred::NonNegative => CmpPred::Negative,
+            CmpPred::Overflow => CmpPred::NoOverflow,
+            CmpPred::NoOverflow => CmpPred::Overflow,
+            CmpPred::Parity => CmpPred::NoParity,
+            CmpPred::NoParity => CmpPred::Parity,
         }
+    }
+
+    /// Whether this names a flag, not a comparison of two values: a `Cmp` never has one.
+    pub fn is_flag_only(self) -> bool {
+        matches!(
+            self,
+            CmpPred::Negative
+                | CmpPred::NonNegative
+                | CmpPred::Overflow
+                | CmpPred::NoOverflow
+                | CmpPred::Parity
+                | CmpPred::NoParity
+        )
     }
 
     pub fn is_signed(self) -> bool {
@@ -148,6 +178,9 @@ pub enum FlagOpKind {
     BitTest,
     Ccmp,
     FloatCmp,
+    /// x86 `mul` and `imul`: the carry and overflow flags are set when `lhs`, the high half of the
+    /// product, differs from `rhs`, what it would be if the low half held the whole product.
+    MulOverflow,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

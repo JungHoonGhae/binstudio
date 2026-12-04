@@ -779,8 +779,7 @@ impl<'a> StructCtx<'a> {
                 lhs,
                 rhs,
                 width,
-            } => self.cmp_expr(*pred, *lhs, *rhs, *width),
-            SsaOp::FlagCond { pred, .. } => CExpr::Var(format!("flags_{pred:?}")),
+            } if !pred.is_flag_only() => self.cmp_expr(*pred, *lhs, *rhs, *width),
             SsaOp::Select {
                 cond, t_val, f_val, ..
             } => {
@@ -1039,6 +1038,8 @@ impl<'a> StructCtx<'a> {
             CmpPred::Ule | CmpPred::Sle => CBinOp::Le,
             CmpPred::Ugt | CmpPred::Sgt => CBinOp::Gt,
             CmpPred::Uge | CmpPred::Sge => CBinOp::Ge,
+            // `val_expr` names a `Cmp` with one of these as a value with no C form instead.
+            _ => unreachable!("a flag-only predicate has no C operator"),
         };
         let lr = self.ssa.resolve(lhs);
         let rr = self.ssa.resolve(rhs);
@@ -2183,6 +2184,7 @@ impl<'a> StructCtx<'a> {
                 rhs,
                 width,
             } = self.ssa.values[r.0 as usize].op
+                && !pred.is_flag_only()
             {
                 let rl = self.ssa.resolve(lhs);
                 let rr = self.ssa.resolve(rhs);
@@ -2214,6 +2216,7 @@ impl<'a> StructCtx<'a> {
                         CmpPred::Ule => CmpPred::Uge,
                         CmpPred::Ugt => CmpPred::Ult,
                         CmpPred::Uge => CmpPred::Ule,
+                        _ => return None,
                     };
                     return Some((
                         peel_scrutinee_root(self.ssa, rr),
@@ -2392,6 +2395,8 @@ impl<'a> StructCtx<'a> {
                             }
                         }
                     }
+                    // `extract_cmp` returns no flag-only predicate.
+                    _ => return None,
                 }
             } else if b != root_bb
                 && let Terminator::Jump(next) = blk.term
@@ -3318,6 +3323,9 @@ impl<'a> StructCtx<'a> {
                         SsaOp::SetFlags { .. } | SsaOp::Ccmp { .. } => {
                             "a flags value has no C form".to_string()
                         }
+                        SsaOp::FlagCond { .. } | SsaOp::Cmp { .. } => {
+                            "the condition reads flags that are not modeled".to_string()
+                        }
                         _ => "a vector operation has no C form".to_string(),
                     };
                     let warning =
@@ -3350,20 +3358,22 @@ impl<'a> StructCtx<'a> {
 /// The ops `op_expr` has no C expression for. A value computed by one is printed as
 /// `unlifted_<address>` and declared with a warning, as is a splat `splat_scalar` cannot write.
 fn has_no_c_form(op: &SsaOp) -> bool {
-    matches!(
-        op,
-        SsaOp::Intrinsic(_)
-            | SsaOp::SetFlags { .. }
-            | SsaOp::Ccmp { .. }
-            | SsaOp::VecBinOp { .. }
-            | SsaOp::VecReduceAdd { .. }
-            | SsaOp::VecUzp1 { .. }
-            | SsaOp::VecUzp2 { .. }
-            | SsaOp::VecDot { .. }
-            | SsaOp::VecShuffle { .. }
-            | SsaOp::VecInsertLane { .. }
-            | SsaOp::VecExtractLane { .. }
-    )
+    matches!(op, SsaOp::Cmp { pred, .. } if pred.is_flag_only())
+        || matches!(
+            op,
+            SsaOp::Intrinsic(_)
+                | SsaOp::SetFlags { .. }
+                | SsaOp::Ccmp { .. }
+                | SsaOp::FlagCond { .. }
+                | SsaOp::VecBinOp { .. }
+                | SsaOp::VecReduceAdd { .. }
+                | SsaOp::VecUzp1 { .. }
+                | SsaOp::VecUzp2 { .. }
+                | SsaOp::VecDot { .. }
+                | SsaOp::VecShuffle { .. }
+                | SsaOp::VecInsertLane { .. }
+                | SsaOp::VecExtractLane { .. }
+        )
 }
 
 fn unlifted_value_name(addr: u64) -> String {

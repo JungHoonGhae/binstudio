@@ -10,8 +10,8 @@ use rustc_hash::FxHashSet;
 use crate::abi::is_known_noreturn_symbol;
 use crate::low::{LowCond, LowExpr, LowFlagOp, LowFunc, LowInsn, LowInsnKind};
 use crate::types::{
-    BinKind, CallTarget, CmpPred, REG_CALL_TARGET, REG_TMP0, REG_TMP1, REG_VEC_BASE, UnKind, Width,
-    X64_RAX, X64_RBP, X64_RCX, X64_RDI, X64_RDX, X64_RSI, X64_RSP,
+    BinKind, CallTarget, CmpPred, REG_CALL_TARGET, REG_FLAGS, REG_TMP0, REG_TMP1, REG_VEC_BASE,
+    UnKind, Width, X64_RAX, X64_RBP, X64_RCX, X64_RDI, X64_RDX, X64_RSI, X64_RSP,
 };
 
 /// Lifts an x86_64 function byte slice `[start_va, end_va)` into `LowFunc`.
@@ -731,8 +731,13 @@ fn cc_to_pred(cc: ConditionCode) -> CmpPred {
         ConditionCode::le => CmpPred::Sle,
         ConditionCode::g => CmpPred::Sgt,
         ConditionCode::ge => CmpPred::Sge,
-        ConditionCode::s => CmpPred::Slt,
-        ConditionCode::ns => CmpPred::Sge,
+        ConditionCode::s => CmpPred::Negative,
+        ConditionCode::ns => CmpPred::NonNegative,
+        ConditionCode::o => CmpPred::Overflow,
+        ConditionCode::no => CmpPred::NoOverflow,
+        ConditionCode::p => CmpPred::Parity,
+        ConditionCode::np => CmpPred::NoParity,
+        // `ConditionCode::None`: callers only ask for an instruction that has a condition.
         _ => CmpPred::Ne,
     }
 }
@@ -843,57 +848,59 @@ fn lift_x64_widening_mul(
     let a = read_reg_expr(acc);
     let b = read_op(insn, 0, w);
     match hi_reg {
-        // `ax = al * src`: one result.
-        None => write_gpr(Register::AX, widened_product(signed, a, b, w), va, insns),
-        Some(hi_reg) if w == Width::B64 => {
-            let hi_kind = if signed {
-                BinKind::SMulHi
-            } else {
-                BinKind::UMulHi
-            };
+        Some(hi_reg) => {
             let lo = LowExpr::BinOp(BinKind::Mul, Box::new(a.clone()), Box::new(b.clone()), w);
             assign(REG_TMP0, lo, va, insns);
-            assign(
-                REG_TMP1,
-                LowExpr::BinOp(hi_kind, Box::new(a), Box::new(b), w),
-                va,
-                insns,
-            );
+            assign(REG_TMP1, mul_hi(signed, a, b, w), va, insns);
             write_gpr(acc, LowExpr::Reg(REG_TMP0, w), va, insns);
             write_gpr(hi_reg, LowExpr::Reg(REG_TMP1, w), va, insns);
+            let (hi, lo) = (LowExpr::Reg(REG_TMP1, w), LowExpr::Reg(REG_TMP0, w));
+            insns.push(mul_flags(signed, hi, lo, w, va));
         }
-        Some(hi_reg) => {
-            let double = widened(w);
-            assign(REG_TMP0, widened_product(signed, a, b, w), va, insns);
-            let half = |lsb: u32| LowExpr::BitSlice {
-                base: Box::new(LowExpr::Reg(REG_TMP0, double)),
-                lsb: lsb as u8,
+        // `ax = al * src`: one result.
+        None => {
+            let ext = if signed { UnKind::Sext } else { UnKind::Zext };
+            let wide = |v| Box::new(LowExpr::UnaryOp(ext, Box::new(v), Width::B16));
+            let prod = LowExpr::BinOp(BinKind::Mul, wide(a), wide(b), Width::B16);
+            assign(REG_TMP0, prod, va, insns);
+            write_gpr(Register::AX, LowExpr::Reg(REG_TMP0, Width::B16), va, insns);
+            let half = |lsb: u8| LowExpr::BitSlice {
+                base: Box::new(LowExpr::Reg(REG_TMP0, Width::B16)),
+                lsb,
                 width: w,
             };
-            write_gpr(acc, half(0), va, insns);
-            write_gpr(hi_reg, half(w.bits()), va, insns);
+            insns.push(mul_flags(signed, half(8), half(0), w, va));
         }
     }
 }
 
-/// The width that holds the full product of two `w`-bit values, for `w` below 64 bits.
-fn widened(w: Width) -> Width {
-    match w {
-        Width::B8 => Width::B16,
-        Width::B16 => Width::B32,
-        _ => Width::B64,
-    }
+/// The high half of the full product of two `w`-bit values.
+fn mul_hi(signed: bool, a: LowExpr, b: LowExpr, w: Width) -> LowExpr {
+    let kind = if signed {
+        BinKind::SMulHi
+    } else {
+        BinKind::UMulHi
+    };
+    LowExpr::BinOp(kind, Box::new(a), Box::new(b), w)
 }
 
-fn widened_product(signed: bool, a: LowExpr, b: LowExpr, w: Width) -> LowExpr {
-    let ext = if signed { UnKind::Sext } else { UnKind::Zext };
-    let double = widened(w);
-    LowExpr::BinOp(
-        BinKind::Mul,
-        Box::new(LowExpr::UnaryOp(ext, Box::new(a), double)),
-        Box::new(LowExpr::UnaryOp(ext, Box::new(b), double)),
-        double,
-    )
+/// The flags of a multiply whose product has the high half `hi` and the low half `lo`: the carry
+/// and overflow flags are set when the low half does not hold the whole product.
+fn mul_flags(signed: bool, hi: LowExpr, lo: LowExpr, w: Width, va: u64) -> LowInsn {
+    let ext = if signed {
+        let sign = LowExpr::Const(u64::from(w.bits()) - 1, w);
+        LowExpr::BinOp(BinKind::Ashr, Box::new(lo), Box::new(sign), w)
+    } else {
+        LowExpr::Const(0, w)
+    };
+    LowInsn {
+        addr: va,
+        kind: LowInsnKind::SetFlags(LowFlagOp::MulOverflow {
+            lhs: Box::new(hi),
+            rhs: Box::new(ext),
+            width: w,
+        }),
+    }
 }
 
 /// `div`/`idiv`: the quotient goes to `rax` and the remainder to `rdx` (`al` and `ah` for 8 bits).
@@ -1053,6 +1060,32 @@ fn check_noreturn(index: &BinaryIndex, target: u64) -> bool {
 }
 
 fn lift_one_x64(
+    index: &BinaryIndex,
+    func_name: &str,
+    start_va: u64,
+    end_va: u64,
+    insn: &Instruction,
+    frame: &mut FrameTracker,
+    insns: &mut Vec<LowInsn>,
+) {
+    let first = insns.len();
+    lift_x64_insn(index, func_name, start_va, end_va, insn, frame, insns);
+    // An instruction that changes the flags in a way the lifter does not model leaves them
+    // unknown: a condition read after it is then marked, instead of reading the flags of an
+    // earlier instruction.
+    let sets_flags = insns[first..].iter().any(|i| {
+        matches!(
+            i.kind,
+            LowInsnKind::SetFlags(_) | LowInsnKind::Assign { dst: REG_FLAGS, .. }
+        )
+    });
+    if insn.rflags_modified() != 0 && !sets_flags {
+        let text = format!("{:?}", insn.mnemonic());
+        assign(REG_FLAGS, LowExpr::Intrinsic(text), insn.ip(), insns);
+    }
+}
+
+fn lift_x64_insn(
     index: &BinaryIndex,
     func_name: &str,
     start_va: u64,
@@ -1863,27 +1896,18 @@ fn lift_one_x64(
             lift_x64_widening_mul(mn == Mnemonic::Imul, insn, op0_w, va, insns);
         }
         Mnemonic::Imul => {
-            if insn.op_count() == 2 {
-                let lhs = read_op(insn, 0, op0_w);
-                let rhs = read_op(insn, 1, op0_w);
-                write_op(
-                    insn,
-                    0,
-                    LowExpr::BinOp(BinKind::Mul, Box::new(lhs), Box::new(rhs), op0_w),
-                    va,
-                    insns,
-                );
-            } else if insn.op_count() == 3 {
-                let lhs = read_op(insn, 1, op0_w);
-                let rhs = read_op(insn, 2, op0_w);
-                write_op(
-                    insn,
-                    0,
-                    LowExpr::BinOp(BinKind::Mul, Box::new(lhs), Box::new(rhs), op0_w),
-                    va,
-                    insns,
-                );
-            }
+            // `imul r, r/m` and `imul r, r/m, imm`: the low half of the signed product.
+            let (a_idx, b_idx) = if insn.op_count() == 3 { (1, 2) } else { (0, 1) };
+            let a = read_op(insn, a_idx, op0_w);
+            let b = read_op(insn, b_idx, op0_w);
+            let lo = LowExpr::BinOp(
+                BinKind::Mul,
+                Box::new(a.clone()),
+                Box::new(b.clone()),
+                op0_w,
+            );
+            write_op(insn, 0, lo.clone(), va, insns);
+            insns.push(mul_flags(true, mul_hi(true, a, b, op0_w), lo, op0_w, va));
         }
         Mnemonic::Div | Mnemonic::Idiv => {
             lift_x64_div(mn == Mnemonic::Idiv, insn, op0_w, va, insns);
@@ -1967,9 +1991,23 @@ fn lift_one_x64(
         }
         Mnemonic::Bt => {
             let val = read_op(insn, 0, op0_w);
-            let bit = match insn.op1_kind() {
-                OpKind::Immediate8 => insn.immediate8(),
-                _ => 0,
+            // A register bit index counts modulo the operand size: test bit 0 of the value shifted
+            // right by it. With a memory operand it can reach past the operand, which is not
+            // modeled; the flags are then left unknown.
+            let (val, bit) = match insn.op1_kind() {
+                OpKind::Immediate8 => (val, insn.immediate8() % op0_w.bits() as u8),
+                OpKind::Register if insn.op0_kind() == OpKind::Register => {
+                    let idx = LowExpr::BinOp(
+                        BinKind::And,
+                        Box::new(read_op(insn, 1, op0_w)),
+                        Box::new(LowExpr::Const(u64::from(op0_w.bits()) - 1, op0_w)),
+                        op0_w,
+                    );
+                    let shifted =
+                        LowExpr::BinOp(BinKind::Lshr, Box::new(val), Box::new(idx), op0_w);
+                    (shifted, 0)
+                }
+                _ => return,
             };
             insns.push(LowInsn {
                 addr: va,

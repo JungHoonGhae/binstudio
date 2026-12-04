@@ -1560,7 +1560,10 @@ fn emit_assign_with_flags(
             builder.write_var(dst as u32, bb, assigned_val);
             emit_low_flag_op(builder, ssa, bb, addr, fop)
         }
-        LowFlagOp::BitTest { .. } | LowFlagOp::Ccmp { .. } | LowFlagOp::FloatCmp { .. } => {
+        LowFlagOp::BitTest { .. }
+        | LowFlagOp::Ccmp { .. }
+        | LowFlagOp::FloatCmp { .. }
+        | LowFlagOp::MulOverflow { .. } => {
             let fv = emit_low_flag_op(builder, ssa, bb, addr, fop);
             builder.write_var(dst as u32, bb, assigned_val);
             fv
@@ -1854,7 +1857,12 @@ fn emit_low_flag_op(
                 },
             )
         }
-        LowFlagOp::FloatCmp { lhs, rhs, width } => {
+        LowFlagOp::FloatCmp { lhs, rhs, width } | LowFlagOp::MulOverflow { lhs, rhs, width } => {
+            let kind = if matches!(fop, LowFlagOp::FloatCmp { .. }) {
+                FlagOpKind::FloatCmp
+            } else {
+                FlagOpKind::MulOverflow
+            };
             let lv = emit_low_expr(builder, ssa, bb, addr, lhs);
             let rv = emit_low_expr(builder, ssa, bb, addr, rhs);
             ssa.new_value(
@@ -1862,7 +1870,7 @@ fn emit_low_flag_op(
                 addr,
                 *width,
                 SsaOp::SetFlags {
-                    kind: FlagOpKind::FloatCmp,
+                    kind,
                     lhs: lv,
                     rhs: rv,
                     width: *width,

@@ -520,7 +520,8 @@ pub fn summarize_callee(
                         | crate::low::LowFlagOp::Add { lhs, rhs, .. }
                         | crate::low::LowFlagOp::And { lhs, rhs, .. }
                         | crate::low::LowFlagOp::Ccmp { lhs, rhs, .. }
-                        | crate::low::LowFlagOp::FloatCmp { lhs, rhs, .. } => {
+                        | crate::low::LowFlagOp::FloatCmp { lhs, rhs, .. }
+                        | crate::low::LowFlagOp::MulOverflow { lhs, rhs, .. } => {
                             collect_expr_reads(
                                 lhs,
                                 written_bits,
@@ -1130,7 +1131,8 @@ fn insn_reads_reg(kind: &LowInsnKind, reg: u16) -> bool {
             | crate::low::LowFlagOp::Add { lhs, rhs, .. }
             | crate::low::LowFlagOp::And { lhs, rhs, .. }
             | crate::low::LowFlagOp::Ccmp { lhs, rhs, .. }
-            | crate::low::LowFlagOp::FloatCmp { lhs, rhs, .. } => {
+            | crate::low::LowFlagOp::FloatCmp { lhs, rhs, .. }
+            | crate::low::LowFlagOp::MulOverflow { lhs, rhs, .. } => {
                 expr_reads_reg(lhs, reg) || expr_reads_reg(rhs, reg)
             }
             crate::low::LowFlagOp::Result { val, .. }
