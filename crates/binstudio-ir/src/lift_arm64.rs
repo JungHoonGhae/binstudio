@@ -550,6 +550,13 @@ fn check_noreturn(index: &BinaryIndex, target: u64) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether an access reads its address from the base register itself: after a pre-indexed
+/// writeback has added the offset to the base (`ldr x1, [x0, #16]!` reads `x0 + 16`, which is the
+/// new `x0`), or before a post-indexed one (`ldr x1, [x0], #16` reads the old `x0`).
+fn accesses_base_reg(m: &exarmo_aarch64::Mem, wb: Option<(u16, i64)>) -> bool {
+    m.writeback == Writeback::Post || (m.writeback == Writeback::Pre && wb.is_some())
+}
+
 fn emit_mem_writeback(
     va: u64,
     base_id: u16,
@@ -1003,7 +1010,7 @@ fn lift_one_arm64(
                 {
                     emit_mem_writeback(va, base_id, off, frame, insns);
                 }
-                let base1 = if m.writeback == Writeback::Post {
+                let base1 = if accesses_base_reg(m, wb) {
                     LowExpr::Reg(
                         reg_to_id_width(m.base).map(|x| x.0).unwrap_or(ARM64_SP),
                         Width::B64,
@@ -2238,7 +2245,7 @@ fn lift_one_arm64(
                     {
                         emit_mem_writeback(va, base_id, off, frame, insns);
                     }
-                    let access_addr = if m.writeback == Writeback::Post {
+                    let access_addr = if accesses_base_reg(m, wb) {
                         LowExpr::Reg(
                             reg_to_id_width(m.base).map(|x| x.0).unwrap_or(ARM64_SP),
                             Width::B64,
@@ -2293,7 +2300,7 @@ fn lift_one_arm64(
                 {
                     emit_mem_writeback(va, base_id, off, frame, insns);
                 }
-                let base1 = if m.writeback == Writeback::Post {
+                let base1 = if accesses_base_reg(m, wb) {
                     LowExpr::Reg(
                         reg_to_id_width(m.base).map(|x| x.0).unwrap_or(ARM64_SP),
                         Width::B64,
@@ -2347,7 +2354,7 @@ fn lift_one_arm64(
                 {
                     emit_mem_writeback(va, base_id, off, frame, insns);
                 }
-                let access_addr = if m.writeback == Writeback::Post {
+                let access_addr = if accesses_base_reg(m, wb) {
                     LowExpr::Reg(
                         reg_to_id_width(m.base).map(|x| x.0).unwrap_or(ARM64_SP),
                         Width::B64,
@@ -2381,7 +2388,7 @@ fn lift_one_arm64(
                 {
                     emit_mem_writeback(va, base_id, off, frame, insns);
                 }
-                let base1 = if m.writeback == Writeback::Post {
+                let base1 = if accesses_base_reg(m, wb) {
                     LowExpr::Reg(
                         reg_to_id_width(m.base).map(|x| x.0).unwrap_or(ARM64_SP),
                         Width::B64,
