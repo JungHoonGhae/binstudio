@@ -9,7 +9,7 @@ The functions were fixed in a commit before any of the three tools ran on them, 
 - **BinStudio's output is less accurate than Ghidra's and Kuna's on this set.** None of the eleven BinStudio outputs is fully right. Five of them change what the code does without any warning: a dropped tail call, a loop that loses an exit, a value folded to a constant, a function cut short by a Windows unwind-table bug, and a switch on the wrong expression. In Ghidra's and Kuna's outputs the errors we found are in argument lists and types; where they could not decompile part of a function, they said so in a warning.
 - **Kuna was the most accurate of the three on this set:** 8 of 11 right, against 3 for Ghidra and none for BinStudio.
 - **BinStudio was ahead on one function.** On the Rust `Display` implementation it is the only tool that decompiled all nine `match` arms; Ghidra and Kuna left the jump table unresolved. It also keeps some call arguments that Ghidra drops (string arguments in ninja's `Builder::Build`, floating-point arguments in ninja's status printer).
-- **Speed:** on the same workload (start cold, then decompile the listed functions of one binary), BinStudio took 26 to 84 ms per binary, Kuna 140 ms to 1.1 s, and Ghidra 13.6 to 99.9 s with its default auto-analysis (3.4 to 10.7 s with `-noanalysis`). Peak memory was 12 to 27 MiB for BinStudio, 97 to 203 MiB for Kuna, and 1.0 to 3.4 GiB for Ghidra. Most of Ghidra's time is the whole-program auto-analysis, which BinStudio does not do, so these ratios say more about how much each tool does before it decompiles than about decompiler speed. The machine was not idle, so treat the numbers as indicative; see [Speed and memory](#speed-and-memory).
+- **Speed:** on the same workload (start cold, then decompile the listed functions of one binary), BinStudio took 31 to 84 ms per binary, Kuna 117 ms to 1.1 s, and Ghidra 13.6 to 106.9 s with its default auto-analysis (3.2 to 10.7 s with `-noanalysis`). Peak memory was 12 to 27 MiB for BinStudio, 97 to 203 MiB for Kuna, and 1.0 to 3.3 GiB for Ghidra. Most of Ghidra's time is the whole-program auto-analysis, which BinStudio does not do, so these ratios say more about how much each tool does before it decompiles than about decompiler speed. The machine was not idle, so treat the numbers as indicative; see [Speed and memory](#speed-and-memory).
 
 ## Results at a glance
 
@@ -58,7 +58,7 @@ Measured on Apple M4 Max (16 logical CPUs, 64 GiB RAM, macOS 26.5.2) on 2026-12-
 | jq (3) | 67 ms, 20 MiB | 47.4 s, 2,072 MiB | 10.7 s, 1,969 MiB | 227 ms, 103 MiB |
 | ninja (3) | 84 ms, 16 MiB | 13.6 s, 1,020 MiB | 3.5 s, 564 MiB | 637 ms, 111 MiB |
 | ninja.exe (1) | 31 ms, 12 MiB | 19.9 s, 1,819 MiB | 5.4 s, 1,305 MiB | 323 ms, 97 MiB |
-| ripgrep (1) | 26 ms, 27 MiB | 99.9 s, 3,482 MiB † | 5.9 s, 662 MiB † | 140 ms, 106 MiB † |
+| ripgrep (1) | 64 ms, 27 MiB | 106.9 s, 3,380 MiB | 3.2 s, 677 MiB | 117 ms, 105 MiB |
 
 Where the time goes, medians of the same runs (Kuna does not report a split):
 
@@ -68,11 +68,11 @@ Where the time goes, medians of the same runs (Kuna does not report a split):
 | jq | 7.1 ms | 44 ms | 139 ms | 6.8 s |
 | ninja | 3.0 ms | 59 ms | 273 ms | 372 ms |
 | ninja.exe | 6.0 ms | 14 ms | 44 ms | 77 ms |
-| ripgrep | 12 ms | 0.6 ms | 14 ms | 66 ms |
+| ripgrep | 25 ms | 0.6 ms | 13 ms | 29 ms |
 
-**The machine was not idle.** Other work running on this machine, not part of this comparison, kept the 1-minute load average between 4.3 and 8.0 on 16 logical CPUs during the runs not marked † (recorded before and after every run in `results.json`). For the same tool and binary, the slowest of the three timed runs was up to 6% slower than the fastest for Ghidra and Kuna, and up to 27% for BinStudio, whose runs take less than 0.1 s, so a few milliseconds are a large share of them.
+**The machine was not idle.** Other work running on this machine, not part of this comparison, kept the 1-minute load average between 4.3 and 8.2 on 16 logical CPUs during the runs (recorded before and after every run in `results.json`). For the same tool and binary, the slowest of the three timed runs was up to 18% slower than the fastest for Ghidra and Kuna, and up to 71% for BinStudio, whose runs take less than 0.1 s, so that scheduling noise from the other work is a large share of each run.
 
-**† Runs under heavy load.** 7 of the 60 timed runs ran while the load average was above 16, the number of logical CPUs. During the last timed Ghidra run on ripgrep, 16 CPU-bound processes that this comparison did not start began to run alongside it (at a lower priority, nice 5) and kept running: the load average went from 6.7 to 88.7 during that run, which took 166.6 s against 98.9 s and 99.9 s for the other two (the median shown is one of those two). The `-noanalysis` and Kuna runs on ripgrep all ran with the load average between 88.2 and 98.9, so those two cells may be slower than they would be on a quieter machine.
+**The ripgrep row was measured twice.** From about 07:25 to 07:38 UTC, a load generator started by other work on this machine held all 16 cores. It overlapped the last ripgrep Ghidra run of the first pass and all of the ripgrep `-noanalysis` and Kuna runs, which ran with the load average between 88 and 99. That whole row was discarded and measured again from about 07:46 UTC, after the load generator had stopped; the first pass is in the history of `results.json` (commit `8bc958f`). The other four binaries were measured between about 07:10 and 07:20 UTC, before the load generator started.
 
 What each column does, which is not the same amount of work:
 
@@ -83,7 +83,7 @@ What each column does, which is not the same amount of work:
 
 ## How the functions were chosen
 
-The selection was committed in [`benchmarks/comparison/cases.json`](../benchmarks/comparison/cases.json) (commit `2bf62c4`) before BinStudio, Ghidra, or Kuna was run on any of these addresses. No function was added, dropped, or swapped after the outputs were seen. The rule, as committed:
+The selection was committed in [`benchmarks/comparison/cases.json`](../benchmarks/comparison/cases.json) (commit `5f25275`) before BinStudio, Ghidra, or Kuna was run on any of these addresses. No function was added, dropped, or swapped after the outputs were seen. The only record of this order is the commit history: the branch was first pushed after the runs, so there is no public timestamp from before them. The rule, as committed:
 
 > Binaries: public, optimized, symbol-stripped release builds, one per container, compiler, and language combination that BinStudio v0.1 claims: Mach-O arm64e (Apple clang, C), ELF x86_64 (GCC, C, static), ELF x86_64 (GCC, C++), PE x86_64 (MSVC, C++), ELF x86_64 (rustc, Rust).
 >
@@ -97,7 +97,7 @@ The selection was committed in [`benchmarks/comparison/cases.json`](../benchmark
 
 `locate.py` in the rule is now the `locate` step of `compare.py`; nothing else in the rule changed.
 
-One label was wrong in that commit and was corrected afterwards in its own commit (`90d0ee6`): the function at `0x41b790` in ninja is `StatusPrinter::PrintStatus` with `StatusPrinter::FormatProgressStatus` inlined into it, not `FormatProgressStatus` itself. Only the label and the source line changed; the address, size, and features are the ones that were committed first.
+One label was wrong in that commit and was corrected afterwards in its own commit (`8f59e5e`): the function at `0x41b790` in ninja is `StatusPrinter::PrintStatus` with `StatusPrinter::FormatProgressStatus` inlined into it, not `FormatProgressStatus` itself. Only the label and the source line changed; the address, size, and features are the ones that were committed first.
 
 The `locate` step of `compare.py` checks every address without trusting any of the compared tools: it finds the anchor string in the file, finds the instructions that reference it with `objdump -d`, and checks that they fall in an unwind-table entry (`.eh_frame`, `.pdata`, or `LC_FUNCTION_STARTS`) that starts at the listed address and has the listed size.
 
@@ -133,7 +133,7 @@ The macOS `sqlite3` is the arm64e slice of `/usr/bin/sqlite3` from macOS 26.5.2 
 
 | Tool | Version | License |
 | :--- | :--- | :--- |
-| BinStudio | `binstudio 0.1.0` (this repository, release build) | MIT OR Apache-2.0 |
+| BinStudio | `binstudio 0.1.0`, release build of the `v0.1.0` tag (commit `12ffa8d`) | MIT OR Apache-2.0 |
 | Ghidra | 12.2 (Homebrew), OpenJDK 25.0.5.0.3, default 2 GB heap | Apache-2.0 |
 | Kuna | 1.1014 (release archive `kuna-v1.1014-macos-arm64.tar.gz`, SHA-256 pinned in `compare.py`) | Apache-2.0 |
 
@@ -1470,7 +1470,7 @@ These are reported, not fixed, in this change. Each one is visible in the output
 
 ## How to regenerate
 
-Requirements: a release build of `binstudio`, Ghidra 12.2 with Java 25 (paths can be set with `GHIDRA_HEADLESS` and `JAVA_HOME_25`), and LLVM `objdump` and `dwarfdump` for `locate`.
+Requirements: a release build of `binstudio` (check out the `v0.1.0` tag to rebuild the exact version used here; a later build may print different output), Ghidra 12.2 with Java 25 (paths can be set with `GHIDRA_HEADLESS` and `JAVA_HOME_25`), and LLVM `objdump` and `dwarfdump` for `locate`.
 
 ```sh
 cargo build --release -p binstudio-cli --locked
