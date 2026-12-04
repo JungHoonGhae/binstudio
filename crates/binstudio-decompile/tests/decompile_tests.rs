@@ -183,6 +183,7 @@ fn check_clang_syntax(dir: &std::path::Path, tag: &str, c_code: &str, fn_name: &
          void free(void *p);\n\
          void abort(void);\n\
          void __stack_chk_fail(void);\n\
+         void __unresolved_jump();\n\
          {decls}\n\
          {c_code}\n"
     );
@@ -747,5 +748,91 @@ fn test_decompile_indirect_calls_keep_their_target() {
             );
             check_clang_syntax(dir.path(), tag, &dec.c_code, name);
         }
+    }
+}
+
+const INDIRECT_JUMP_C: &str = r#"
+struct jq { long pad[4]; void (*err_cb)(void *, long); void *err_cb_data; };
+
+__attribute__((noinline)) void report(struct jq *jq, long v) { jq->err_cb(jq->err_cb_data, v + 1); }
+__attribute__((noinline)) long tail_param(long (*f)(long), long x) { return f(x * 3); }
+__attribute__((noinline)) long cgoto(long i) {
+    goto *(&&a + ((i & 1) * (&&b - &&a)));
+a:  return i * 7;
+b:  return i * 11;
+}
+
+int main(int argc, char **argv) {
+    (void)argv;
+    report((struct jq *)0, argc);
+    return (int)(tail_param((long (*)(long))0, argc) + cgoto(argc));
+}
+"#;
+
+/// A tail call through a function pointer prints as a call (it used to print as `abort()`), and an
+/// indirect jump that is not a tail call and cannot be resolved prints as `__unresolved_jump` with
+/// its target and a warning, in the C and in `warnings`.
+#[test]
+fn test_decompile_indirect_jumps_tail_call_or_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("indirect_jump.c");
+    std::fs::write(&src, INDIRECT_JUMP_C).unwrap();
+    let print_c = std::env::var("BINSTUDIO_PRINT_DEC").is_ok();
+
+    let mut configs: Vec<(&str, String, Vec<&str>)> =
+        vec![("native_o2", "clang".to_string(), vec!["-O2"])];
+    if let Some(cc) = find_x86_64_compiler() {
+        configs.push(("x64_o2_pic", cc, vec!["-O2", "-fPIC"]));
+    }
+
+    for (tag, cc, flags) in configs {
+        let bin = dir.path().join(format!("ijump_{tag}"));
+        let st = Command::new(&cc)
+            .args(&flags)
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .status()
+            .expect("compile indirect jump fixture");
+        assert!(st.success(), "{cc} {tag} failed");
+        let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+
+        for (name, call) in [
+            ("report", "field_32"),
+            ("tail_param", "((int64_t (*)())arg0)("),
+        ] {
+            let dec = decompile_function(&idx, find_func(&idx, name)).unwrap();
+            if print_c {
+                eprintln!("=== {tag} {name} ===\n{}\n", dec.c_code);
+            }
+            assert!(
+                dec.c_code.contains("((int64_t (*)())") && dec.c_code.contains(call),
+                "{tag} {name}: the tail call through {call:?} should print as a call:\n{}",
+                dec.c_code
+            );
+            assert!(
+                !dec.c_code.contains("abort()") && !dec.c_code.contains("__unresolved_jump"),
+                "{tag} {name}: a tail call is not a trap or an unresolved jump:\n{}",
+                dec.c_code
+            );
+            assert!(dec.warnings.is_empty(), "{tag} {name}: {:?}", dec.warnings);
+            check_clang_syntax(dir.path(), tag, &dec.c_code, name);
+        }
+
+        let dec = decompile_function(&idx, find_func(&idx, "cgoto")).unwrap();
+        if print_c {
+            eprintln!("=== {tag} cgoto ===\n{}\n", dec.c_code);
+        }
+        assert!(
+            dec.c_code.contains("__unresolved_jump(")
+                && dec
+                    .c_code
+                    .contains("/* WARNING: unresolved indirect jump at 0x")
+                && !dec.c_code.contains("abort()"),
+            "{tag} cgoto: the computed goto should be marked, not dropped:\n{}",
+            dec.c_code
+        );
+        assert_eq!(dec.warnings.len(), 1, "{tag} cgoto: {:?}", dec.warnings);
+        check_clang_syntax(dir.path(), tag, &dec.c_code, "cgoto");
     }
 }

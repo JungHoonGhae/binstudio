@@ -481,6 +481,25 @@ impl<'a> StructCtx<'a> {
         }
     }
 
+    /// An unresolved indirect jump, printed as a warning comment and a call to the
+    /// `__unresolved_jump` marker with the jump target, so the reader sees where the decompiled
+    /// code stops and what the jump goes through.
+    fn unresolved_jump_stmts(&self, target: ValueId, addr: u64) -> [CStmt; 2] {
+        [
+            CStmt::Comment {
+                text: format!("/* WARNING: {} */", unresolved_jump_warning(addr)),
+                rva: Some(addr),
+            },
+            CStmt::Expr {
+                expr: CExpr::Call {
+                    func: UNRESOLVED_JUMP_MARKER.to_string(),
+                    args: vec![self.val_expr(target)],
+                },
+                rva: Some(addr),
+            },
+        ]
+    }
+
     fn val_expr(&self, vid: ValueId) -> CExpr {
         let r = self.ssa.resolve(vid);
         if let Some(alias) = self.post_phi_alias.get(&r) {
@@ -1386,6 +1405,9 @@ impl<'a> StructCtx<'a> {
                     rva: bb_va,
                 });
             }
+            Terminator::IndirectJump { target, addr } => {
+                dup_stmts.extend(self.unresolved_jump_stmts(target, addr));
+            }
             Terminator::Jump(next) if Some(next) == stop => {
                 // Falls directly out to `stop`; include any phi copies to `stop`.
                 self.emit_phi_copies_into(target_bb, next, &mut dup_stmts);
@@ -1501,6 +1523,10 @@ impl<'a> StructCtx<'a> {
                         },
                         rva: bb_va,
                     });
+                    cur = None;
+                }
+                Terminator::IndirectJump { target, addr } => {
+                    out.extend(self.unresolved_jump_stmts(target, addr));
                     cur = None;
                 }
                 Terminator::Jump(next) => {
@@ -1937,6 +1963,10 @@ impl<'a> StructCtx<'a> {
                         },
                         rva: bb_va,
                     });
+                    cur = None;
+                }
+                Terminator::IndirectJump { target, addr } => {
+                    body.extend(self.unresolved_jump_stmts(target, addr));
                     cur = None;
                 }
             }
@@ -3142,9 +3172,32 @@ impl<'a> StructCtx<'a> {
             lines: out_lines,
             line_to_rva,
             c_code,
-            warnings: Vec::new(),
+            warnings: decompile_warnings(self.ssa),
         }
     }
+}
+
+/// The function the decompiler calls, in its C output, where an indirect jump was not resolved.
+pub const UNRESOLVED_JUMP_MARKER: &str = "__unresolved_jump";
+
+fn unresolved_jump_warning(addr: u64) -> String {
+    format!("unresolved indirect jump at {addr:#x}; the code it reaches is not shown")
+}
+
+/// One entry per place where the C output is known to be incomplete, in address order. Each one
+/// also has a `/* WARNING: ... */` comment at its site in the C.
+fn decompile_warnings(ssa: &SsaFunc) -> Vec<String> {
+    let mut sites: Vec<u64> = ssa
+        .rpo
+        .iter()
+        .filter_map(|b| match ssa.blocks[b.0 as usize].term {
+            Terminator::IndirectJump { addr, .. } => Some(addr),
+            _ => None,
+        })
+        .collect();
+    sites.sort_unstable();
+    sites.dedup();
+    sites.into_iter().map(unresolved_jump_warning).collect()
 }
 
 fn format_c_float_bits(bits: u64, is_f32: bool) -> String {
@@ -3697,7 +3750,11 @@ fn stmt_list_always_exits(stmts: &[CStmt]) -> bool {
         CStmt::Expr {
             expr: CExpr::Call { func, .. },
             ..
-        } => func == "abort" || binstudio_ir::abi::is_known_noreturn_symbol(func),
+        } => {
+            func == "abort"
+                || func == UNRESOLVED_JUMP_MARKER
+                || binstudio_ir::abi::is_known_noreturn_symbol(func)
+        }
         CStmt::If {
             then_body,
             else_body,

@@ -756,7 +756,8 @@ fn build_c_preamble(current_name: &str, sibling_sigs: &[(String, String)], c_cod
          int strcmp(const char *, const char *);\n\
          void *memcpy(void *, const void *, size_t);\n\
          void *memset(void *, int, size_t);\n\
-         void __stack_chk_fail(void);\n",
+         void __stack_chk_fail(void);\n\
+         void __unresolved_jump();\n",
     );
     let mut declared = FxHashSet::default();
     for std_name in [
@@ -773,6 +774,7 @@ fn build_c_preamble(current_name: &str, sibling_sigs: &[(String, String)], c_cod
         "memcpy",
         "memset",
         "__stack_chk_fail",
+        "__unresolved_jump",
     ] {
         declared.insert(std_name.to_string());
     }
