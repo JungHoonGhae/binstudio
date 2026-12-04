@@ -1,6 +1,15 @@
 //! Headless CLI (`binstudio`) with 1:1 parity against all 14 MCP tools,
 //! parallel binary indexing, `.bst` WAL overlay commands, C export, and MCP/bridge modes.
 
+/// `println!` that returns [`CliError::Stdout`] instead of panicking when stdout cannot be
+/// written, as happens once a reader such as `head` has closed the pipe.
+macro_rules! outln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        writeln!(std::io::stdout(), $($arg)*).map_err($crate::CliError::Stdout)
+    }};
+}
+
 mod mcp_cmd;
 mod overlay_cmd;
 mod skill_cmd;
@@ -41,6 +50,8 @@ pub(crate) enum CliError {
     Runtime(String),
     #[error("target `{0}` could not be resolved to an address or function")]
     TargetNotFound(String),
+    #[error("failed to write to stdout: {0}")]
+    Stdout(std::io::Error),
 }
 
 #[derive(Parser, Debug)]
@@ -301,6 +312,10 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
+        // The reader closed the pipe early (`binstudio ... | head`) and wants no more output.
+        Err(CliError::Stdout(err)) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+            ExitCode::SUCCESS
+        }
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::from(1)
@@ -562,7 +577,7 @@ pub(crate) fn open_db(
 }
 
 pub(crate) fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {
-    println!("{}", serde_json::to_string_pretty(value)?);
+    outln!("{}", serde_json::to_string_pretty(value)?)?;
     Ok(())
 }
 
@@ -636,39 +651,44 @@ fn cmd_info(
         });
     }
 
-    println!("Binary:      {}", binary.display());
-    println!(
+    outln!("Binary:      {}", binary.display())?;
+    outln!(
         "Target:      {} (arm64e={})",
         idx.arch_label(),
         idx.is_arm64e
-    );
-    println!("SHA-256:     {}", idx.sha256_hex());
-    println!("Image base:  {:#x}", idx.image_base);
-    println!("Entry VA:    {:#x}", idx.entry_va);
+    )?;
+    outln!("SHA-256:     {}", idx.sha256_hex())?;
+    outln!("Image base:  {:#x}", idx.image_base)?;
+    outln!("Entry VA:    {:#x}", idx.entry_va)?;
     if let Some(ref wal_file) = project_wal {
-        println!("Project WAL: {wal_file} (overlay rev {overlay_rev})");
+        outln!("Project WAL: {wal_file} (overlay rev {overlay_rev})")?;
     }
-    println!(
+    outln!(
         "Counts:      {} functions, {} strings, {} xrefs ({} calls)",
         idx.stats.function_count,
         idx.stats.string_count,
         idx.stats.xref_count,
         idx.stats.call_xref_count
-    );
-    println!(
+    )?;
+    outln!(
         "Timings:     total {:.2} ms (s0={:.2}, s1={:.2}, s2={:.2}, s3={:.2})",
         idx.timings.total_ms,
         idx.timings.stage0_ms,
         idx.timings.stage1_ms,
         idx.timings.stage2_ms,
         idx.timings.stage3_ms
-    );
-    println!("Sections ({}):", idx.sections.len());
+    )?;
+    outln!("Sections ({}):", idx.sections.len())?;
     for sec in &idx.sections {
-        println!(
+        outln!(
             "  {:<18} va={:#012x} size={:#10x} exec={} ro={} cstr={}",
-            sec.name, sec.va, sec.file_size, sec.executable, sec.is_rodata, sec.is_cstring
-        );
+            sec.name,
+            sec.va,
+            sec.file_size,
+            sec.executable,
+            sec.is_rodata,
+            sec.is_cstring
+        )?;
     }
     Ok(())
 }
@@ -701,7 +721,7 @@ fn cmd_index(
         });
     }
 
-    println!(
+    outln!(
         "Indexed {} ({}) in {:.2} ms [s0={:.2} s1={:.2} s2={:.2} s3={:.2}]: {} funcs, {} strings, {} xrefs, {} insns",
         binary.display(),
         idx.arch_label(),
@@ -714,7 +734,7 @@ fn cmd_index(
         idx.stats.string_count,
         idx.stats.xref_count,
         idx.stats.inst_count,
-    );
+    )?;
     Ok(())
 }
 
@@ -836,15 +856,22 @@ fn cmd_funcs(
         });
     }
 
-    println!(
+    outln!(
         "Functions ({}..{} of {} matching):",
-        start, end, total_count
-    );
+        start,
+        end,
+        total_count
+    )?;
     for row in page {
-        println!(
+        outln!(
             "  #{:<5} {:<14} size={:<6} in={:<3} out={:<3} {}",
-            row.func_id, row.rva, row.size, row.callers, row.callees, row.name
-        );
+            row.func_id,
+            row.rva,
+            row.size,
+            row.callers,
+            row.callees,
+            row.name
+        )?;
     }
     Ok(())
 }
@@ -951,12 +978,16 @@ fn cmd_strings(
         });
     }
 
-    println!("Strings ({}..{} of {} matching):", start, end, total_count);
+    outln!("Strings ({}..{} of {} matching):", start, end, total_count)?;
     for row in page {
-        println!(
+        outln!(
             "  {:<14} [{} {} xrefs={}] {:?}",
-            row.rva, row.section, row.len, row.xref_count, row.value_preview
-        );
+            row.rva,
+            row.section,
+            row.len,
+            row.xref_count,
+            row.value_preview
+        )?;
     }
     Ok(())
 }
@@ -1093,23 +1124,23 @@ fn cmd_xrefs(
         });
     }
 
-    println!(
+    outln!(
         "Xrefs for {} (va={:#x}, func_id={:?}): {} incoming, {} outgoing",
         target,
         target_va,
         func_id,
         incoming.len(),
         outgoing.len()
-    );
+    )?;
     for x in page_items {
-        println!(
+        outln!(
             "  {:<4} {} -> {} ({:?}) {}",
             x.direction.to_ascii_uppercase(),
             x.from_va,
             x.to_va,
             x.kind,
             x.func_name.as_deref().unwrap_or("")
-        );
+        )?;
     }
     Ok(())
 }
@@ -1234,21 +1265,25 @@ fn cmd_disasm(
         });
     }
 
-    println!(
+    outln!(
         "Disassembly at {target_va:#x} ({} of {} instructions):",
         rows.len(),
         total_count
-    );
+    )?;
     for row in rows {
         let cmt = row
             .comment
             .as_deref()
             .map(|c| format!(" ; {c}"))
             .unwrap_or_default();
-        println!(
+        outln!(
             "  {:<12} {:<16} {:<8} {}{}",
-            row.rva, row.bytes, row.mnemonic, row.operands, cmt
-        );
+            row.rva,
+            row.bytes,
+            row.mnemonic,
+            row.operands,
+            cmt
+        )?;
     }
     Ok(())
 }
@@ -1345,7 +1380,7 @@ fn cmd_decompile(
         });
     }
 
-    println!("{page_code}");
+    outln!("{page_code}")?;
     Ok(())
 }
 
@@ -1460,13 +1495,13 @@ fn cmd_decompile_batch(
         });
     }
 
-    println!(
+    outln!(
         "Decompiled {} functions in {:.2} ms (load={:.2} ms, decompile={:.2} ms)",
         items.len(),
         total_ms,
         load_ms,
         decompile_ms
-    );
+    )?;
     Ok(())
 }
 
@@ -1502,24 +1537,24 @@ fn cmd_callgraph(
         return print_json(&res);
     }
 
-    println!(
+    outln!(
         "Callgraph root={} (depth={}, direction={}, {} nodes, {} edges):",
         res.root.name,
         res.depth,
         res.direction,
         res.nodes.len(),
         res.edges.len()
-    );
+    )?;
     for n in &res.nodes {
-        println!(
+        outln!(
             "  [d={}] {} ({})",
             n.depth,
             n.name,
             n.rva.as_deref().unwrap_or("external")
-        );
+        )?;
     }
     for e in &res.edges {
-        println!("  {} -> {}", e.from, e.to);
+        outln!("  {} -> {}", e.from, e.to)?;
     }
     Ok(())
 }
@@ -1553,12 +1588,15 @@ fn cmd_export_c(
         return print_json(&res);
     }
 
-    println!(
+    outln!(
         "Exported {} functions ({} failed) to {} (rev {})",
-        res.exported_count, res.failed_count, res.out_dir, res.revision
-    );
-    println!("  header:   {}", res.header_file);
-    println!("  manifest: {}", res.manifest_file);
+        res.exported_count,
+        res.failed_count,
+        res.out_dir,
+        res.revision
+    )?;
+    outln!("  header:   {}", res.header_file)?;
+    outln!("  manifest: {}", res.manifest_file)?;
     Ok(())
 }
 
@@ -1630,7 +1668,7 @@ fn cmd_bench_load(
         });
     }
 
-    println!(
+    outln!(
         "Benchmarked {} ({} runs, parse_only={}, {} funcs, {} strings): min={:.2} ms median={:.2} ms mean={:.2} ms max={:.2} ms",
         binary.display(),
         iterations,
@@ -1641,6 +1679,6 @@ fn cmd_bench_load(
         median_ms,
         mean_ms,
         max_ms
-    );
+    )?;
     Ok(())
 }

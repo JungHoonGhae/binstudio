@@ -3,6 +3,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use binstudio_db::BinDb;
 use binstudio_loader::{BinaryIndex, LoadOptions};
@@ -103,6 +104,41 @@ fn run_binstudio_json(args: &[&str]) -> Value {
             String::from_utf8_lossy(&out.stdout)
         )
     })
+}
+
+/// Runs `binstudio` with a stdout pipe whose read end is already closed, as `binstudio ... | head`
+/// leaves it once `head` has exited. Returns `None` when the run exits 0 with nothing on stderr,
+/// and otherwise a description of what happened. A run still going after 60 s is killed.
+fn closed_stdout_failure(args: &[&str]) -> Option<String> {
+    let (reader, writer) = std::io::pipe().expect("create stdout pipe");
+    drop(reader);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_binstudio"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("failed to spawn binstudio {args:?}: {e}"));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while child.try_wait().expect("poll binstudio").is_none() {
+        if Instant::now() >= deadline {
+            child.kill().expect("kill binstudio");
+            child.wait().expect("reap binstudio");
+            return Some(format!(
+                "binstudio {args:?} was still running 60 s after its stdout closed"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().expect("collect binstudio stderr");
+    if out.status.success() && out.stderr.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "binstudio {args:?} exited with {}; stderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    ))
 }
 
 #[test]
@@ -678,6 +714,19 @@ fn test_cli_live_session_attach_and_mcp_bridge() {
             assert_eq!(mutated["is_error"], false);
             assert_eq!(mutated["result"]["revision"], 1);
 
+            // `binstudio attach ... | head` must end quietly once `head` has exited.
+            let attach = ["attach", "--pid", &pid_str, "--sessions-dir", &sess_str];
+            for extra in [
+                &[][..],
+                &["--list-tools"],
+                &["--tool", "get_overlay_status"],
+            ] {
+                for json_flag in [&[][..], &["--json"]] {
+                    let args = [&attach[..], extra, json_flag].concat();
+                    assert_eq!(closed_stdout_failure(&args), None);
+                }
+            }
+
             // Spawn `binstudio mcp-bridge --latest` and relay JSON-RPC requests.
             let exe = env!("CARGO_BIN_EXE_binstudio");
             let mut bridge = Command::new(exe)
@@ -896,4 +945,114 @@ fn test_cli_inspect_alias_works() {
     let bin_str = bin_path.to_str().expect("utf8 path");
     let inspected = run_binstudio_json(&["inspect", bin_str, "--json"]);
     assert!(inspected["func_count"].as_u64().unwrap() >= 3);
+}
+
+#[test]
+fn test_cli_exits_quietly_when_stdout_is_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin_path = compile_cli_fixture(dir.path());
+    let bin = bin_path.to_str().expect("utf8 path");
+    let decompiled = run_binstudio_json(&["decompile", bin, "sum_and_branch", "--json"]);
+    let var_id = decompiled["vars"][0]["id"]
+        .as_str()
+        .unwrap_or("arg0")
+        .to_string();
+    let plan_path = dir.path().join("plan.json");
+    std::fs::write(
+        &plan_path,
+        json!({ "operations": [{ "op": "set_bookmark", "rva": "main", "label": "entry" }] })
+            .to_string(),
+    )
+    .unwrap();
+    let plan = plan_path.to_str().expect("utf8 path");
+
+    let mut failures = Vec::new();
+    // Each output mode gets its own project, export, skill and session paths, so the overlay
+    // edits start from the same state in both passes.
+    for mode in ["text", "json"] {
+        let path = |name: &str| {
+            dir.path()
+                .join(format!("{mode}-{name}"))
+                .to_string_lossy()
+                .into_owned()
+        };
+        let (wal, export, skill, sessions) = (
+            path("project.bst"),
+            path("export"),
+            path("skill"),
+            path("sessions"),
+        );
+        let commands: Vec<Vec<&str>> = vec![
+            vec!["--version"],
+            vec!["--help"],
+            vec!["info", bin],
+            vec!["inspect", bin],
+            vec!["index", bin],
+            vec!["funcs", bin],
+            vec!["strings", bin],
+            vec!["xrefs", bin, "sum_and_branch"],
+            vec!["disasm", bin, "sum_and_branch"],
+            vec!["decompile", bin, "sum_and_branch"],
+            vec!["decompile", bin, "--addrs", "sum_and_branch,banner_msg"],
+            vec!["callgraph", bin, "main"],
+            vec!["export-c", bin, "-o", &export],
+            vec!["bench-load", bin, "--runs", "1"],
+            vec![
+                "--project",
+                &wal,
+                "overlay",
+                "rename-fn",
+                bin,
+                "sum_and_branch",
+                "renamed_fn",
+            ],
+            vec![
+                "--project",
+                &wal,
+                "overlay",
+                "rename-var",
+                bin,
+                "renamed_fn",
+                &var_id,
+                "renamed_var",
+            ],
+            vec![
+                "--project",
+                &wal,
+                "overlay",
+                "retype-var",
+                bin,
+                "renamed_fn",
+                &var_id,
+                "uint32_t",
+            ],
+            vec![
+                "--project",
+                &wal,
+                "overlay",
+                "comment",
+                bin,
+                "renamed_fn",
+                "note",
+            ],
+            vec!["--project", &wal, "overlay", "apply", bin, plan],
+            vec!["--project", &wal, "overlay", "status", bin],
+            vec!["--project", &wal, "compact", bin],
+            vec!["install-skill", "--print"],
+            vec!["install-skill", "--dry-run", "--dir", &skill],
+            vec!["install-skill", "--dir", &skill],
+            vec!["mcp", bin, "--http", "--sessions-dir", &sessions],
+        ];
+        for mut args in commands {
+            if mode == "json" {
+                args.push("--json");
+            }
+            failures.extend(closed_stdout_failure(&args));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "binstudio must exit 0 with an empty stderr when its stdout is closed:\n{}",
+        failures.join("\n")
+    );
 }

@@ -60,8 +60,11 @@ pub fn run_install_skill(
                 "content": EMBEDDED_SKILL_MD,
             }));
         }
-        print!("{EMBEDDED_SKILL_MD}");
-        return Ok(());
+        let mut stdout = std::io::stdout().lock();
+        return stdout
+            .write_all(EMBEDDED_SKILL_MD.as_bytes())
+            .and_then(|()| stdout.flush())
+            .map_err(CliError::Stdout);
     }
 
     let base_dir = resolve_base_dir(dir)?;
@@ -105,20 +108,20 @@ pub fn run_install_skill(
     }
 
     if dry_run {
-        println!(
+        outln!(
             "Dry run for BinStudio skill ({} bytes, base: {}):",
             EMBEDDED_SKILL_MD.len(),
             base_dir.display()
-        );
+        )?;
     } else {
-        println!(
+        outln!(
             "Installed BinStudio skill ({} bytes, base: {}):",
             EMBEDDED_SKILL_MD.len(),
             base_dir.display()
-        );
+        )?;
     }
     for rec in &records {
-        println!("  [{:<12}] {:<6} -> {}", rec.action, rec.agent, rec.path);
+        outln!("  [{:<12}] {:<6} -> {}", rec.action, rec.agent, rec.path)?;
     }
     Ok(())
 }
