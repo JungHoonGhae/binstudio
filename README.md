@@ -299,7 +299,7 @@ Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) be
 Browse [`good first issue`](https://github.com/JungHoonGhae/binstudio/labels/good%20first%20issue) or join [GitHub Discussions](https://github.com/JungHoonGhae/binstudio/discussions) to propose larger changes first.
 
 <a href="https://github.com/JungHoonGhae/binstudio/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=JungHoonGhae/binstudio&columns=20" alt="Contributors" />
+  <img src="https://contrib.rocks/image?repo=JungHoonGhae/binstudio&columns=20&max=100" alt="Contributors" />
 </a>
 
 ## Security
