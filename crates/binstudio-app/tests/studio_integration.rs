@@ -619,6 +619,76 @@ fn make_synthetic_500_block_cfg() -> FunctionCfg {
     }
 }
 
+/// True for virtual and software adapters, whose frame times say nothing about real
+/// hardware. GitHub's hosted macOS runners expose "Apple Paravirtual device", which wgpu
+/// reports as an `IntegratedGpu`, so the adapter name is checked as well as the type.
+fn is_virtual_or_software_gpu(report: &binstudio_app::OffscreenGpuReport) -> bool {
+    matches!(report.device_type.as_str(), "VirtualGpu" | "Cpu")
+        || report
+            .adapter_name
+            .to_ascii_lowercase()
+            .contains("paravirtual")
+}
+
+/// Holds a real GPU to the frame budget (p95 < 8.0 ms, p99 < 16.6 ms). On a virtual or
+/// software GPU the frames still render, but the budget is skipped and the skip is written
+/// straight to stderr, so it shows in the test output even when libtest captures output.
+#[cfg(target_os = "macos")]
+fn assert_frame_budget(label: &str, report: &binstudio_app::OffscreenGpuReport) {
+    if is_virtual_or_software_gpu(report) {
+        writeln!(
+            std::io::stderr(),
+            "[wgpu-offscreen] SKIPPED {label} frame budget (p95 < 8.0 ms, p99 < 16.6 ms) on virtual or software GPU \"{}\" ({} / {}); measured p95={:.3} ms, p99={:.3} ms",
+            report.adapter_name,
+            report.backend,
+            report.device_type,
+            report.p95_ms(2),
+            report.p99_ms(2),
+        )
+        .expect("write frame budget skip notice to stderr");
+        return;
+    }
+    assert!(
+        report.p95_ms(2) < 8.0,
+        "{label} p95 {:.3} ms exceeded 8.0 ms",
+        report.p95_ms(2)
+    );
+    assert!(
+        report.p99_ms(2) < 16.6,
+        "{label} p99 {:.3} ms exceeded 16.6 ms",
+        report.p99_ms(2)
+    );
+}
+
+#[test]
+fn test_frame_budget_applies_to_real_gpus_only() {
+    let report = |name: &str, backend: &str, device_type: &str| binstudio_app::OffscreenGpuReport {
+        adapter_name: name.to_string(),
+        backend: backend.to_string(),
+        device_type: device_type.to_string(),
+        frame_times_ms: Vec::new(),
+    };
+    let skipped = [
+        // GitHub's hosted macOS runners.
+        report("Apple Paravirtual device", "Metal", "IntegratedGpu"),
+        report("llvmpipe (LLVM 19.1.7, 256 bits)", "Vulkan", "Cpu"),
+        report("VMware SVGA II Adapter", "Vulkan", "VirtualGpu"),
+    ];
+    for r in &skipped {
+        assert!(is_virtual_or_software_gpu(r), "expected a skip for {r:?}");
+    }
+    let gated = [
+        report("Apple M4 Max", "Metal", "IntegratedGpu"),
+        report("AMD Radeon Pro 5500M", "Metal", "DiscreteGpu"),
+    ];
+    for r in &gated {
+        assert!(
+            !is_virtual_or_software_gpu(r),
+            "expected the frame budget for {r:?}"
+        );
+    }
+}
+
 #[test]
 fn test_wgpu_offscreen_metal_frame_times_and_500_block_cfg() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -654,16 +724,7 @@ fn test_wgpu_offscreen_metal_frame_times_and_500_block_cfg() {
                     "expected Metal backend on macOS, got {:?}",
                     report
                 );
-                assert!(
-                    report.p95_ms(2) < 8.0,
-                    "3-panel studio p95 {:.3} ms exceeded 8.0 ms",
-                    report.p95_ms(2)
-                );
-                assert!(
-                    report.p99_ms(2) < 16.6,
-                    "3-panel studio p99 {:.3} ms exceeded 16.6 ms",
-                    report.p99_ms(2)
-                );
+                assert_frame_budget("3-panel studio", &report);
             }
         }
         Err(GpuProbeError::NoAdapter(reason)) => {
@@ -723,18 +784,7 @@ fn test_wgpu_offscreen_metal_frame_times_and_500_block_cfg() {
         );
 
         #[cfg(target_os = "macos")]
-        {
-            assert!(
-                report.p95_ms(2) < 8.0,
-                "500-block {tier} p95 {:.3} ms exceeded 8.0 ms",
-                report.p95_ms(2)
-            );
-            assert!(
-                report.p99_ms(2) < 16.6,
-                "500-block {tier} p99 {:.3} ms exceeded 16.6 ms",
-                report.p99_ms(2)
-            );
-        }
+        assert_frame_budget(&format!("500-block {tier}"), &report);
     }
 }
 
