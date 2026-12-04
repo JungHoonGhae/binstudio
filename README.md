@@ -3,52 +3,52 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
-  <img alt="BinStudio: Zero-Java GPU reverse engineering workbench for humans and AI" src="assets/banner-light.svg" width="100%" />
+  <img alt="BinStudio: Understand any compiled binary in seconds" src="assets/banner-light.svg" width="100%" />
 </picture>
 
-# Zero-Java GPU reverse engineering workbench<br>where humans and AI read binaries live
+# Understand compiled binaries in milliseconds
 
-Open compiled ARM64 and x86_64 Mach-O, ELF, and PE binaries in milliseconds, inspect structured C alongside an interactive CFG and disassembly in a 60fps `wgpu` desktop app, and connect Claude Code, Codex, or Cursor over MCP so every rename, variable type, and comment updates your screen in 1 frame.
+Turn compiled macOS, Linux, and Windows executables into readable C and visual control flow right on your desktop, and let Claude Code, Codex, or Cursor rename functions and explain code live on screen in 1 frame.
 
 > Private v0.1 release candidate (`rust-toolchain.toml` = `1.95.0`). Repository stays private until owner sign-off.
 
 </div>
 
 <p align="center">
-  <img src="assets/studio-mcp-live.gif" alt="BinStudio live GPU workbench syncing with Claude Code over MCP in 1 frame on /usr/bin/sqlite3" width="100%" />
+  <img src="assets/studio-mcp-live.gif" alt="BinStudio 3-beat live showcase: open /usr/bin/sqlite3 in milliseconds, ask AI over MCP, and watch all three panels update in 1 frame" width="100%" />
 </p>
 
 <p align="center">
-  <sub>Real <code>binstudio-app</code> GPU session opening <code>/usr/bin/sqlite3</code> (<code>arm64e</code>, 3,321 functions) and receiving live authenticated <code>binstudio-mcp</code> mutations (<code>rename_function</code> and atomic <code>apply_patch_plan</code>) with all panels updating in 1 frame.</sub>
+  <sub>Real desktop GPU session opening macOS's built-in <code>/usr/bin/sqlite3</code> (3,321 functions) in milliseconds, receiving live AI updates over MCP, and refreshing every panel in 1 frame with zero reload.</sub>
 </p>
 
-## What you can do with BinStudio
+## Why developers use BinStudio
 
-- **Open unfamiliar binaries without waiting on a JVM or license server.** Drop in a vendor library, CLI tool, or stripped service binary on macOS, Linux, or Windows and inspect functions, strings, cross-references, and C pseudocode in sub-second time (`MIT OR Apache-2.0`).
-- **Share a live reverse-engineering session with AI coding agents.** Run `binstudio-app` on your desktop and attach Claude Code, Codex, or Cursor via `binstudio mcp-bridge --latest`. When the agent renames a function, retypes a parameter, or adds a note, your sidebar, CFG blocks, disassembly, and C view refresh in 1 frame.
-- **Keep source binaries untouched with `.bst` WAL logs.** Target executables open strictly read-only (`memmap2` or `--no-mmap`). Human and AI edits append atomically to a separate `.bst` JSONL Write-Ahead Log with full undo/redo and SHA-256 verification.
-- **Run the exact same engine headlessly in CI or over SSH.** Use `binstudio` (`inspect`, `funcs`, `strings`, `xrefs`, `disasm`, `decompile`, `export-c`, `mcp --stdio`) with zero GPU crate dependencies.
+- **"What is this downloaded binary or third-party SDK actually doing?"** Check whether an unfamiliar executable, closed-source CLI, or vendor library makes hidden network calls, reads local files, or touches credentials, while AI explains cryptic functions in plain English.
+- **"Understand or fix a legacy binary when the source code is gone."** Drop a compiled tool in, get readable C and a visual flow chart right away, and ask Claude or Codex where a hardcoded config path, port number, or failing CLI flag lives.
+- **"Inspect compiled libraries without installing Java or paying $2,000+."** No JVM setup friction, no heavy project database import, and no commercial license wall (`MIT OR Apache-2.0`). Opens 100 MB+ binaries in milliseconds.
+- **"See what your AI agent is doing instead of trusting a wall of terminal text."** Watch your agent rename functions, infer argument types, and leave concise notes live inside a 60fps desktop app in 1 frame. Your original executable opens read-only and never changes on disk.
 
-## 30-second AI Agent Setup
+## Try it in 30 seconds
 
-### 1. Install the built-in agent skill
+### 1. Install the built-in AI skill
 
-`binstudio` ships with `skills/binstudio/SKILL.md` embedded directly in the binary:
+The `binstudio` CLI bundles [skills/binstudio/SKILL.md](skills/binstudio/SKILL.md) directly inside the binary:
 
 ```sh
 # Install for Claude Code, Codex, and Cursor at once (~/.claude, ~/.codex, ~/.cursor)
 binstudio install-skill --agent all
 
-# Or target one agent, a project-local directory, preview changes, or print to stdout
+# Or target a single agent, a project folder, preview changes, or print to stdout
 binstudio install-skill --agent claude
 binstudio install-skill --agent codex --dir .
 binstudio install-skill --agent all --dry-run
 binstudio install-skill --print
 ```
 
-### 2. Configure MCP in Claude Code, Codex, or Cursor
+### 2. Connect your AI agent via MCP
 
-Pick **Live Workbench Bridge** when collaborating inside an open `binstudio-app` window (recommended for interactive analysis), or **Headless Stdio MCP** when running without a GUI.
+Pick **Live Workbench Bridge** when collaborating inside an open `binstudio-app` window (recommended), or **Headless Stdio MCP** in scripts and servers without a GUI.
 
 <details open>
 <summary><b>Claude Code (`claude mcp add` or `.mcp.json`)</b></summary>
@@ -57,7 +57,7 @@ Pick **Live Workbench Bridge** when collaborating inside an open `binstudio-app`
 # Live collaboration with a running binstudio-app window:
 claude mcp add binstudio -- binstudio mcp-bridge --latest
 
-# Or standalone headless stdio server scoped to a workspace:
+# Or standalone headless server scoped to a folder:
 claude mcp add binstudio -- binstudio mcp /path/to/binary --workspace-root . --stdio
 ```
 
@@ -85,7 +85,7 @@ Or in `.mcp.json`:
 command = "binstudio"
 args = ["mcp-bridge", "--latest"]
 
-# For standalone headless stdio mode instead, use:
+# For standalone headless mode instead, use:
 # args = ["mcp", "/path/to/binary", "--workspace-root", "/allowed/dir", "--stdio"]
 ```
 
@@ -107,24 +107,25 @@ args = ["mcp-bridge", "--latest"]
 
 </details>
 
-### 3. Ready-to-use prompts
+### 3. Paste a prompt in everyday English
 
-Once connected, launch `binstudio-app /path/to/binary --wal analysis.bst` and try prompts like:
+Launch `binstudio-app /path/to/binary` and paste any of these directly into Claude Code, Codex, or Cursor:
 
-> "Attach to my live BinStudio session, inspect `list_functions` sorted by `xrefs`, decompile the top network or SQLite entry function, and apply an `apply_patch_plan` with clean function/variable names, C types, and short comments."
+> **"Check what this binary does with local files, network connections, or secrets. Point out anything unexpected and rename the main helper functions in plain English so I can inspect them visually."**
 
-> "Search strings for `sqlite_` or `http`, trace incoming `get_xrefs`, and map the 2-hop callgraph around the main dispatcher without modifying anything yet."
+> **"Trace how this legacy tool parses CLI flags and finds its config file without source code. Point me to any hardcoded paths or failing branches and add short notes explaining each step."**
 
-> "Review `sub_100003670`, explain what each loop does in disassembly and C pseudocode, and annotate the return codes on the branch instructions."
+> **"Look at the function I currently have open in BinStudio. Explain what it does in plain English, give its arguments clearer names and C types, and annotate the return paths live."**
 
 ## Using with REA or Ghidra?
 
-BinStudio is designed to complement existing reverse-engineering stacks rather than claim blanket replacement in v0.1:
+BinStudio focuses on doing one job fast and cleanly, complementing other tools rather than claiming blanket replacement in v0.1:
 
-- **With REA**: REA excels at headless, cross-ecosystem agent workflows spanning JavaScript bundles, Android APKs, web targets, and broad firmware pipelines. **BinStudio** is the zero-Java, sub-second native Rust workbench (`60fps` `wgpu` desktop UI + headless CLI/MCP) built specifically for compiled Mach-O, ELF, and PE binaries where a human analyst and an AI coding agent share one live binary view and MCP renames/annotations appear in 1 frame.
-- **With Ghidra**: Ghidra brings decades of processor modules, deep C++ RTTI/vtable tooling, and mature community scripts. **BinStudio** focuses tightly on fast cold indexing, low memory footprint, and clean ARM64/x86_64 C recovery (verified on `42` stripped `-O0`/`-O2` binaries across `366` functions; v0.1 does not claim parity on complex C++ class hierarchies or heavy obfuscation).
+- **Scope in v0.1**: Targets compiled `ARM64` and `x86_64` binaries in Mach-O (macOS), ELF (Linux), and PE (Windows) formats. Heavy obfuscation, packing, and complex C++ virtual class recovery are intentionally outside v0.1 parity goals.
+- **With REA**: REA excels at headless, cross-ecosystem agent workflows spanning JavaScript bundles, Android APKs, web apps, and broad firmware targets. **BinStudio** is the zero-Java, 60fps native desktop workbench for compiled executables where humans and AI agents share the exact same live view and see every rename or note appear in 1 frame.
+- **With Ghidra**: Ghidra brings decades of processor modules, deep C++ class tooling, and mature community plugins. **BinStudio** complements it when you want instant cold startup without a JVM, tiny RAM usage, and live side-by-side collaboration with AI coding agents.
 
-## Performance at a glance
+## Speed and memory
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-dark.svg" />
@@ -132,7 +133,7 @@ BinStudio is designed to complement existing reverse-engineering stacks rather t
   <img alt="BinStudio vs Ghidra 12.2 and radare2 6.1.6 benchmark multipliers on Apple M4 Max" src="assets/benchmarks-light.svg" width="100%" />
 </picture>
 
-Measured on an Apple M4 Max (`16` logical CPUs, `64.0 GiB` RAM, ARM64 Mach-O targets) across `1` warmup + `5` timed trials with 20 ms PGID RSS sampling including child processes:
+Measured on an Apple M4 Max (`16` logical CPUs, `64.0 GiB` RAM, ARM64 Mach-O binaries) across `1` warmup + `5` timed trials with 20 ms process-group RSS sampling including child processes:
 
 | Workload | `BinStudio` (`binstudio`) | Baseline | Measured gain |
 | :--- | :--- | :--- | :--- |
@@ -144,7 +145,7 @@ Measured on an Apple M4 Max (`16` logical CPUs, `64.0 GiB` RAM, ARM64 Mach-O tar
 | Top-50 decompile (`cargo-clippy`, `1.08 MiB`) | `416.5 ms · 90.4 MiB` (`16T`) | `Ghidra 12.2 (2G)`: `7.69 s · 1,113 MiB` | **`18.5x` faster · `12.3x` less RAM** |
 
 <details>
-<summary><b>Full 3-tier macOS, Linux cgroup v2, and C quality oracle tables</b></summary>
+<summary><b>Full macOS, Linux cgroup v2, and automated C quality tables</b></summary>
 
 ### Host macOS raw medians ([benchmarks/bench-manifest.json](benchmarks/bench-manifest.json))
 
@@ -210,45 +211,41 @@ cargo build --release -p binstudio-oracle -p binstudio-cli --locked
 
 ## Getting started
 
-Requirements: Rust `1.95.0` (managed by `rust-toolchain.toml`).
+Requirements: Rust `1.95.0` (managed automatically by `rust-toolchain.toml`).
 
 ```sh
 cargo build --release --workspace --locked
 ```
 
-### Launch the GPU desktop workbench (`binstudio-app`)
+### Launch the desktop workbench (`binstudio-app`)
 
 ```sh
 cargo run --release -p binstudio-app -- /path/to/binary --wal sample.bst
 ```
 
-By default, `binstudio-app` starts an embedded authenticated loopback MCP server and writes a `0600` discovery file under `~/.binstudio/sessions/<pid>.json` so any AI coding agent can attach to the open session live. Pass `--no-mcp` to disable the listener.
+`binstudio-app` automatically starts an authenticated local MCP server and writes a `0600` session file under `~/.binstudio/sessions/<pid>.json` so AI coding agents can connect live. Pass `--no-mcp` to disable it.
 
 ### Run the headless CLI (`binstudio`)
 
 ```sh
-# Inspect binaries, search strings, or decompile into C
+# Inspect binaries, search strings, or export readable C + headers
 ./target/release/binstudio inspect /path/to/binary
 ./target/release/binstudio funcs /path/to/binary --sort size --limit 25
 ./target/release/binstudio strings /path/to/binary --query "http" --limit 25
 ./target/release/binstudio decompile /path/to/binary 0x100001000 --project sample.bst
-
-# Annotate functions and export clean C + binstudio_types.h header
-./target/release/binstudio --project sample.bst overlay rename-fn /path/to/binary 0x100001000 parse_header
 ./target/release/binstudio --project sample.bst export-c /path/to/binary -o ./out_c
 
-# Bridge to a running BinStudio window or run standalone stdio MCP
+# Bridge to an open BinStudio desktop window or run standalone stdio MCP
 ./target/release/binstudio mcp-bridge --latest
-./target/release/binstudio attach --latest --list-tools
 ./target/release/binstudio mcp /path/to/binary --workspace-root /allowed/dir --stdio
 ```
 
 <details>
-<summary><b>Workspace architecture, compiler internals, and 14 MCP tools</b></summary>
+<summary><b>Under the hood: 9-crate architecture, compiler internals, and 14 MCP tools</b></summary>
 
 ### 9-crate architecture
 
-`binstudio-app` is the sole crate permitted to depend on `wgpu`, `eframe`, `egui`, or `winit`; the other eight crates stay 100% headless (`spikes/` holds archived prototypes excluded from builds):
+`binstudio-app` is the only crate allowed to depend on `wgpu`, `eframe`, `egui`, or `winit`; all other eight crates stay 100% headless (`spikes/` holds archived prototypes excluded from workspace builds):
 
 | Crate | Kind | Responsibility |
 | :--- | :--- | :--- |
@@ -260,7 +257,7 @@ By default, `binstudio-app` starts an embedded authenticated loopback MCP server
 | `crates/binstudio-mcp` | Headless lib | `rmcp 3.12.1` server (`stdio` + loopback Streamable HTTP), 14 bounded tools, 256-bit Bearer auth, `Origin`/`Host` & symlink-safe path guards |
 | `crates/binstudio-cli` | Headless bin (`binstudio`) | Subcommands with 1:1 MCP tool parity, `--json` mode, batch parallel decompile, `mcp`, `mcp-bridge`, `attach`, `install-skill`, and `bench-load` |
 | `crates/binstudio-oracle` | Headless bin (`binstudio-oracle`) | Multi-arch `-O0`/`-O2` corpus builder, DWARF/PDB/AST ground-truth extractor, regression scorer, and `clang -fsyntax-only` validator |
-| `crates/binstudio-app` | GPU bin (`binstudio-app`) | Native `wgpu` 3-panel UI with OS system fonts, IME/CJK support, live `.bst` reactivity, and embedded authenticated MCP HTTP server |
+| `crates/binstudio-app` | GPU bin (`binstudio-app`) | Native `wgpu` UI with OS system fonts, IME/CJK support, live `.bst` WAL reactivity, and embedded authenticated MCP HTTP server |
 
 ### 14 bounded MCP tools (`32 KiB` response cap, cursor paginated)
 
@@ -275,7 +272,7 @@ By default, `binstudio-app` starts an embedded authenticated loopback MCP server
 | :--- | :--- |
 | Language & Parallelism | Rust `1.95.0` (Edition `2024`) · `rayon` · `memmap2` |
 | Binary Parsing & Disassembly | `object` · `gimli` · `pdb2` · `macho-unwind-info` · `exarmo-aarch64` · `iced-x86` |
-| Reactive State & Overlay | `arc-swap` · `parking_lot` · `serde_json` (`.bst` JSONL WAL) |
+| Reactive State & Annotations | `arc-swap` · `parking_lot` · `serde_json` (`.bst` JSONL WAL) |
 | GPU Desktop Workbench | `eframe` / `egui 0.38` · `wgpu 30` · `egui_tiles` · `egui_system_font_provider` |
 | AI Protocol & HTTP | `rmcp 3.12` · `axum 0.8` · `tokio` · `schemars` |
 

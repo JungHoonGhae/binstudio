@@ -8,8 +8,9 @@ pub mod fonts;
 pub mod gpu_probe;
 pub mod selection;
 pub mod session;
+pub mod theme;
 
-pub use app::{BinStudioApp, DisasmMode, SidebarTab, StudioPane};
+pub use app::{BinStudioApp, DisasmMode, McpActivityBanner, SidebarTab, StudioPane};
 pub use cfg_canvas::{CfgCanvas, CfgFrameSnapshot};
 pub use code_view::{
     CodeRowContent, CodeView, CodeViewSnapshot, StyledSpan, VIRTUAL_F64_ROW_THRESHOLD,

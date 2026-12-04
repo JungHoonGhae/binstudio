@@ -18,6 +18,7 @@ use egui::{
 };
 
 use crate::selection::SelectionSync;
+use crate::theme;
 
 const CFG_CACHE_CAP: usize = 64;
 
@@ -172,7 +173,11 @@ impl CfgCanvas {
                 0.0,
                 TextFormat {
                     font_id: header_font.clone(),
-                    color: Color32::from_rgb(138, 198, 255),
+                    color: if bb.id == cfg.entry_block {
+                        theme::ACCENT
+                    } else {
+                        theme::INK_PRIMARY
+                    },
                     ..Default::default()
                 },
             );
@@ -188,7 +193,7 @@ impl CfgCanvas {
                     0.0,
                     TextFormat {
                         font_id: insn_font.clone(),
-                        color: Color32::from_rgb(128, 203, 140),
+                        color: theme::ACCENT_SOFT,
                         ..Default::default()
                     },
                 );
@@ -196,10 +201,12 @@ impl CfgCanvas {
 
             for insn in &bb.insns {
                 let mut ops = insn.operands.clone();
+                let mut is_named_call = false;
                 if let Some(target_va) = insn.call_target
                     && let Some(target_name) = snap.func_name_at(base, target_va)
                 {
                     ops = format!("{target_name} ; {target_va:#x}");
+                    is_named_call = !target_name.starts_with("sub_");
                 }
                 let comment_suffix = if let Some(cmt) = snap.comment_at(insn.va) {
                     if !comments.contains(&cmt.text) {
@@ -215,7 +222,7 @@ impl CfgCanvas {
                     0.0,
                     TextFormat {
                         font_id: insn_font.clone(),
-                        color: Color32::from_rgb(120, 134, 158),
+                        color: theme::INK_MUTED,
                         ..Default::default()
                     },
                 );
@@ -224,7 +231,7 @@ impl CfgCanvas {
                     0.0,
                     TextFormat {
                         font_id: insn_font.clone(),
-                        color: Color32::from_rgb(240, 198, 116),
+                        color: theme::INK_PRIMARY,
                         ..Default::default()
                     },
                 );
@@ -233,7 +240,11 @@ impl CfgCanvas {
                     0.0,
                     TextFormat {
                         font_id: insn_font.clone(),
-                        color: Color32::from_rgb(214, 222, 235),
+                        color: if is_named_call {
+                            theme::ACCENT_SOFT
+                        } else {
+                            theme::INK_CODE
+                        },
                         ..Default::default()
                     },
                 );
@@ -243,7 +254,7 @@ impl CfgCanvas {
                         0.0,
                         TextFormat {
                             font_id: insn_font.clone(),
-                            color: Color32::from_rgb(128, 203, 140),
+                            color: theme::ACCENT_SOFT,
                             ..Default::default()
                         },
                     );
@@ -384,7 +395,7 @@ impl CfgCanvas {
                     complexity_guard_message: Some(msg.clone()),
                     ..Default::default()
                 };
-                ui.colored_label(Color32::from_rgb(240, 198, 116), msg);
+                ui.colored_label(theme::ACCENT_SOFT, msg);
                 return;
             }
         };
@@ -450,15 +461,14 @@ impl CfgCanvas {
                     self.snapshot.visible_edges += 1;
                     let edge = &layout.edges[e_idx];
                     let color = if edge.is_back_edge || edge.kind == EdgeKind::BackEdge {
-                        Color32::from_rgb(235, 179, 64)
+                        theme::ACCENT_SOFT
                     } else {
                         match edge.kind {
-                            EdgeKind::ConditionalTrue => Color32::from_rgb(78, 201, 120),
-                            EdgeKind::ConditionalFalse => Color32::from_rgb(228, 96, 96),
-                            EdgeKind::Fallthrough => Color32::from_rgb(148, 172, 210),
-                            EdgeKind::Unconditional | EdgeKind::BackEdge => {
-                                Color32::from_rgb(122, 162, 218)
-                            }
+                            EdgeKind::ConditionalTrue => theme::ACCENT,
+                            EdgeKind::ConditionalFalse => theme::EDGE_COND_FALSE,
+                            EdgeKind::Fallthrough
+                            | EdgeKind::Unconditional
+                            | EdgeKind::BackEdge => theme::EDGE_UNCOND,
                         }
                     };
                     let stroke = Stroke::new(1.6, color);
@@ -508,23 +518,23 @@ impl CfgCanvas {
                         .is_some_and(|r| r >= meta.start_va && r < meta.end_va);
 
                     let fill = if active_in_block {
-                        Color32::from_rgb(35, 48, 72)
+                        theme::ACCENT_BG
                     } else if hovered_in_block {
-                        Color32::from_rgb(29, 36, 52)
+                        theme::BG_ELEVATED
                     } else {
-                        Color32::from_rgb(23, 27, 36)
+                        theme::BG_SURFACE
                     };
                     let border_color = if active_in_block {
-                        Color32::from_rgb(104, 178, 255)
+                        theme::ACCENT
                     } else {
-                        Color32::from_rgb(66, 78, 100)
+                        theme::BORDER_HAIRLINE
                     };
 
                     painter.rect(
                         rect,
-                        4.0,
+                        5.0,
                         fill,
-                        Stroke::new(if active_in_block { 2.0 } else { 1.0 }, border_color),
+                        Stroke::new(if active_in_block { 1.5 } else { 1.0 }, border_color),
                         StrokeKind::Inside,
                     );
 
@@ -538,12 +548,17 @@ impl CfgCanvas {
                             // Blocks + edges only, zero text shaping/drawing.
                         }
                         LodTier::CompactHeaders => {
+                            let header_color = if meta.title.starts_with("loc_") {
+                                theme::INK_PRIMARY
+                            } else {
+                                theme::ACCENT
+                            };
                             painter.text(
                                 pos2(rect.min.x + 8.0, rect.min.y + 6.0),
                                 egui::Align2::LEFT_TOP,
                                 &meta.title,
                                 header_font.clone(),
-                                Color32::from_rgb(138, 198, 255),
+                                header_color,
                             );
                             let mut sy = rect.min.y + 26.0;
                             while sy + 6.0 < rect.max.y {
@@ -551,7 +566,7 @@ impl CfgCanvas {
                                     pos2(rect.min.x + 10.0, sy),
                                     vec2((rect.width() - 28.0).max(20.0), 4.0),
                                 );
-                                painter.rect_filled(bar, 1.5, Color32::from_rgb(64, 74, 92));
+                                painter.rect_filled(bar, 1.5, theme::BORDER_HAIRLINE);
                                 sy += 12.0;
                             }
                         }
@@ -559,7 +574,7 @@ impl CfgCanvas {
                             painter.galley(
                                 pos2(rect.min.x + 8.0, rect.min.y + 6.0),
                                 meta.galley.clone(),
-                                Color32::LIGHT_GRAY,
+                                theme::INK_CODE,
                             );
                         }
                     }
@@ -582,7 +597,7 @@ impl CfgCanvas {
             sync.active_rva = Some(rva);
         }
 
-        // 3. Corner minimap (180x140px) showing total CFG bounds and interactive viewport pan.
+        // 3. Corner minimap (180x140px) for larger multi-block CFGs.
         let mm_size = vec2(180.0, 140.0);
         let mm_rect = Rect::from_min_size(
             pos2(
@@ -591,14 +606,14 @@ impl CfgCanvas {
             ),
             mm_size,
         );
-        if panel_rect.width() > 240.0 && panel_rect.height() > 200.0 {
+        if layout.blocks.len() > 16 && panel_rect.width() > 320.0 && panel_rect.height() > 220.0 {
             let mm_resp = ui.allocate_rect(mm_rect, Sense::click_and_drag());
             let mm_painter = ui.painter_at(mm_rect);
             mm_painter.rect(
                 mm_rect,
                 4.0,
-                Color32::from_rgba_unmultiplied(14, 17, 24, 215),
-                Stroke::new(1.0, Color32::from_rgb(66, 78, 100)),
+                theme::minimap_fill(),
+                Stroke::new(1.0, theme::BORDER_HAIRLINE),
                 StrokeKind::Inside,
             );
             let cb = layout.content_bounds;
@@ -617,14 +632,14 @@ impl CfgCanvas {
                 let p0 = to_mm(lb.rect.x, lb.rect.y);
                 let p1 = to_mm(lb.rect.right(), lb.rect.bottom());
                 let r = Rect::from_min_max(p0, pos2(p1.x.max(p0.x + 1.5), p1.y.max(p0.y + 1.5)));
-                mm_painter.rect_filled(r, 0.0, Color32::from_rgb(98, 134, 186));
+                mm_painter.rect_filled(r, 0.0, theme::EDGE_UNCOND);
             }
             let vp0 = to_mm(self.scene_rect.min.x, self.scene_rect.min.y);
             let vp1 = to_mm(self.scene_rect.max.x, self.scene_rect.max.y);
             mm_painter.rect_stroke(
                 Rect::from_min_max(vp0, vp1).intersect(mm_rect),
                 1.0,
-                Stroke::new(1.5, Color32::from_rgb(245, 196, 81)),
+                Stroke::new(1.5, theme::ACCENT),
                 StrokeKind::Inside,
             );
             if (mm_resp.clicked() || mm_resp.dragged())

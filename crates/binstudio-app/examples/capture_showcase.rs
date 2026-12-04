@@ -11,7 +11,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use binstudio_app::{
-    BinStudioApp, EmbeddedMcpSession, capture_offscreen_frames, install_system_fonts,
+    BinStudioApp, EmbeddedMcpSession, McpActivityBanner, StudioPane, capture_offscreen_frames,
+    install_system_fonts, theme,
 };
 use binstudio_db::BinDb;
 use binstudio_loader::{BinaryIndex, LoadOptions};
@@ -19,13 +20,15 @@ use binstudio_mcp::bridge::HttpMcpClient;
 use egui::{Event, RawInput, Rect, pos2, vec2};
 use serde_json::{Value, json};
 
-const WIDTH: u32 = 1280;
-const HEIGHT: u32 = 760;
+const WIDTH: u32 = 1200;
+const HEIGHT: u32 = 720;
+const PIXELS_PER_POINT: f32 = 1.15;
 const WARMUP_FRAMES: usize = 2;
 const TOTAL_FRAMES: usize = 114; // 7.6s @ 15fps
-const BEAT2_FRAME: usize = 28;
-const BEAT3_FRAME: usize = 60;
-const BEAT4_FRAME: usize = 92;
+const BEAT2A_FRAME: usize = 30;
+const BEAT2B_FRAME: usize = 45;
+const BEAT3A_FRAME: usize = 66;
+const BEAT3B_FRAME: usize = 84;
 
 fn parse_args() -> (PathBuf, PathBuf, u64) {
     let mut binary = PathBuf::from("/usr/bin/sqlite3");
@@ -56,7 +59,10 @@ fn raw_frame_input(time_s: f64) -> RawInput {
     RawInput {
         screen_rect: Some(Rect::from_min_size(
             pos2(0.0, 0.0),
-            vec2(WIDTH as f32, HEIGHT as f32),
+            vec2(
+                (WIDTH as f32) / PIXELS_PER_POINT,
+                (HEIGHT as f32) / PIXELS_PER_POINT,
+            ),
         )),
         time: Some(time_s),
         events: Vec::<Event>::new(),
@@ -87,6 +93,9 @@ fn call_mcp_sync(rt: &tokio::runtime::Runtime, client: &HttpMcpClient, tool: &st
 
 fn main() {
     let (binary_path, out_dir, target_va) = parse_args();
+    if out_dir.exists() {
+        fs::remove_dir_all(&out_dir).expect("clean old frames");
+    }
     fs::create_dir_all(&out_dir).expect("create out_dir");
 
     let temp_dir = tempfile::tempdir().expect("tempdir for showcase wal & session");
@@ -121,8 +130,9 @@ fn main() {
     let _init = rt.block_on(client.initialize()).expect("MCP initialize");
 
     let ctx = egui::Context::default();
-    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_pixels_per_point(PIXELS_PER_POINT);
     install_system_fonts(&ctx);
+    theme::apply_urban_dark_theme(&ctx);
 
     let mut app = BinStudioApp::with_context(Some(db.clone()), &ctx);
     let bin_label = binary_path
@@ -132,89 +142,139 @@ fn main() {
         .to_string();
     app.set_binary_label(&bin_label);
     app.set_mcp_endpoint(session.endpoint_url());
+    app.show_sidebar_editors = false;
+    app.show_top_undo_redo = false;
+    app.sidebar_width = 192.0;
+    app.set_workspace_panes(vec![StudioPane::Cfg, StudioPane::Decompile], &[0.34, 0.66]);
+    app.cfg_canvas.forced_zoom_override = Some(0.59);
+    app.cfg_canvas.forced_pan_offset = vec2(-18.0, 0.0);
     app.focus_function(target_fid);
+
+    let open_badge = format!("1 · OPENED IN {:.1} ms", base.timings.total_ms);
+    app.set_mcp_banner(Some(McpActivityBanner {
+        badge: open_badge,
+        headline: "Real binary (/usr/bin/sqlite3) · Zero Java · 60fps GPU".to_string(),
+        detail: "Compiled symbols start opaque: sub_100003670, sub_100047224, sub_10003c804"
+            .to_string(),
+        active_accent: false,
+    }));
 
     let report = capture_offscreen_frames(
         &ctx,
         WIDTH,
         HEIGHT,
-        1.0,
+        PIXELS_PER_POINT,
         WARMUP_FRAMES + TOTAL_FRAMES,
         |raw_idx| {
-            let idx = raw_idx.saturating_sub(WARMUP_FRAMES);
-            if raw_idx >= WARMUP_FRAMES && idx == BEAT2_FRAME {
-                call_mcp_sync(
-                    &rt,
-                    &client,
-                    "rename_function",
-                    json!({
-                        "rva": format!("{target_va:#x}"),
-                        "new_name": "query_scalar_int",
-                        "author": "claude-code"
-                    }),
-                );
-            } else if raw_idx >= WARMUP_FRAMES && idx == BEAT3_FRAME {
-                call_mcp_sync(
-                    &rt,
-                    &client,
-                    "apply_patch_plan",
-                    json!({
-                        "author": "claude-code",
-                        "operations": [
-                            { "op": "rename_function", "rva": "0x100047224", "new_name": "sqlite3_prepare_v2" },
-                            { "op": "rename_function", "rva": "0x10003c804", "new_name": "sqlite3_step" },
-                            { "op": "rename_function", "rva": "0x10003d078", "new_name": "sqlite3_column_int" },
-                            { "op": "rename_function", "rva": "0x10003d4fc", "new_name": "sqlite3_finalize" },
-                            { "op": "rename_variable", "func_rva": format!("{target_va:#x}"), "var_id": "arg0", "new_name": "db" },
-                            { "op": "set_variable_type", "func_rva": format!("{target_va:#x}"), "var_id": "arg0", "c_type": "sqlite3 *" },
-                            { "op": "rename_variable", "func_rva": format!("{target_va:#x}"), "var_id": "arg1", "new_name": "sql" },
-                            { "op": "set_variable_type", "func_rva": format!("{target_va:#x}"), "var_id": "arg1", "c_type": "char *" },
-                            { "op": "rename_variable", "func_rva": format!("{target_va:#x}"), "var_id": "arg2", "new_name": "out" },
-                            { "op": "set_variable_type", "func_rva": format!("{target_va:#x}"), "var_id": "arg2", "c_type": "int *" },
-                            { "op": "rename_variable", "func_rva": format!("{target_va:#x}"), "var_id": "v0", "new_name": "rc" },
-                            { "op": "rename_variable", "func_rva": format!("{target_va:#x}"), "var_id": "v2", "new_name": "step_rc" },
-                            { "op": "set_comment", "rva": format!("{target_va:#x}"), "comment": "Query scalar int col 0", "kind": "plate" },
-                            { "op": "set_comment", "rva": "0x1000036cc", "comment": "SQLITE_ROW", "kind": "line" }
-                        ]
-                    }),
-                );
-            } else if raw_idx >= WARMUP_FRAMES && idx == BEAT4_FRAME {
-                app.sync.active_rva = Some(0x1000036cc);
+            if raw_idx >= WARMUP_FRAMES {
+                let idx = raw_idx - WARMUP_FRAMES;
+                if idx == BEAT2A_FRAME {
+                    app.set_mcp_banner(Some(McpActivityBanner {
+                        badge: "2 · ASK AI -> MCP".to_string(),
+                        headline:
+                            "\"What does sub_100003670 do? Rename it and explain the code.\""
+                                .to_string(),
+                        detail:
+                            "claude-code -> rename_function(0x100003670, \"query_scalar_int\") · set_comment(...)"
+                                .to_string(),
+                        active_accent: true,
+                    }));
+                } else if idx == BEAT2B_FRAME {
+                    call_mcp_sync(
+                        &rt,
+                        &client,
+                        "rename_function",
+                        json!({
+                            "rva": format!("{target_va:#x}"),
+                            "new_name": "query_scalar_int",
+                            "author": "claude-code"
+                        }),
+                    );
+                    app.set_mcp_banner(Some(McpActivityBanner {
+                        badge: "2 · AI PATCHING LIVE".to_string(),
+                        headline:
+                            "\"What does sub_100003670 do? Rename it and explain the code.\""
+                                .to_string(),
+                        detail:
+                            "claude-code -> apply_patch_plan(14 ops: rename callees, retype args, add plain-English notes)"
+                                .to_string(),
+                        active_accent: true,
+                    }));
+                } else if idx == BEAT3A_FRAME {
+                    call_mcp_sync(
+                        &rt,
+                        &client,
+                        "apply_patch_plan",
+                        json!({
+                            "author": "claude-code",
+                            "operations": [
+                                { "op": "rename_function", "rva": "0x100047224", "new_name": "sqlite3_prepare_v2" },
+                                { "op": "rename_function", "rva": "0x10003c804", "new_name": "sqlite3_step" },
+                                { "op": "rename_function", "rva": "0x10003d078", "new_name": "sqlite3_column_int" },
+                                { "op": "rename_function", "rva": "0x10003d4fc", "new_name": "sqlite3_finalize" },
+                                { "op": "rename_variable", "func_rva": format!("{target_va:#x}"), "var_id": "arg0", "new_name": "db" },
+                                { "op": "set_variable_type", "func_rva": format!("{target_va:#x}"), "var_id": "arg0", "c_type": "sqlite3 *" },
+                                { "op": "rename_variable", "func_rva": format!("{target_va:#x}"), "var_id": "arg1", "new_name": "sql" },
+                                { "op": "set_variable_type", "func_rva": format!("{target_va:#x}"), "var_id": "arg1", "c_type": "char *" },
+                                { "op": "rename_variable", "func_rva": format!("{target_va:#x}"), "var_id": "arg2", "new_name": "out" },
+                                { "op": "set_variable_type", "func_rva": format!("{target_va:#x}"), "var_id": "arg2", "c_type": "int *" },
+                                { "op": "rename_variable", "func_rva": format!("{target_va:#x}"), "var_id": "v0", "new_name": "rc" },
+                                { "op": "rename_variable", "func_rva": format!("{target_va:#x}"), "var_id": "v2", "new_name": "step_rc" },
+                                { "op": "set_comment", "rva": format!("{target_va:#x}"), "comment": "Run SQL query and return first int column", "kind": "plate" },
+                                { "op": "set_comment", "rva": "0x1000036cc", "comment": "Row ready (SQLITE_ROW)", "kind": "line" }
+                            ]
+                        }),
+                    );
+                    app.set_mcp_banner(Some(McpActivityBanner {
+                        badge: "3 · SYNCED IN 1 FRAME".to_string(),
+                        headline: "Black box -> plain English across all 3 panels (zero reload)"
+                            .to_string(),
+                        detail:
+                            "rev 2 · query_scalar_int, 4 SQLite calls, typed args & plain-English notes"
+                                .to_string(),
+                        active_accent: true,
+                    }));
+                } else if idx == BEAT3B_FRAME {
+                    app.sync.active_rva = Some(0x1000036cc);
+                    app.pseudocode_view.scroll_to_row = Some(9);
+                }
             }
 
             let out = ctx.run_ui(raw_frame_input((raw_idx as f64) * (1.0 / 15.0)), |ui| {
                 app.render_ui(ui);
             });
 
-            if raw_idx >= WARMUP_FRAMES && idx == BEAT2_FRAME {
-                assert!(
-                    app.last_frame_sidebar_names
-                        .iter()
-                        .any(|n| n == "query_scalar_int"),
-                    "Beat 2 sidebar must update in 1 frame"
-                );
-                assert!(
-                    app.cfg_canvas
-                        .snapshot
-                        .rendered_headers
-                        .iter()
-                        .any(|h| h.contains("query_scalar_int")),
-                    "Beat 2 CFG must update in 1 frame"
-                );
-                assert!(
-                    app.last_frame_pseudocode_lines
-                        .iter()
-                        .any(|l| l.contains("query_scalar_int")),
-                    "Beat 2 C Pseudocode must update in 1 frame"
-                );
-            } else if raw_idx >= WARMUP_FRAMES && idx == BEAT3_FRAME {
-                let c_joined = app.last_frame_pseudocode_lines.join("\n");
-                assert!(
-                    c_joined.contains("sqlite3_prepare_v2")
-                        && c_joined.contains("sqlite3_step")
-                        && c_joined.contains("SQLITE_ROW"),
-                    "Beat 3 C Pseudocode must reflect full MCP patch plan in 1 frame:\n{c_joined}"
-                );
+            if let Some(idx) = raw_idx.checked_sub(WARMUP_FRAMES) {
+                if idx == BEAT2B_FRAME {
+                    assert!(
+                        app.last_frame_sidebar_names
+                            .iter()
+                            .any(|n| n == "query_scalar_int"),
+                        "Beat 2b sidebar must update in 1 frame"
+                    );
+                    assert!(
+                        app.cfg_canvas
+                            .snapshot
+                            .rendered_headers
+                            .iter()
+                            .any(|h| h.contains("query_scalar_int")),
+                        "Beat 2b CFG must update in 1 frame"
+                    );
+                    assert!(
+                        app.last_frame_pseudocode_lines
+                            .iter()
+                            .any(|l| l.contains("query_scalar_int")),
+                        "Beat 2b C Pseudocode must update in 1 frame"
+                    );
+                } else if idx == BEAT3A_FRAME {
+                    let c_joined = app.last_frame_pseudocode_lines.join("\n");
+                    assert!(
+                        c_joined.contains("sqlite3_prepare_v2")
+                            && c_joined.contains("sqlite3_step")
+                            && c_joined.contains("Row ready (SQLITE_ROW)"),
+                        "Beat 3a C Pseudocode must reflect full MCP patch plan in 1 frame:\n{c_joined}"
+                    );
+                }
             }
 
             out

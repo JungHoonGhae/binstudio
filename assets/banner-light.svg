@@ -1,121 +1,107 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360" role="img" aria-label="BinStudio: Zero-Java GPU reverse engineering workbench for humans and AI">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360" role="img" aria-label="BinStudio: Understand any compiled binary in seconds">
   <defs>
-    <linearGradient id="bgLight" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#f8fafc" />
-      <stop offset="55%" stop-color="#f1f5f9" />
-      <stop offset="100%" stop-color="#eef2ff" />
-    </linearGradient>
-    <linearGradient id="accentLight" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#4f46e5" />
-      <stop offset="100%" stop-color="#0284c7" />
-    </linearGradient>
-    <linearGradient id="emeraldLight" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#059669" />
-      <stop offset="100%" stop-color="#0d9488" />
-    </linearGradient>
-    <pattern id="gridLight" width="24" height="24" patternUnits="userSpaceOnUse">
-      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#e2e8f0" stroke-width="0.7" />
+    <pattern id="urbanGridLight" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#E9EEF5" stroke-width="0.75" />
     </pattern>
   </defs>
 
-  <rect width="1200" height="360" rx="18" fill="url(#bgLight)" stroke="#cbd5e1" stroke-width="1.5" />
-  <rect width="1200" height="360" rx="18" fill="url(#gridLight)" opacity="0.55" />
+  <rect width="1200" height="360" rx="16" fill="#FFFFFF" stroke="#DCE3EC" stroke-width="1.25" />
+  <rect width="1200" height="360" rx="16" fill="url(#urbanGridLight)" opacity="0.75" />
 
-  <!-- Geometric BinStudio binary-prism mark -->
-  <g transform="translate(52, 46)">
-    <polygon points="40,4 74,23 74,61 40,80 6,61 6,23" fill="#ffffff" stroke="url(#accentLight)" stroke-width="3" />
-    <polygon points="40,14 65,28 65,56 40,70 15,56 15,28" fill="url(#accentLight)" fill-opacity="0.14" stroke="#6366f1" stroke-width="1.2" />
-    <path d="M 40 16 L 62 54 L 40 46 Z" fill="#4f46e5" fill-opacity="0.85" />
-    <path d="M 40 16 L 18 54 L 40 46 Z" fill="#0284c7" fill-opacity="0.7" />
-    <circle cx="40" cy="46" r="4" fill="#ffffff" stroke="#0f172a" stroke-width="1.5" />
+  <!-- Compact architectural BinStudio mark -->
+  <g transform="translate(56, 50)">
+    <rect x="0" y="0" width="52" height="52" rx="10" fill="#F6F8FA" stroke="#DCE3EC" stroke-width="1.25" />
+    <path d="M 15 17 L 23 17 L 23 35 L 15 35 Z" fill="#0F172A" />
+    <path d="M 27 17 L 37 26 L 27 35 Z" fill="#0284C7" />
+    <circle cx="19" cy="26" r="2.2" fill="#FFFFFF" />
   </g>
 
-  <!-- Brand title + badge + tagline -->
-  <text x="148" y="100" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="50" font-weight="800" fill="#0f172a" letter-spacing="-1.2">BinStudio</text>
-  <rect x="412" y="69" width="224" height="28" rx="14" fill="#e0e7ff" stroke="#c7d2fe" stroke-width="1" />
-  <text x="524" y="87.5" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="13" font-weight="600" fill="#3730a3" text-anchor="middle">v0.1 · MIT OR Apache-2.0</text>
+  <!-- Brand title + pill -->
+  <text x="124" y="89" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="42" font-weight="700" fill="#0F172A" letter-spacing="-1.2">BinStudio</text>
+  <rect x="336" y="63" width="212" height="26" rx="13" fill="#F6F8FA" stroke="#DCE3EC" stroke-width="1" />
+  <text x="442" y="80.5" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="12.5" font-weight="600" fill="#526074" text-anchor="middle">v0.1 · MIT OR Apache-2.0</text>
 
-  <text x="54" y="166" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="25" font-weight="700" fill="#1e293b">Zero-Java GPU Reverse Engineering Workbench</text>
-  <text x="54" y="198" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16.5" font-weight="500" fill="#475569">Turn compiled Mach-O, ELF, and PE binaries into readable C under 1s</text>
-  <text x="54" y="222" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16.5" font-weight="500" fill="#475569">and collaborate live with AI coding agents on the same screen.</text>
+  <!-- Clear non-jargon problem framing -->
+  <text x="56" y="152" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="25" font-weight="600" fill="#0F172A" letter-spacing="-0.4">Understand any compiled binary in seconds.</text>
+  <text x="56" y="186" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" fill="#526074">Open macOS, Linux, and Windows executables with zero Java setup</text>
+  <text x="56" y="210" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="400" fill="#526074">and watch AI explain and annotate code live at 60fps.</text>
 
-  <!-- Key metric pills -->
-  <g transform="translate(54, 256)">
-    <rect x="0" y="0" width="194" height="58" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2" />
-    <text x="14" y="25" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="18" font-weight="700" fill="#4f46e5">220 ms</text>
-    <text x="14" y="45" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#475569">135 MiB Clang index (16T)</text>
+  <!-- Restrained metric strip -->
+  <g transform="translate(56, 250)">
+    <rect x="0" y="0" width="184" height="60" rx="8" fill="#F6F8FA" stroke="#DCE3EC" stroke-width="1" />
+    <text x="14" y="26" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="17" font-weight="700" fill="#0284C7">220 ms</text>
+    <text x="14" y="46" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#526074">135 MiB binary indexed</text>
 
-    <rect x="208" y="0" width="194" height="58" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2" />
-    <text x="222" y="25" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="18" font-weight="700" fill="#0284c7">60 fps wgpu</text>
-    <text x="222" y="45" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#475569">3-panel CFG + Disasm + C</text>
+    <rect x="198" y="0" width="184" height="60" rx="8" fill="#F6F8FA" stroke="#DCE3EC" stroke-width="1" />
+    <text x="212" y="26" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="17" font-weight="700" fill="#0F172A">60 fps GPU</text>
+    <text x="212" y="46" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#526074">Native Rust desktop UI</text>
 
-    <rect x="416" y="0" width="212" height="58" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2" />
-    <text x="430" y="25" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="18" font-weight="700" fill="#059669">14 MCP Tools</text>
-    <text x="430" y="45" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#475569">Live 1-frame .bst WAL sync</text>
+    <rect x="396" y="0" width="184" height="60" rx="8" fill="#F6F8FA" stroke="#DCE3EC" stroke-width="1" />
+    <text x="410" y="26" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="17" font-weight="700" fill="#0284C7">1-frame sync</text>
+    <text x="410" y="46" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#526074">Live AI MCP annotations</text>
   </g>
 
-  <!-- Right-side stylized 3-panel UI schematic -->
-  <g transform="translate(716, 36)">
-    <rect x="0" y="0" width="440" height="288" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5" />
-    <!-- Title bar -->
-    <rect x="0" y="0" width="440" height="34" rx="12" fill="#f1f5f9" />
-    <rect x="0" y="20" width="440" height="14" fill="#f1f5f9" />
-    <line x1="0" y1="34" x2="440" y2="34" stroke="#e2e8f0" stroke-width="1" />
-    <circle cx="18" cy="17" r="4.5" fill="#f87171" />
-    <circle cx="33" cy="17" r="4.5" fill="#fbbf24" />
-    <circle cx="48" cy="17" r="4.5" fill="#34d399" />
-    <text x="66" y="21" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="11.5" font-weight="600" fill="#334155">BinStudio  parse_hdr @ 0x100001000</text>
-    <rect x="352" y="8" width="76" height="18" rx="9" fill="url(#emeraldLight)" />
-    <text x="390" y="20.5" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="700" fill="#ffffff" text-anchor="middle">MCP LIVE</text>
+  <!-- Minimalist architectural window schematic -->
+  <g transform="translate(684, 34)">
+    <rect x="0" y="0" width="460" height="292" rx="10" fill="#FFFFFF" stroke="#DCE3EC" stroke-width="1.25" />
+    <rect x="1" y="1" width="458" height="32" rx="9" fill="#F6F8FA" />
+    <rect x="1" y="18" width="458" height="15" fill="#F6F8FA" />
+    <line x1="0" y1="33" x2="460" y2="33" stroke="#DCE3EC" stroke-width="1" />
+    <rect x="14" y="11" width="10" height="10" rx="2" fill="none" stroke="#0284C7" stroke-width="1.5" />
+    <rect x="17.5" y="14.5" width="3" height="3" fill="#0F172A" />
+    <text x="34" y="21" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="11.5" font-weight="600" fill="#0F172A">BinStudio · sqlite3</text>
+    <rect x="370" y="8" width="76" height="18" rx="4" fill="#E0F2FE" stroke="#BAE6FD" stroke-width="1" />
+    <text x="408" y="20.5" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="10" font-weight="700" fill="#0284C7" text-anchor="middle">MCP LIVE</text>
 
-    <!-- Left Sidebar: Functions -->
-    <rect x="10" y="44" width="102" height="232" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" />
-    <text x="18" y="61" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="10.5" font-weight="700" fill="#64748b">FUNCTIONS</text>
-    <rect x="16" y="70" width="90" height="22" rx="4" fill="#e0e7ff" />
-    <text x="22" y="85" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="700" fill="#3730a3">parse_hdr</text>
-    <text x="22" y="106" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="10" fill="#475569">verify_sig</text>
-    <text x="22" y="124" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="10" fill="#475569">crc32_step</text>
-    <text x="22" y="142" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="10" fill="#475569">send_frame</text>
-    <text x="22" y="160" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="10" fill="#475569">sub_104c0</text>
-    <rect x="16" y="182" width="90" height="86" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="1" />
-    <text x="22" y="198" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="9.5" font-weight="700" fill="#64748b">CFG GRAPH</text>
-    <rect x="44" y="206" width="34" height="12" rx="2" fill="#e0e7ff" stroke="#6366f1" stroke-width="1" />
-    <line x1="61" y1="218" x2="61" y2="228" stroke="#64748b" stroke-width="1" />
-    <line x1="36" y1="228" x2="86" y2="228" stroke="#64748b" stroke-width="1" />
-    <rect x="22" y="232" width="28" height="12" rx="2" fill="#dcfce7" stroke="#16a34a" stroke-width="1" />
-    <rect x="72" y="232" width="28" height="12" rx="2" fill="#fee2e2" stroke="#dc2626" stroke-width="1" />
-    <rect x="44" y="250" width="34" height="12" rx="2" fill="#e2e8f0" stroke="#64748b" stroke-width="1" />
-    <line x1="36" y1="244" x2="54" y2="250" stroke="#64748b" stroke-width="1" />
-    <line x1="86" y1="244" x2="68" y2="250" stroke="#64748b" stroke-width="1" />
+    <!-- Left panel: Functions + mini CFG -->
+    <rect x="10" y="42" width="118" height="238" rx="6" fill="#F6F8FA" stroke="#DCE3EC" stroke-width="1" />
+    <text x="18" y="59" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="10" font-weight="700" fill="#526074">FUNCTIONS</text>
+    <rect x="14" y="68" width="110" height="22" rx="3" fill="#E0F2FE" />
+    <rect x="14" y="68" width="2.5" height="22" fill="#0284C7" />
+    <text x="22" y="83" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" font-weight="700" fill="#0284C7">query_scalar_int</text>
+    <text x="22" y="104" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" fill="#526074">sub_100003700</text>
+    <text x="22" y="122" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" fill="#526074">sub_100003860</text>
+    <text x="22" y="140" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" fill="#94A3B8">sub_1000039b4</text>
+    <rect x="16" y="168" width="106" height="102" rx="4" fill="#FFFFFF" stroke="#DCE3EC" stroke-width="1" />
+    <text x="24" y="185" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="9.5" font-weight="700" fill="#526074">FLOW GRAPH</text>
+    <rect x="46" y="195" width="46" height="13" rx="2" fill="#E0F2FE" stroke="#0284C7" stroke-width="1" />
+    <line x1="69" y1="208" x2="69" y2="218" stroke="#94A3B8" stroke-width="1" />
+    <line x1="40" y1="218" x2="98" y2="218" stroke="#94A3B8" stroke-width="1" />
+    <rect x="24" y="222" width="34" height="13" rx="2" fill="#F1F5F9" stroke="#0284C7" stroke-width="1" />
+    <rect x="80" y="222" width="34" height="13" rx="2" fill="#F1F5F9" stroke="#94A3B8" stroke-width="1" />
+    <rect x="46" y="246" width="46" height="13" rx="2" fill="#F1F5F9" stroke="#94A3B8" stroke-width="1" />
+    <line x1="41" y1="235" x2="62" y2="246" stroke="#0284C7" stroke-width="1" />
+    <line x1="97" y1="235" x2="76" y2="246" stroke="#94A3B8" stroke-width="1" />
 
-    <!-- Middle Panel: Disasm -->
-    <rect x="120" y="44" width="132" height="232" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" />
-    <text x="128" y="61" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="10.5" font-weight="700" fill="#64748b">DISASSEMBLY</text>
-    <text x="128" y="84" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.8" fill="#64748b">1000 stp x29,x30</text>
-    <rect x="124" y="92" width="124" height="17" rx="3" fill="#e0e7ff" />
-    <text x="128" y="104" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.8" font-weight="700" fill="#3730a3">1004 ldr w8,[x0]</text>
-    <text x="128" y="122" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.8" fill="#334155">1008 cmp w8,#0x20</text>
-    <text x="128" y="140" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.8" fill="#dc2626">100c b.hi 0x1044</text>
-    <text x="128" y="158" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.8" fill="#334155">1010 ldr x1,[x0,8]</text>
-    <text x="128" y="176" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.8" fill="#0284c7">1014 bl crc32_step</text>
-    <text x="128" y="194" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.8" fill="#334155">1018 cmp w0,w9</text>
-    <text x="128" y="212" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.8" fill="#059669">101c cset w0,eq</text>
-    <text x="128" y="230" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.8" fill="#64748b">1020 ret</text>
+    <!-- Middle panel: Assembly -->
+    <rect x="136" y="42" width="138" height="238" rx="6" fill="#F6F8FA" stroke="#DCE3EC" stroke-width="1" />
+    <text x="144" y="59" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="10" font-weight="700" fill="#526074">ASSEMBLY</text>
+    <text x="144" y="83" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" fill="#94A3B8">3670 stp x22, x21</text>
+    <text x="144" y="101" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" fill="#334155">3698 add x3, sp, #8</text>
+    <rect x="138" y="109" width="134" height="18" rx="2" fill="#E0F2FE" />
+    <rect x="138" y="109" width="2.5" height="18" fill="#0284C7" />
+    <text x="144" y="121" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" font-weight="700" fill="#0F172A">36ac bl sqlite3_prep</text>
+    <text x="144" y="140" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" fill="#334155">36b0 cmp w0, #0x5</text>
+    <text x="144" y="158" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" fill="#0369A1">36c0 bl sqlite3_step</text>
+    <text x="144" y="176" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" fill="#334155">36cc cmp w0, #0x64</text>
+    <text x="144" y="194" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" fill="#0369A1">36dc bl column_int</text>
+    <text x="144" y="212" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" fill="#64748B">36e4 ret</text>
 
-    <!-- Right Panel: Decompiled C + AI WAL annotation -->
-    <rect x="260" y="44" width="170" height="232" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1" />
-    <text x="268" y="61" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="10.5" font-weight="700" fill="#64748b">DECOMPILED C</text>
-    <text x="268" y="84" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.8" fill="#059669">// AI: check header</text>
-    <text x="268" y="102" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.8" font-weight="700" fill="#4f46e5">int32_t parse_hdr(</text>
-    <text x="268" y="118" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.8" fill="#334155">  pkt_t *pkt) {</text>
-    <rect x="264" y="125" width="162" height="17" rx="3" fill="#e0e7ff" />
-    <text x="268" y="137" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.8" font-weight="700" fill="#3730a3">  uint32_t n = pkt->len;</text>
-    <text x="268" y="154" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.8" fill="#334155">  if (n > 32) return 0;</text>
-    <text x="268" y="172" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.8" fill="#334155">  uint32_t h =</text>
-    <text x="268" y="188" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.8" fill="#0284c7">    crc32_step(pkt->buf,n);</text>
-    <text x="268" y="206" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.8" fill="#334155">  return h == pkt->tag;</text>
-    <text x="268" y="222" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.8" fill="#334155">}</text>
-    <rect x="268" y="242" width="154" height="24" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1" />
-    <text x="275" y="258" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" font-weight="600" fill="#065f46">.bst WAL rev 12 synced</text>
+    <!-- Right panel: Decompiled C -->
+    <rect x="282" y="42" width="168" height="238" rx="6" fill="#F6F8FA" stroke="#DCE3EC" stroke-width="1" />
+    <text x="290" y="59" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="10" font-weight="700" fill="#526074">READABLE C</text>
+    <text x="290" y="83" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" fill="#0369A1">// Return SQL int col 0</text>
+    <text x="290" y="101" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" font-weight="700" fill="#0F172A">void query_scalar_int(</text>
+    <text x="290" y="118" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" fill="#334155">  sqlite3 *db, char *s) {</text>
+    <text x="290" y="136" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" fill="#0369A1">  rc = sqlite3_prepare(</text>
+    <text x="290" y="153" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" fill="#334155">    db, s, -1, &amp;stmt);</text>
+    <rect x="284" y="161" width="164" height="18" rx="2" fill="#E0F2FE" />
+    <rect x="284" y="161" width="2.5" height="18" fill="#0284C7" />
+    <text x="290" y="173" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" font-weight="700" fill="#0F172A">  if (step_rc == 100) {</text>
+    <text x="290" y="191" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" fill="#0369A1">    // Row ready</text>
+    <text x="290" y="209" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" fill="#334155">    *out = column_int();</text>
+    <text x="290" y="226" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" fill="#334155">}</text>
+    <rect x="290" y="246" width="152" height="24" rx="4" fill="#E0F2FE" stroke="#BAE6FD" stroke-width="1" />
+    <text x="366" y="261.5" font-family="'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" font-weight="600" fill="#0284C7" text-anchor="middle">rev 2 · 1-frame sync</text>
   </g>
 </svg>

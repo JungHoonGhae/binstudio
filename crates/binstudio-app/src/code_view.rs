@@ -18,6 +18,7 @@ use egui::{
 };
 
 use crate::selection::{CodeSelection, DocPos, SelectionSync};
+use crate::theme;
 
 /// Row count threshold above which `CodeView` switches from `f32` `ScrollArea`
 /// to the custom `f64`-backed virtual scrollbar (`> 500,000` rows).
@@ -93,7 +94,7 @@ impl CodeView {
     pub fn new(id_salt: &'static str) -> Self {
         Self {
             id_salt,
-            row_height: 18.0,
+            row_height: 19.5,
             selection: CodeSelection::default(),
             scroll_to_row: None,
             forced_scroll_offset_y: None,
@@ -157,7 +158,7 @@ impl CodeView {
 
         let mut job = LayoutJob::default();
         job.wrap.max_width = f32::INFINITY;
-        let font = FontId::monospace(11.8);
+        let font = FontId::monospace(12.2);
         for span in spans {
             job.append(
                 &span.text,
@@ -425,7 +426,7 @@ impl CodeView {
 
         // Paint f64-backed vertical scrollbar track + thumb.
         let sb_painter = ui.painter_at(sb_rect);
-        sb_painter.rect_filled(sb_rect, 0.0, Color32::from_rgb(18, 22, 30));
+        sb_painter.rect_filled(sb_rect, 0.0, theme::BG_SURFACE);
         let scroll_frac = if max_scroll_y_f64 > 0.0 {
             self.scroll_offset_y_f64 / max_scroll_y_f64
         } else {
@@ -437,9 +438,9 @@ impl CodeView {
             vec2((sb_rect.width() - 4.0).max(4.0), thumb_h),
         );
         let thumb_color = if sb_resp.dragged() || sb_resp.hovered() {
-            Color32::from_rgb(112, 134, 172)
+            theme::SCROLL_THUMB_ACTIVE
         } else {
-            Color32::from_rgb(76, 92, 122)
+            theme::SCROLL_THUMB
         };
         sb_painter.rect_filled(thumb_rect, 4.0, thumb_color);
     }
@@ -487,9 +488,14 @@ impl CodeView {
             let is_active = content.rva.is_some() && sync.active_rva == content.rva;
             let is_hovered = content.rva.is_some() && sync.hovered_rva == content.rva;
             if is_active {
-                painter.rect_filled(row_rect, 0.0, Color32::from_rgb(40, 56, 86));
+                painter.rect_filled(row_rect, 0.0, theme::ACCENT_BG);
+                let bar_rect = Rect::from_min_size(
+                    pos2(viewport_rect.min.x, row_y),
+                    vec2(2.5, self.row_height),
+                );
+                painter.rect_filled(bar_rect, 0.0, theme::ACCENT);
             } else if is_hovered {
-                painter.rect_filled(row_rect, 0.0, Color32::from_rgb(32, 39, 54));
+                painter.rect_filled(row_rect, 0.0, theme::BG_ELEVATED);
             }
 
             let galley = self.get_or_build_galley(ui, rev, row_idx, &content.spans);
@@ -507,17 +513,13 @@ impl CodeView {
                     pos2(x0, row_y + 1.0),
                     pos2(x1.max(x0 + 4.0), row_y + self.row_height - 1.0),
                 );
-                painter.rect_filled(
-                    sel_rect,
-                    2.0,
-                    Color32::from_rgba_unmultiplied(72, 130, 210, 95),
-                );
+                painter.rect_filled(sel_rect, 2.0, theme::selection_fill());
             }
 
             painter.galley(
-                pos2(left_x + pad_x, row_y + 2.0),
+                pos2(left_x + pad_x, row_y + 2.5),
                 galley.clone(),
-                Color32::LIGHT_GRAY,
+                theme::INK_CODE,
             );
 
             if let Some(p) = pointer_pos
@@ -577,7 +579,7 @@ impl CodeView {
             painter.rect_stroke(
                 viewport_rect,
                 0.0,
-                Stroke::new(1.0, Color32::from_rgb(70, 90, 120)),
+                Stroke::new(1.0, theme::BORDER_HAIRLINE),
                 StrokeKind::Inside,
             );
         }

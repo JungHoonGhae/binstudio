@@ -8,14 +8,15 @@ use binstudio_db::{
     BinDb, CommentKind, CommitAuthor, DbEvent, FuncId, OverlayOp, OverlaySnapshot, Rva,
 };
 use binstudio_loader::{BinaryArch, BinaryIndex, DecodedInsn, disassemble_slice};
-use egui::{Color32, RichText, Ui, WidgetText};
-use egui_tiles::{Behavior, TileId, Tree, UiResponse};
+use egui::{Color32, HighlightState, RichText, Stroke, Ui, WidgetText};
+use egui_tiles::{Behavior, TileId, Tiles, Tree, UiResponse};
 use tokio::sync::broadcast;
 
 use crate::cfg_canvas::CfgCanvas;
 use crate::code_view::{CodeRowContent, CodeView, StyledSpan};
 use crate::fonts;
 use crate::selection::SelectionSync;
+use crate::theme;
 
 /// Dockable workspace panes inside `BinStudioApp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -42,6 +43,15 @@ pub enum SidebarTab {
     #[default]
     Functions,
     Strings,
+}
+
+/// Structured in-frame activity bar driven by live MCP calls or workspace state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpActivityBanner {
+    pub badge: String,
+    pub headline: String,
+    pub detail: String,
+    pub active_accent: bool,
 }
 
 /// Active disassembly display mode.
@@ -181,10 +191,15 @@ pub struct BinStudioApp {
     pub binary_label: Option<String>,
     pub mcp_endpoint_label: Option<String>,
     pub last_mcp_activity: Option<(u64, String, String)>,
+    pub mcp_banner: Option<McpActivityBanner>,
+    pub show_sidebar_editors: bool,
+    pub show_top_undo_redo: bool,
+    pub sidebar_width: f32,
     pub repaint_notifications: Arc<AtomicU64>,
     pub last_seen_rev: u64,
     pub last_frame_sidebar_names: Vec<String>,
     pub last_frame_pseudocode_lines: Vec<String>,
+    theme_applied: bool,
     repaint_hook_installed: bool,
     db_events: Option<broadcast::Receiver<DbEvent>>,
     cached_func_disasm: Option<CachedFuncDisasm>,
@@ -248,10 +263,15 @@ impl BinStudioApp {
             binary_label: None,
             mcp_endpoint_label: None,
             last_mcp_activity: None,
+            mcp_banner: None,
+            show_sidebar_editors: true,
+            show_top_undo_redo: true,
+            sidebar_width: 216.0,
             repaint_notifications: Arc::new(AtomicU64::new(0)),
             last_seen_rev: 0,
             last_frame_sidebar_names: Vec::new(),
             last_frame_pseudocode_lines: Vec::new(),
+            theme_applied: false,
             repaint_hook_installed: false,
             db_events,
             cached_func_disasm: None,
@@ -264,10 +284,12 @@ impl BinStudioApp {
         }
     }
 
-    /// Construct a new studio shell and eagerly bind `ctx` fonts + `repaint_hook`.
+    /// Construct a new studio shell and eagerly bind `ctx` fonts, theme + `repaint_hook`.
     pub fn with_context(db: Option<Arc<BinDb>>, ctx: &egui::Context) -> Self {
         fonts::install_system_fonts(ctx);
+        theme::apply_urban_dark_theme(ctx);
         let mut app = Self::new(db);
+        app.theme_applied = true;
         app.install_repaint_hook(ctx);
         app
     }
@@ -295,9 +317,30 @@ impl BinStudioApp {
         self.db = Some(db);
     }
 
-    /// Sets the display label for the loaded binary shown in the status bar.
+    /// Sets the display label for the loaded binary shown in the top & bottom bars.
     pub fn set_binary_label(&mut self, label: impl Into<String>) {
         self.binary_label = Some(label.into());
+    }
+
+    /// Configures the horizontal split panes and normalized width shares.
+    pub fn set_workspace_panes(&mut self, panes: Vec<StudioPane>, shares: &[f32]) {
+        let mut tree = Tree::new_horizontal(egui::Id::unique("binstudio_app_tiles"), panes);
+        if let Some(root_id) = tree.root()
+            && let Some(egui_tiles::Tile::Container(egui_tiles::Container::Linear(lin))) =
+                tree.tiles.get_mut(root_id)
+        {
+            for (idx, child) in lin.children.iter().enumerate() {
+                if let Some(&w) = shares.get(idx) {
+                    lin.shares[*child] = w;
+                }
+            }
+        }
+        self.tree = tree;
+    }
+
+    /// Sets or clears the structured bottom MCP activity banner.
+    pub fn set_mcp_banner(&mut self, banner: Option<McpActivityBanner>) {
+        self.mcp_banner = banner;
     }
 
     /// Selects `func_id`, updates `active_rva` to its entry VA, and scrolls Disasm to row 0.
@@ -442,6 +485,10 @@ impl BinStudioApp {
     /// and headless integration tests).
     pub fn render_ui(&mut self, ui: &mut egui::Ui) {
         fonts::install_system_fonts(ui.ctx());
+        if !self.theme_applied {
+            theme::apply_urban_dark_theme(ui.ctx());
+            self.theme_applied = true;
+        }
         self.install_repaint_hook(ui.ctx());
 
         let db_opt = self.db.clone();
@@ -468,73 +515,241 @@ impl BinStudioApp {
         }
 
         // Top Bar
-        egui::Panel::top("binstudio_top_bar").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("BinStudio")
-                        .strong()
-                        .color(Color32::from_rgb(138, 198, 255)),
-                );
-                ui.separator();
-                if let (Some(db), Some(snap)) = (db_opt.as_ref(), snap_opt.as_ref()) {
-                    ui.label(format!(
-                        "{} | {} funcs | {} strings | rev {}",
-                        db.base.arch_label(),
-                        db.base.stats.function_count,
-                        db.base.stats.string_count,
-                        snap.revision
-                    ));
-                    if let Some(fid) = self.sync.active_func {
-                        ui.separator();
-                        let fn_name = snap.func_name(&db.base, fid);
-                        let fn_rva = db.base.function_by_id(fid).map(|f| f.start_va).unwrap_or(0);
-                        ui.label(format!("fn: {fn_name} ({fn_rva:#x})"));
+        egui::Panel::top("binstudio_top_bar")
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_SURFACE)
+                    .inner_margin(egui::Margin::symmetric(12, 7))
+                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (mark_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 12.0), egui::Sense::hover());
+                    let p = ui.painter();
+                    p.rect_stroke(
+                        egui::Rect::from_center_size(mark_rect.center(), egui::vec2(9.0, 9.0)),
+                        1.5,
+                        Stroke::new(1.5, theme::ACCENT),
+                        egui::StrokeKind::Inside,
+                    );
+                    p.rect_filled(
+                        egui::Rect::from_center_size(mark_rect.center(), egui::vec2(3.5, 3.5)),
+                        0.5,
+                        theme::INK_PRIMARY,
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("BinStudio")
+                            .strong()
+                            .size(13.5)
+                            .color(theme::INK_PRIMARY),
+                    );
+                    ui.label(RichText::new("·").color(theme::INK_MUTED));
+                    if let (Some(db), Some(snap)) = (db_opt.as_ref(), snap_opt.as_ref()) {
+                        let bin_name = self.binary_label.as_deref().unwrap_or("binary");
+                        ui.label(
+                            RichText::new(format!(
+                                "{bin_name} ({}) · {} functions · indexed {:.1} ms · Zero Java · 60fps",
+                                db.base.arch_label(),
+                                db.base.stats.function_count,
+                                db.base.timings.total_ms,
+                            ))
+                            .size(12.0)
+                            .color(theme::INK_SECONDARY),
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.mcp_endpoint_label.is_some() {
+                                egui::Frame::NONE
+                                    .fill(theme::ACCENT_BG)
+                                    .stroke(Stroke::new(1.0, theme::ACCENT_BORDER))
+                                    .corner_radius(4.0)
+                                    .inner_margin(egui::Margin::symmetric(8, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("MCP LIVE · rev {}", snap.revision))
+                                                .small()
+                                                .strong()
+                                                .monospace()
+                                                .color(theme::ACCENT),
+                                        );
+                                    });
+                            }
+                            if self.show_top_undo_redo {
+                                if ui
+                                    .add_enabled(db.can_redo(), egui::Button::new("Redo"))
+                                    .clicked()
+                                {
+                                    match db.redo() {
+                                        Ok(_) => self.status_message = None,
+                                        Err(err) => {
+                                            self.status_message = Some(format!("Redo error: {err}"))
+                                        }
+                                    }
+                                }
+                                if ui
+                                    .add_enabled(db.can_undo(), egui::Button::new("Undo"))
+                                    .clicked()
+                                {
+                                    match db.undo() {
+                                        Ok(_) => self.status_message = None,
+                                        Err(err) => {
+                                            self.status_message = Some(format!("Undo error: {err}"))
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(ref msg) = self.status_message {
+                                ui.label(RichText::new(msg).small().color(theme::ACCENT_SOFT));
+                            }
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new("No binary loaded - pass <binary> on CLI")
+                                .size(12.0)
+                                .color(theme::INK_SECONDARY),
+                        );
                     }
-                    if let Some(rva) = self.sync.active_rva {
-                        ui.separator();
-                        ui.label(format!("rva: {rva:#x}"));
-                    }
-                    if let Some(lod) = self.cfg_canvas.snapshot.lod {
-                        ui.separator();
-                        ui.label(format!("LOD: {lod:?}"));
-                    }
-                    ui.separator();
-                    if ui
-                        .add_enabled(db.can_undo(), egui::Button::new("Undo"))
-                        .clicked()
-                    {
-                        match db.undo() {
-                            Ok(_) => self.status_message = None,
-                            Err(err) => self.status_message = Some(format!("Undo error: {err}")),
-                        }
-                    }
-                    if ui
-                        .add_enabled(db.can_redo(), egui::Button::new("Redo"))
-                        .clicked()
-                    {
-                        match db.redo() {
-                            Ok(_) => self.status_message = None,
-                            Err(err) => self.status_message = Some(format!("Redo error: {err}")),
-                        }
-                    }
+                });
+            });
+
+        // Bottom MCP Activity Bar (Edge-to-edge for clear storytelling & live status)
+        let banner_accent = self.mcp_banner.as_ref().is_some_and(|b| b.active_accent)
+            || self.last_mcp_activity.is_some();
+        let bottom_stroke = if banner_accent {
+            theme::ACCENT_BORDER
+        } else {
+            theme::BORDER_HAIRLINE
+        };
+        let bottom_margin = if self.mcp_banner.is_some() {
+            egui::Margin::symmetric(12, 8)
+        } else {
+            egui::Margin::symmetric(12, 5)
+        };
+        egui::Panel::bottom("binstudio_status_bar")
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_SURFACE)
+                    .inner_margin(bottom_margin)
+                    .stroke(Stroke::new(1.0, bottom_stroke)),
+            )
+            .show(ui, |ui| {
+                if let Some(ref banner) = self.mcp_banner {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            let pill_fill = if banner.active_accent {
+                                theme::ACCENT_BG
+                            } else {
+                                theme::BG_ELEVATED
+                            };
+                            let pill_stroke = if banner.active_accent {
+                                theme::ACCENT
+                            } else {
+                                theme::BORDER_HAIRLINE
+                            };
+                            let pill_fg = if banner.active_accent {
+                                theme::ACCENT
+                            } else {
+                                theme::INK_SECONDARY
+                            };
+                            egui::Frame::NONE
+                                .fill(pill_fill)
+                                .stroke(Stroke::new(1.0, pill_stroke))
+                                .corner_radius(4.0)
+                                .inner_margin(egui::Margin::symmetric(7, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(&banner.badge)
+                                            .size(11.2)
+                                            .strong()
+                                            .monospace()
+                                            .color(pill_fg),
+                                    );
+                                });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(&banner.headline)
+                                    .size(13.0)
+                                    .strong()
+                                    .color(theme::INK_PRIMARY),
+                            );
+                        });
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(&banner.detail)
+                                .size(11.8)
+                                .monospace()
+                                .color(if banner.active_accent {
+                                    theme::ACCENT_SOFT
+                                } else {
+                                    theme::INK_SECONDARY
+                                }),
+                        );
+                    });
                 } else {
-                    ui.label("No binary loaded - pass <binary> on CLI");
-                }
-                if let Some(ref ep) = self.mcp_endpoint_label {
-                    ui.separator();
-                    let short_ep = ep.strip_prefix("http://").unwrap_or(ep);
-                    ui.label(format!("MCP: {short_ep}"));
-                }
-                if let Some(ref msg) = self.status_message {
-                    ui.separator();
-                    ui.colored_label(Color32::from_rgb(240, 198, 116), msg);
+                    ui.horizontal(|ui| {
+                        if let (Some(db), Some(snap)) = (db_opt.as_ref(), snap_opt.as_ref()) {
+                            let bin_name = self.binary_label.as_deref().unwrap_or("binary");
+                            ui.label(
+                                RichText::new(format!(
+                                    "{bin_name} ({}) · indexed in {:.1} ms · WAL rev {}",
+                                    db.base.arch_label(),
+                                    db.base.timings.total_ms,
+                                    snap.revision,
+                                ))
+                                .small()
+                                .color(theme::INK_SECONDARY),
+                            );
+                        } else {
+                            ui.label(RichText::new("Ready").small().color(theme::INK_SECONDARY));
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some((rev, ref agent, ref summary)) = self.last_mcp_activity {
+                                egui::Frame::NONE
+                                    .fill(theme::ACCENT_BG)
+                                    .stroke(Stroke::new(1.0, theme::ACCENT_BORDER))
+                                    .corner_radius(4.0)
+                                    .inner_margin(egui::Margin::symmetric(8, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "MCP SYNC (1 frame) · rev {rev} · {agent}: {summary}"
+                                            ))
+                                            .small()
+                                            .strong()
+                                            .color(theme::ACCENT),
+                                        );
+                                    });
+                            } else if self.mcp_endpoint_label.is_some() {
+                                egui::Frame::NONE
+                                    .fill(theme::BG_ELEVATED)
+                                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE))
+                                    .corner_radius(4.0)
+                                    .inner_margin(egui::Margin::symmetric(8, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("MCP LIVE · waiting for agent call")
+                                                .small()
+                                                .color(theme::INK_SECONDARY),
+                                        );
+                                    });
+                            }
+                        });
+                    });
                 }
             });
-        });
 
-        // Left Symbol Sidebar (Functions / Strings + Interactive Rename & Comment)
+        // Left Symbol Sidebar (Functions / Strings + Optional Interactive Rename & Comment)
         egui::Panel::left("binstudio_functions_panel")
-            .default_size(216.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_SURFACE)
+                    .inner_margin(egui::Margin::symmetric(8, 8))
+                    .stroke(Stroke::new(1.0, theme::BORDER_HAIRLINE)),
+            )
+            .default_size(self.sidebar_width)
             .resizable(true)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -552,7 +767,11 @@ impl BinStudioApp {
                 self.last_frame_sidebar_names.clear();
                 if let (Some(db), Some(snap)) = (db_opt.as_ref(), snap_opt.as_ref()) {
                     self.refresh_sidebar_cache(&db.base, snap);
-                    let list_h = (ui.available_height() - 150.0).max(120.0);
+                    let list_h = if self.show_sidebar_editors {
+                        (ui.available_height() - 150.0).max(120.0)
+                    } else {
+                        ui.available_height().max(120.0)
+                    };
 
                     match self.sidebar_tab {
                         SidebarTab::Functions => {
@@ -568,8 +787,20 @@ impl BinStudioApp {
                                     for idx in range {
                                         let (id, rva, ref name) = self.sidebar_func_rows[idx];
                                         let selected = self.sync.active_func == Some(id);
-                                        let label = format!("{rva:#x}  {name}");
-                                        if ui.selectable_label(selected, label).clicked() {
+                                        let label = if self.show_sidebar_editors {
+                                            format!("{rva:#x}  {name}")
+                                        } else {
+                                            format!("{:x}  {name}", rva & 0xffff_ffff)
+                                        };
+                                        let text = RichText::new(label)
+                                            .monospace()
+                                            .size(11.6)
+                                            .color(if selected {
+                                                theme::ACCENT
+                                            } else {
+                                                theme::INK_CODE
+                                            });
+                                        if ui.selectable_label(selected, text).clicked() {
                                             clicked_func = Some((id, rva));
                                         }
                                     }
@@ -595,7 +826,15 @@ impl BinStudioApp {
                                         let selected = self.sync.active_rva == Some(rva);
                                         let preview: String = val.chars().take(36).collect();
                                         let label = format!("{rva:#x}  {preview:?}");
-                                        if ui.selectable_label(selected, label).clicked() {
+                                        let text = RichText::new(label)
+                                            .monospace()
+                                            .size(11.6)
+                                            .color(if selected {
+                                                theme::ACCENT
+                                            } else {
+                                                theme::INK_CODE
+                                            });
+                                        if ui.selectable_label(selected, text).clicked() {
                                             clicked_str = Some(rva);
                                         }
                                     }
@@ -609,66 +848,68 @@ impl BinStudioApp {
                         }
                     }
 
-                    ui.separator();
-                    ui.label("Rename Active Function:");
-                    let rename_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.rename_draft)
-                            .id(egui::Id::unique("rename_function_input"))
-                            .hint_text("new_function_name")
-                            .desired_width(f32::INFINITY),
-                    );
-                    let rename_submitted = (rename_resp.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                        || ui.button("Apply Rename").clicked();
-                    if rename_submitted
-                        && let Some(fid) = self.sync.active_func
-                        && let Some(rec) = db.base.function_by_id(fid)
-                    {
-                        let trimmed = self.rename_draft.trim().to_string();
-                        if !trimmed.is_empty() {
+                    if self.show_sidebar_editors {
+                        ui.separator();
+                        ui.label("Rename Active Function:");
+                        let rename_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.rename_draft)
+                                .id(egui::Id::unique("rename_function_input"))
+                                .hint_text("new_function_name")
+                                .desired_width(f32::INFINITY),
+                        );
+                        let rename_submitted = (rename_resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                            || ui.button("Apply Rename").clicked();
+                        if rename_submitted
+                            && let Some(fid) = self.sync.active_func
+                            && let Some(rec) = db.base.function_by_id(fid)
+                        {
+                            let trimmed = self.rename_draft.trim().to_string();
+                            if !trimmed.is_empty() {
+                                match db.commit_batch(
+                                    CommitAuthor::User,
+                                    vec![OverlayOp::RenameFunction {
+                                        rva: rec.start_va,
+                                        name: trimmed,
+                                    }],
+                                ) {
+                                    Ok(_) => self.status_message = None,
+                                    Err(err) => {
+                                        self.status_message = Some(format!("Rename error: {err}"));
+                                    }
+                                }
+                            }
+                        }
+
+                        ui.add_space(4.0);
+                        ui.label("Comment @ active RVA (UTF-8 / IME):");
+                        let comment_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.comment_draft)
+                                .id(egui::Id::unique("korean_comment_input"))
+                                .hint_text("키 스케줄 초기화...")
+                                .desired_width(f32::INFINITY),
+                        );
+                        let comment_submitted = (comment_resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                            || ui.button("Apply Comment").clicked();
+                        if comment_submitted && let Some(rva) = self.sync.active_rva {
+                            let text = if self.comment_draft.trim().is_empty() {
+                                None
+                            } else {
+                                Some(self.comment_draft.clone())
+                            };
                             match db.commit_batch(
                                 CommitAuthor::User,
-                                vec![OverlayOp::RenameFunction {
-                                    rva: rec.start_va,
-                                    name: trimmed,
+                                vec![OverlayOp::SetComment {
+                                    rva,
+                                    text,
+                                    kind: CommentKind::Line,
                                 }],
                             ) {
                                 Ok(_) => self.status_message = None,
                                 Err(err) => {
-                                    self.status_message = Some(format!("Rename error: {err}"));
+                                    self.status_message = Some(format!("Comment error: {err}"));
                                 }
-                            }
-                        }
-                    }
-
-                    ui.add_space(4.0);
-                    ui.label("Comment @ active RVA (UTF-8 / IME):");
-                    let comment_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.comment_draft)
-                            .id(egui::Id::unique("korean_comment_input"))
-                            .hint_text("키 스케줄 초기화...")
-                            .desired_width(f32::INFINITY),
-                    );
-                    let comment_submitted = (comment_resp.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                        || ui.button("Apply Comment").clicked();
-                    if comment_submitted && let Some(rva) = self.sync.active_rva {
-                        let text = if self.comment_draft.trim().is_empty() {
-                            None
-                        } else {
-                            Some(self.comment_draft.clone())
-                        };
-                        match db.commit_batch(
-                            CommitAuthor::User,
-                            vec![OverlayOp::SetComment {
-                                rva,
-                                text,
-                                kind: CommentKind::Line,
-                            }],
-                        ) {
-                            Ok(_) => self.status_message = None,
-                            Err(err) => {
-                                self.status_message = Some(format!("Comment error: {err}"));
                             }
                         }
                     }
@@ -676,64 +917,6 @@ impl BinStudioApp {
                     ui.label("Open a Mach-O, ELF, or PE binary from CLI args.");
                 }
             });
-
-        // Compact Bottom Status Bar (Load Timing, WAL Rev, Live MCP Sync Indicator)
-        egui::Panel::bottom("binstudio_status_bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if let (Some(db), Some(snap)) = (db_opt.as_ref(), snap_opt.as_ref()) {
-                    let bin_name = self.binary_label.as_deref().unwrap_or("binary");
-                    ui.label(
-                        RichText::new(format!(
-                            "{bin_name} ({}) | indexed in {:.1} ms | WAL rev {}",
-                            db.base.arch_label(),
-                            db.base.timings.total_ms,
-                            snap.revision,
-                        ))
-                        .small()
-                        .color(Color32::from_rgb(154, 166, 186)),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new("Ready")
-                            .small()
-                            .color(Color32::from_rgb(154, 166, 186)),
-                    );
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some((rev, ref agent, ref summary)) = self.last_mcp_activity {
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgb(12, 62, 45))
-                            .stroke(egui::Stroke::new(1.0, Color32::from_rgb(34, 197, 94)))
-                            .corner_radius(4.0)
-                            .inner_margin(egui::Margin::symmetric(8, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "MCP SYNC (1 frame) | rev {rev} | {agent}: {summary}"
-                                    ))
-                                    .small()
-                                    .strong()
-                                    .color(Color32::from_rgb(167, 243, 208)),
-                                );
-                            });
-                    } else if self.mcp_endpoint_label.is_some() {
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgb(20, 42, 66))
-                            .stroke(egui::Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
-                            .corner_radius(4.0)
-                            .inner_margin(egui::Margin::symmetric(8, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("MCP LIVE | waiting for agent call")
-                                        .small()
-                                        .color(Color32::from_rgb(186, 230, 253)),
-                                );
-                            });
-                    }
-                });
-            });
-        });
 
         // Pre-populate per-pane backing data outside `StudioBehavior` borrow conflicts.
         if let Some(ref db) = db_opt {
@@ -758,21 +941,23 @@ impl BinStudioApp {
         let func_disasm_ref = self.cached_func_disasm.as_ref();
         let linear_ref = self.linear_index.as_ref();
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            let mut behavior = StudioBehavior {
-                db: db_opt.as_ref(),
-                snap: snap_ref,
-                sync: &mut self.sync,
-                disasm_mode: &mut self.disasm_mode,
-                cfg_canvas: &mut self.cfg_canvas,
-                disasm_view: &mut self.disasm_view,
-                pseudocode_view: &mut self.pseudocode_view,
-                func_disasm: func_disasm_ref,
-                linear_index: linear_ref,
-                pseudocode_lines_out: &mut self.last_frame_pseudocode_lines,
-            };
-            tree.ui(&mut behavior, ui);
-        });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(theme::BG_CANVAS))
+            .show(ui, |ui| {
+                let mut behavior = StudioBehavior {
+                    db: db_opt.as_ref(),
+                    snap: snap_ref,
+                    sync: &mut self.sync,
+                    disasm_mode: &mut self.disasm_mode,
+                    cfg_canvas: &mut self.cfg_canvas,
+                    disasm_view: &mut self.disasm_view,
+                    pseudocode_view: &mut self.pseudocode_view,
+                    func_disasm: func_disasm_ref,
+                    linear_index: linear_ref,
+                    pseudocode_lines_out: &mut self.last_frame_pseudocode_lines,
+                };
+                tree.ui(&mut behavior, ui);
+            });
 
         self.tree = tree;
 
@@ -809,9 +994,68 @@ impl Behavior<StudioPane> for StudioBehavior<'_> {
         pane.title().into()
     }
 
+    fn tab_bar_color(&self, _visuals: &egui::Visuals) -> Color32 {
+        theme::BG_SURFACE
+    }
+
+    fn tab_bg_color(
+        &self,
+        _visuals: &egui::Visuals,
+        _tiles: &Tiles<StudioPane>,
+        _tile_id: TileId,
+        state: &egui_tiles::TabState,
+    ) -> Color32 {
+        if state.active {
+            theme::BG_CANVAS
+        } else {
+            Color32::TRANSPARENT
+        }
+    }
+
+    fn tab_outline_stroke(
+        &self,
+        _visuals: &egui::Visuals,
+        _tiles: &Tiles<StudioPane>,
+        _tile_id: TileId,
+        state: &egui_tiles::TabState,
+    ) -> Stroke {
+        if state.active {
+            Stroke::new(1.0, theme::BORDER_HAIRLINE)
+        } else {
+            Stroke::NONE
+        }
+    }
+
+    fn tab_bar_hline_stroke(&self, _visuals: &egui::Visuals) -> Stroke {
+        Stroke::new(1.0, theme::BORDER_HAIRLINE)
+    }
+
+    fn tab_text_color(
+        &self,
+        _visuals: &egui::Visuals,
+        _tiles: &Tiles<StudioPane>,
+        _tile_id: TileId,
+        state: &egui_tiles::TabState,
+    ) -> Color32 {
+        if state.active {
+            theme::INK_PRIMARY
+        } else {
+            theme::INK_SECONDARY
+        }
+    }
+
+    fn resize_stroke(&self, ui: &Ui, resize_id: egui::Id, resize_state: HighlightState) -> Stroke {
+        ui.resize_line_stroke(
+            resize_id,
+            resize_state,
+            Stroke::new(self.gap_width(ui.style()), theme::BORDER_HAIRLINE),
+        )
+    }
+
     fn pane_ui(&mut self, ui: &mut Ui, _tile_id: TileId, pane: &mut StudioPane) -> UiResponse {
         egui::Frame::NONE
-            .inner_margin(egui::Margin::symmetric(6, 4))
+            .fill(theme::BG_CANVAS)
+            .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
                 self.render_pane_contents(ui, pane);
             });
@@ -834,12 +1078,15 @@ impl StudioBehavior<'_> {
                             self.cfg_canvas.fit_active_func(func_id);
                         }
                         if self.cfg_canvas.snapshot.lod.is_some() {
-                            ui.label(format!(
-                                "{} blk · {} edge · {:.2}x",
-                                self.cfg_canvas.snapshot.total_blocks,
-                                self.cfg_canvas.snapshot.total_edges,
-                                self.cfg_canvas.snapshot.zoom,
-                            ));
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} blocks · {} edges · {:.2}x",
+                                    self.cfg_canvas.snapshot.total_blocks,
+                                    self.cfg_canvas.snapshot.total_edges,
+                                    self.cfg_canvas.snapshot.zoom,
+                                ))
+                                .color(theme::INK_SECONDARY),
+                            );
                         }
                     });
                     ui.separator();
@@ -937,10 +1184,17 @@ impl StudioBehavior<'_> {
                 };
                 let fn_name = snap.func_name(db.base.as_ref(), func_id);
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong("C Pseudocode");
-                    ui.separator();
                     ui.label(
-                        RichText::new(fn_name.as_ref()).color(Color32::from_rgb(138, 198, 255)),
+                        RichText::new("C Pseudocode")
+                            .strong()
+                            .color(theme::INK_PRIMARY),
+                    );
+                    ui.label(RichText::new("·").color(theme::INK_MUTED));
+                    ui.label(
+                        RichText::new(fn_name.as_ref())
+                            .monospace()
+                            .strong()
+                            .color(theme::ACCENT),
                     );
                 });
                 ui.separator();
@@ -987,11 +1241,11 @@ fn format_func_header_row(
     let mut spans = vec![
         StyledSpan {
             text: format!("{start_va:#x}  "),
-            color: Color32::from_rgb(120, 134, 158),
+            color: theme::INK_MUTED,
         },
         StyledSpan {
             text: format!("fn {fn_name}"),
-            color: Color32::from_rgb(138, 198, 255),
+            color: theme::ACCENT,
         },
     ];
     if let Some(cmt) = plate {
@@ -999,7 +1253,7 @@ fn format_func_header_row(
         plain_text.push_str(&suffix);
         spans.push(StyledSpan {
             text: suffix,
-            color: Color32::from_rgb(128, 203, 140),
+            color: theme::ACCENT_SOFT,
         });
     }
     CodeRowContent {
@@ -1017,9 +1271,11 @@ fn format_insn_row(
 ) -> CodeRowContent {
     let bytes_hex = insn.bytes_hex();
     let mut operands = insn.operands.clone();
+    let mut is_named_call = false;
     if let Some(target_va) = insn.call_target
         && let Some(target_name) = snap.func_name_at(base, target_va)
     {
+        is_named_call = !target_name.starts_with("sub_");
         operands = target_name.into_owned();
     }
 
@@ -1031,19 +1287,23 @@ fn format_insn_row(
     let mut spans = vec![
         StyledSpan {
             text: format!("{:#x}  ", insn.va),
-            color: Color32::from_rgb(120, 134, 158),
+            color: theme::INK_MUTED,
         },
         StyledSpan {
             text: format!("{:<9}", bytes_hex),
-            color: Color32::from_rgb(100, 110, 128),
+            color: theme::INK_MUTED,
         },
         StyledSpan {
             text: format!("{:<7}", insn.mnemonic),
-            color: Color32::from_rgb(240, 198, 116),
+            color: theme::INK_PRIMARY,
         },
         StyledSpan {
             text: operands,
-            color: Color32::from_rgb(214, 222, 235),
+            color: if is_named_call {
+                theme::ACCENT_SOFT
+            } else {
+                theme::INK_CODE
+            },
         },
     ];
     if let Some(cmt_text) = comment {
@@ -1051,7 +1311,7 @@ fn format_insn_row(
         plain_text.push_str(&suffix);
         spans.push(StyledSpan {
             text: suffix,
-            color: Color32::from_rgb(128, 203, 140),
+            color: theme::ACCENT_SOFT,
         });
     }
 
@@ -1066,27 +1326,39 @@ fn format_insn_row(
 fn format_pseudocode_row(idx: usize, rva: Option<Rva>, text: &str) -> CodeRowContent {
     let mut spans = vec![StyledSpan {
         text: format!("{:>3} │ ", idx + 1),
-        color: Color32::from_rgb(100, 110, 128),
+        color: theme::INK_MUTED,
     }];
     let trimmed = text.trim_start();
+    let is_signature = trimmed.contains('(')
+        && trimmed.ends_with('{')
+        && !trimmed.starts_with("if ")
+        && !trimmed.starts_with("while ")
+        && !trimmed.starts_with("for ")
+        && !trimmed.starts_with("do ");
+    let code_color = if is_signature {
+        theme::INK_PRIMARY
+    } else {
+        theme::INK_CODE
+    };
+
     if trimmed.starts_with("//") {
         spans.push(StyledSpan {
             text: text.to_string(),
-            color: Color32::from_rgb(128, 203, 140),
+            color: theme::ACCENT_SOFT,
         });
     } else if let Some(cmt_pos) = text.find(" // ") {
         spans.push(StyledSpan {
             text: text[..cmt_pos].to_string(),
-            color: Color32::from_rgb(218, 226, 240),
+            color: code_color,
         });
         spans.push(StyledSpan {
             text: text[cmt_pos..].to_string(),
-            color: Color32::from_rgb(128, 203, 140),
+            color: theme::ACCENT_SOFT,
         });
     } else {
         spans.push(StyledSpan {
             text: text.to_string(),
-            color: Color32::from_rgb(218, 226, 240),
+            color: code_color,
         });
     }
     CodeRowContent {
