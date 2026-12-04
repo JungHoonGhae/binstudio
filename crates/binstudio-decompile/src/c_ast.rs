@@ -960,32 +960,26 @@ fn get_child_mut_by_path<'a>(expr: &'a mut CExpr, path: &[usize]) -> Option<&'a 
     Some(cur)
 }
 
+/// The C type a temporary needs to hold `e`. Each operand's type is inferred once, so the time is
+/// linear in the size of `e`, which can be a deep tree (a chain of selects in an unrolled loop).
 fn infer_temp_c_type(e: &CExpr, var_types: &FxHashMap<String, String>) -> String {
-    if let CExpr::Binary { op, lhs, rhs } = e
-        && let Some(ty) = int128_result_type(*op, lhs, rhs, var_types)
-    {
-        return ty;
-    }
-    let ptr_ty_of = |expr: &CExpr| -> Option<String> {
-        let ty = infer_temp_c_type(expr, var_types);
-        ty.ends_with('*').then_some(ty)
-    };
-    let fp_ty_of = |lhs: &CExpr, rhs: &CExpr| -> Option<String> {
-        let lt = infer_temp_c_type(lhs, var_types);
-        let rt = infer_temp_c_type(rhs, var_types);
-        if lt == "double" || rt == "double" {
-            Some("double".to_string())
-        } else if lt == "float" || rt == "float" {
-            Some("float".to_string())
-        } else {
-            None
-        }
+    let int64 = || "int64_t".to_string();
+    // A pointer among `ptr_tys` makes a pointer; else `double` or `float` among `fp_tys` makes
+    // that type.
+    let ptr_or_fp = |ptr_tys: &[&String], fp_tys: &[&String]| -> Option<String> {
+        ptr_tys
+            .iter()
+            .find(|ty| ty.ends_with('*'))
+            .map(|ty| (*ty).clone())
+            .or_else(|| {
+                ["double", "float"]
+                    .into_iter()
+                    .find(|fp| fp_tys.iter().any(|ty| ty == fp))
+                    .map(str::to_string)
+            })
     };
     match e {
-        CExpr::Var(name) => var_types
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| "int64_t".to_string()),
+        CExpr::Var(name) => var_types.get(name).cloned().unwrap_or_else(int64),
         CExpr::FloatLit(s) => {
             if s.ends_with('f') {
                 "float".to_string()
@@ -995,30 +989,25 @@ fn infer_temp_c_type(e: &CExpr, var_types: &FxHashMap<String, String>) -> String
         }
         CExpr::StrLit(_) => "const char *".to_string(),
         CExpr::Cast { c_type, .. } => c_type.clone(),
-        CExpr::Binary {
-            op: CBinOp::Add,
-            lhs,
-            rhs,
-        } => ptr_ty_of(lhs)
-            .or_else(|| ptr_ty_of(rhs))
-            .or_else(|| fp_ty_of(lhs, rhs))
-            .unwrap_or_else(|| "int64_t".to_string()),
-        CExpr::Binary {
-            op: CBinOp::Sub,
-            lhs,
-            rhs,
-        } => ptr_ty_of(lhs)
-            .or_else(|| fp_ty_of(lhs, rhs))
-            .unwrap_or_else(|| "int64_t".to_string()),
-        CExpr::Binary {
-            op: CBinOp::Mul | CBinOp::Div,
-            lhs,
-            rhs,
-        } => fp_ty_of(lhs, rhs).unwrap_or_else(|| "int64_t".to_string()),
-        CExpr::Cond { t_val, f_val, .. } => ptr_ty_of(t_val)
-            .or_else(|| ptr_ty_of(f_val))
-            .or_else(|| fp_ty_of(t_val, f_val))
-            .unwrap_or_else(|| "int64_t".to_string()),
+        CExpr::Binary { op, lhs, rhs } => {
+            let lt = infer_temp_c_type(lhs, var_types);
+            let rt = infer_temp_c_type(rhs, var_types);
+            if let Some(ty) = int128_result_type(*op, &lt, &rt) {
+                return ty;
+            }
+            match op {
+                CBinOp::Add => ptr_or_fp(&[&lt, &rt], &[&lt, &rt]),
+                CBinOp::Sub => ptr_or_fp(&[&lt], &[&lt, &rt]),
+                CBinOp::Mul | CBinOp::Div => ptr_or_fp(&[], &[&lt, &rt]),
+                _ => None,
+            }
+            .unwrap_or_else(int64)
+        }
+        CExpr::Cond { t_val, f_val, .. } => {
+            let tt = infer_temp_c_type(t_val, var_types);
+            let ft = infer_temp_c_type(f_val, var_types);
+            ptr_or_fp(&[&tt, &ft], &[&tt, &ft]).unwrap_or_else(int64)
+        }
         CExpr::Unary {
             op: CUnOp::Neg,
             inner,
@@ -1027,29 +1016,24 @@ fn infer_temp_c_type(e: &CExpr, var_types: &FxHashMap<String, String>) -> String
             if it == "float" || it == "double" {
                 it
             } else {
-                "int64_t".to_string()
+                int64()
             }
         }
         CExpr::Unary {
             op: CUnOp::AddrOf, ..
         } => "void *".to_string(),
-        _ => "int64_t".to_string(),
+        _ => int64(),
     }
 }
 
-/// The type of `lhs op rhs` when an operand is a 128-bit integer, as in the product inside a high
-/// multiply: the usual arithmetic conversions make the result that type (for a shift, the left
-/// operand's). A temporary declared narrower would drop the high half.
-fn int128_result_type(
-    op: CBinOp,
-    lhs: &CExpr,
-    rhs: &CExpr,
-    var_types: &FxHashMap<String, String>,
-) -> Option<String> {
-    let is_int128 = |ty: &String| ty.ends_with("__int128");
-    let lt = infer_temp_c_type(lhs, var_types);
+/// The type of `lhs op rhs`, of operand types `lt` and `rt`, when an operand is a 128-bit
+/// integer, as in the product inside a high multiply: the usual arithmetic conversions make the
+/// result that type (for a shift, the left operand's). A temporary declared narrower would drop
+/// the high half.
+fn int128_result_type(op: CBinOp, lt: &str, rt: &str) -> Option<String> {
+    let is_int128 = |ty: &&str| ty.ends_with("__int128");
     match op {
-        CBinOp::Shl | CBinOp::Shr => is_int128(&lt).then_some(lt),
+        CBinOp::Shl | CBinOp::Shr => is_int128(&lt).then(|| lt.to_string()),
         CBinOp::Add
         | CBinOp::Sub
         | CBinOp::Mul
@@ -1057,10 +1041,11 @@ fn int128_result_type(
         | CBinOp::Mod
         | CBinOp::BitAnd
         | CBinOp::BitOr
-        | CBinOp::BitXor => [lt, infer_temp_c_type(rhs, var_types)]
+        | CBinOp::BitXor => [lt, rt]
             .into_iter()
             .filter(is_int128)
-            .max_by_key(|ty| ty.starts_with("unsigned")),
+            .max_by_key(|ty| ty.starts_with("unsigned"))
+            .map(str::to_string),
         _ => None,
     }
 }
@@ -1330,6 +1315,36 @@ pub fn escape_c_string(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chain of selects, as an unrolled loop of `csel` makes, gets the type of its operands in
+    /// time linear in its depth. Inferring each operand twice per level made it exponential.
+    #[test]
+    fn test_temp_type_of_deep_select_chain_is_linear() {
+        let mut var_types = FxHashMap::default();
+        var_types.insert("p".to_string(), "uint8_t *".to_string());
+        var_types.insert("x".to_string(), "double".to_string());
+        let mut ptr_chain = CExpr::Var("p".into());
+        let mut fp_chain = CExpr::Var("x".into());
+        for i in 0..64 {
+            let cond = Box::new(CExpr::Var(format!("c{i}")));
+            ptr_chain = CExpr::Cond {
+                cond: cond.clone(),
+                t_val: Box::new(ptr_chain),
+                f_val: Box::new(CExpr::IntLit(0)),
+            };
+            fp_chain = CExpr::Binary {
+                op: CBinOp::Add,
+                lhs: Box::new(CExpr::Cond {
+                    cond,
+                    t_val: Box::new(fp_chain),
+                    f_val: Box::new(CExpr::Var(format!("y{i}"))),
+                }),
+                rhs: Box::new(CExpr::IntLit(1)),
+            };
+        }
+        assert_eq!(infer_temp_c_type(&ptr_chain, &var_types), "uint8_t *");
+        assert_eq!(infer_temp_c_type(&fp_chain, &var_types), "double");
+    }
 
     #[test]
     fn test_parallel_phi_copy_cycle_uses_tmp() {
