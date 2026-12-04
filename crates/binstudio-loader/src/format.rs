@@ -1,5 +1,6 @@
 //! Zero-copy Mach-O, ELF, and PE container parsing and stub resolution.
 
+use std::collections::hash_map::Entry;
 use std::ops::Range;
 use std::path::Path;
 
@@ -373,6 +374,7 @@ fn parse_macho<'data>(
     let mut text_vmaddr: u64 = 0;
     let mut func_starts_cmd = None;
     let mut chained_cmd = None;
+    let mut dyld_info_cmd = None;
     let mut dysymtab_cmd = None;
 
     let mut cmds = macho
@@ -406,6 +408,11 @@ fn parse_macho<'data>(
             .map_err(|e| LoaderError::Parse(format!("chained_fixups: {e}")))?
         {
             chained_cmd = Some(cf);
+        } else if let Some(di) = cmd
+            .dyld_info()
+            .map_err(|e| LoaderError::Parse(format!("dyld_info: {e}")))?
+        {
+            dyld_info_cmd = Some(di);
         } else if let Ok(LoadCommandVariant::LinkeditData(le)) = cmd.variant()
             && le.cmd.get(endian) == macho::LC_FUNCTION_STARTS
         {
@@ -540,6 +547,44 @@ fn parse_macho<'data>(
                             _ => {}
                         }
                     }
+                }
+            }
+        }
+    }
+    // Without chained fixups (x86_64 linked for macOS 12 or earlier, or arm64 linked with
+    // `-undefined dynamic_lookup`), the `LC_DYLD_INFO(_ONLY)` opcodes name the import that dyld
+    // binds at each location. A segment index counts every `LC_SEGMENT_64`, as
+    // `segments_vm_and_bytes` does. A repeat count in the opcodes comes from the file, so each
+    // stream stops after as many binds as the file has pointer-sized words, and the symbol names
+    // copied stop at `MAX_BIND_NAME_BYTES`.
+    if let Some(di) = dyld_info_cmd {
+        const MAX_BIND_NAME_BYTES: usize = 64 << 20;
+        let max_binds = slice_data.len() / 8;
+        let mut name_bytes = 0usize;
+        'streams: for binds in [
+            di.binds(endian, slice_data, 8),
+            di.weak_binds(endian, slice_data, 8),
+            di.lazy_binds(endian, slice_data, 8),
+        ] {
+            let Ok(mut binds) = binds else {
+                continue;
+            };
+            let mut seen = 0usize;
+            while seen < max_binds
+                && let Ok(Some(b)) = binds.next()
+            {
+                seen += 1;
+                if let Some(&(seg_vmaddr, seg_bytes)) =
+                    segments_vm_and_bytes.get(b.segment_index as usize)
+                    && b.segment_offset < seg_bytes.len() as u64
+                    && let Some(va) = seg_vmaddr.checked_add(b.segment_offset)
+                    && let Entry::Vacant(slot) = imports_by_got_va.entry(va)
+                {
+                    name_bytes += b.symbol.len();
+                    if name_bytes > MAX_BIND_NAME_BYTES {
+                        break 'streams;
+                    }
+                    slot.insert(String::from_utf8_lossy(b.symbol).into_owned());
                 }
             }
         }
