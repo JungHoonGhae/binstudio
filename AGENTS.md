@@ -20,4 +20,4 @@ Canonical five-role triage label mapping (`needs-triage`, `needs-info`, `ready-f
 
 ### Domain docs
 
-Single-context layout (`GLOSSARY.md` at repo root + `docs/adr/`). See `docs/agents/domain.md`.
+Single-context layout: `GLOSSARY.md` at the repo root and `docs/adr/`, both created on first use. See `docs/agents/domain.md`.

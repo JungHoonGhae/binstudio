@@ -40,7 +40,7 @@ crates/binstudio-oracle      Multi-arch C corpus builder and regression scorer (
 crates/binstudio-app          GPU studio (`binstudio-app`) built with eframe/egui 0.38 and wgpu 30
 ```
 
-Read `AGENTS.md`, `GLOSSARY.md`, and `docs/adr/` before modifying loader, IR, UI, or MCP interfaces. Keep `spikes/` untouched and excluded from workspace members.
+Read `AGENTS.md` before modifying loader, IR, UI, or MCP interfaces. Keep `spikes/` untouched and excluded from workspace members.
 
 ### Non-negotiable dependency and licensing rules
 
