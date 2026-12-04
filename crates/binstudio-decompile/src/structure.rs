@@ -542,7 +542,7 @@ impl<'a> StructCtx<'a> {
             }
             SsaOp::InitialSaved(reg) => CExpr::Var(format!("saved_r{reg}")),
             SsaOp::EntryValue(reg) => CExpr::Var(entry_value_name(self.index.arch, *reg)),
-            SsaOp::Undef => CExpr::IntLit(0),
+            SsaOp::Undef => CExpr::Var(undef_value_name(self.ssa.values[r.0 as usize].addr)),
             SsaOp::Const(v, w) => {
                 let ty = self.types.value_types.get(r.0 as usize);
                 if let Some(TypeLat::Float(fb)) = ty {
@@ -826,7 +826,11 @@ impl<'a> StructCtx<'a> {
                 .get(&r)
                 .map(|n| CExpr::Var(self.effective_var_name(n)))
                 .unwrap_or_else(|| CExpr::Var(format!("phi_{}", r.0))),
-            _ => CExpr::IntLit(0),
+            SsaOp::VecSplat { .. } => self.splat_scalar(r).unwrap_or_else(|| {
+                CExpr::Var(unlifted_value_name(self.ssa.values[r.0 as usize].addr))
+            }),
+            // The ops in `has_no_c_form`: declared by `unknown_values` with a warning.
+            _ => CExpr::Var(unlifted_value_name(self.ssa.values[r.0 as usize].addr)),
         }
     }
 
@@ -1286,6 +1290,9 @@ impl<'a> StructCtx<'a> {
                 let Some(canon) = self.phi_names.get(&pid) else {
                     continue;
                 };
+                if self.is_undef(val) {
+                    continue;
+                }
                 let eff_name = self.effective_var_name(canon);
                 let eff_ty = self.effective_var_type(canon, &self.types.c_type_str(pid));
                 let rhs = self.val_expr(val);
@@ -1304,6 +1311,9 @@ impl<'a> StructCtx<'a> {
             if let SsaOp::Phi { incoming, .. } = &self.ssa.values[pid.0 as usize].op {
                 for &(pred, val) in incoming {
                     if pred == from_bb {
+                        if self.is_undef(val) {
+                            break;
+                        }
                         let rhs = self.val_expr(val);
                         if !matches!(&rhs, CExpr::Var(s) if s == &eff_name) {
                             moves.push((eff_name, rhs, eff_ty));
@@ -1314,6 +1324,41 @@ impl<'a> StructCtx<'a> {
             }
         }
         moves
+    }
+
+    /// A value no write reaches. A phi gets no copy from such a value: on that edge the variable
+    /// is not assigned, rather than assigned something the binary never computes.
+    fn is_undef(&self, v: ValueId) -> bool {
+        matches!(
+            self.ssa.values[self.ssa.resolve(v).0 as usize].op,
+            SsaOp::Undef
+        )
+    }
+
+    /// A splat read as one scalar of its whole width, where C can write that scalar exactly: a
+    /// splat of zero, a single lane, or a constant splat of at most 64 bits (`movi v0.2s, #1` is
+    /// `4294967297`). `None` for any other splat; it then prints as an unlifted value.
+    fn splat_scalar(&self, v: ValueId) -> Option<CExpr> {
+        let vd = &self.ssa.values[v.0 as usize];
+        let SsaOp::VecSplat { val, elem, .. } = vd.op else {
+            return None;
+        };
+        let val_r = self.ssa.resolve(val);
+        let val_d = &self.ssa.values[val_r.0 as usize];
+        if let SsaOp::Const(c, _) = val_d.op {
+            let lane = c & elem.mask();
+            if lane == 0 {
+                return Some(CExpr::IntLit(0));
+            }
+            if vd.width.bits() > 64 {
+                return None;
+            }
+            let lanes = (vd.width.bits() / elem.bits()).max(1);
+            let all = (0..lanes).fold(0u64, |acc, k| acc | lane << (k * elem.bits()));
+            return Some(CExpr::UintLit(all & vd.width.mask()));
+        }
+        (vd.width.bits() <= elem.bits() && val_d.width.bits() <= elem.bits())
+            .then(|| self.val_expr(val))
     }
 
     fn emit_phi_copies_into(&mut self, from_bb: BlockId, to_bb: BlockId, out: &mut Vec<CStmt>) {
@@ -2921,8 +2966,8 @@ impl<'a> StructCtx<'a> {
         for name in self.unpromoted_stack_names.values() {
             known_var_types.insert(name.clone(), "uint64_t".to_string());
         }
-        let entry_values = self.entry_values();
-        for (_, name, ty) in &entry_values {
+        let unknown_values = self.unknown_values();
+        for (_, name, ty, _) in &unknown_values {
             known_var_types.insert(name.clone(), ty.clone());
         }
         for (&vid, canon) in self.phi_names.iter().chain(self.var_names.iter()) {
@@ -3079,17 +3124,19 @@ impl<'a> StructCtx<'a> {
                 });
             }
         }
-        let mut entry_warnings = Vec::new();
-        for (reg, name, ty) in &entry_values {
-            if !used_vars.contains(name) {
+        let mut unknown_warnings = Vec::new();
+        for (addr, name, ty, warning) in unknown_values {
+            if !used_vars.contains(&name) {
                 continue;
             }
-            let warning = entry_value_warning(self.index.arch, *reg, name);
             out_lines.push(DecompiledLine {
-                text: format!("    {ty} {name}; /* WARNING: {warning} */"),
-                rva: Some(self.ssa.start_va),
+                text: format!(
+                    "    {ty} {name}; /* WARNING: {} */",
+                    warning.replace("*/", "* /")
+                ),
+                rva: Some(addr),
             });
-            entry_warnings.push((self.ssa.start_va, warning));
+            unknown_warnings.push((addr, warning));
         }
 
         let mut declared = FxHashSet::default();
@@ -3191,19 +3238,57 @@ impl<'a> StructCtx<'a> {
             lines: out_lines,
             line_to_rva,
             c_code,
-            warnings: decompile_warnings(self.ssa, entry_warnings),
+            warnings: decompile_warnings(self.ssa, unknown_warnings),
         }
     }
 
-    /// The registers the function reads before writing them that the calling convention gives no
-    /// meaning (`SsaOp::EntryValue`), each with its name in the C output and its declared type.
-    fn entry_values(&self) -> Vec<(u16, String, String)> {
-        let mut out: Vec<(u16, String, String)> = Vec::new();
+    /// The values the C output has no expression for, each to be declared once, uninitialized, with
+    /// a warning, as (address, name, declared type, warning):
+    /// - a register read on entry that is not a parameter (`SsaOp::EntryValue`): `in_rax`;
+    /// - the result of an instruction that is not lifted, or of an operation with no C form
+    ///   (`has_no_c_form`): `unlifted_<address>`;
+    /// - a read that no write reaches (`SsaOp::Undef`): `undef_<address>`.
+    fn unknown_values(&self) -> Vec<(u64, String, String, String)> {
+        let arch = self.index.arch;
+        let mut out: Vec<(u64, String, String, String)> = Vec::new();
+        let mut seen = FxHashSet::default();
         for vd in &self.ssa.values {
-            let SsaOp::EntryValue(reg) = vd.op else {
-                continue;
+            let (addr, name, warning) = match &vd.op {
+                SsaOp::EntryValue(reg) => {
+                    let name = entry_value_name(arch, *reg);
+                    let warning = format!(
+                        "reads {} before writing it, and it is not a parameter; {name} is its unknown value on entry",
+                        gpr_name(arch, *reg)
+                    );
+                    (self.ssa.start_va, name, warning)
+                }
+                SsaOp::Undef => {
+                    let name = undef_value_name(vd.addr);
+                    let warning = format!(
+                        "no write reaches the read at {:#x}; {name} stands for the value read",
+                        vd.addr
+                    );
+                    (vd.addr, name, warning)
+                }
+                op if has_no_c_form(op)
+                    || (matches!(op, SsaOp::VecSplat { .. })
+                        && self.splat_scalar(vd.id).is_none()) =>
+                {
+                    let name = unlifted_value_name(vd.addr);
+                    let what = match op {
+                        SsaOp::Intrinsic(text) => format!("`{text}` is not lifted"),
+                        SsaOp::SetFlags { .. } | SsaOp::Ccmp { .. } => {
+                            "a flags value has no C form".to_string()
+                        }
+                        _ => "a vector operation has no C form".to_string(),
+                    };
+                    let warning =
+                        format!("at {:#x}, {what}; {name} stands for its result", vd.addr);
+                    (vd.addr, name, warning)
+                }
+                _ => continue,
             };
-            if out.iter().any(|(r, _, _)| *r == reg) {
+            if !seen.insert(name.clone()) {
                 continue;
             }
             // Nothing constrains it: declare the whole register rather than `c_type_str`'s int32_t.
@@ -3217,11 +3302,38 @@ impl<'a> StructCtx<'a> {
                 ) => "uint64_t".to_string(),
                 Some(_) => self.types.c_type_str(vd.id),
             };
-            out.push((reg, entry_value_name(self.index.arch, reg), ty));
+            out.push((addr, name, ty, warning));
         }
         out.sort_unstable();
         out
     }
+}
+
+/// The ops `op_expr` has no C expression for. A value computed by one is printed as
+/// `unlifted_<address>` and declared with a warning, as is a splat `splat_scalar` cannot write.
+fn has_no_c_form(op: &SsaOp) -> bool {
+    matches!(
+        op,
+        SsaOp::Intrinsic(_)
+            | SsaOp::SetFlags { .. }
+            | SsaOp::Ccmp { .. }
+            | SsaOp::VecBinOp { .. }
+            | SsaOp::VecReduceAdd { .. }
+            | SsaOp::VecUzp1 { .. }
+            | SsaOp::VecUzp2 { .. }
+            | SsaOp::VecDot { .. }
+            | SsaOp::VecShuffle { .. }
+            | SsaOp::VecInsertLane { .. }
+            | SsaOp::VecExtractLane { .. }
+    )
+}
+
+fn unlifted_value_name(addr: u64) -> String {
+    format!("unlifted_{addr:x}")
+}
+
+fn undef_value_name(addr: u64) -> String {
+    format!("undef_{addr:x}")
 }
 
 /// The name the C output gives the value a register holds when the function starts, for a register
@@ -3241,13 +3353,6 @@ fn gpr_name(arch: BinaryArch, reg: u16) -> String {
             .map_or_else(|| format!("r{reg}"), |n| (*n).to_string()),
         BinaryArch::Arm64 => format!("x{reg}"),
     }
-}
-
-fn entry_value_warning(arch: BinaryArch, reg: u16, name: &str) -> String {
-    format!(
-        "reads {} before writing it, and it is not a parameter; {name} is its unknown value on entry",
-        gpr_name(arch, reg)
-    )
 }
 
 /// The function the decompiler calls, in its C output, where an indirect jump was not resolved.
