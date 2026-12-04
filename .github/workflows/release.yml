@@ -27,13 +27,14 @@ jobs:
             archive_ext: tar.gz
             bin_ext: ''
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
             archive_ext: tar.gz
             bin_ext: ''
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive_ext: zip
             bin_ext: .exe
+            rustflags: -C target-feature=+crt-static
 
     steps:
       - uses: actions/checkout@v4
@@ -61,6 +62,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build release binaries (`binstudio` and `binstudio-app`)
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo build --release --locked -p binstudio-cli -p binstudio-app --target ${{ matrix.target }}
 
       - name: Package archive and SHA256
