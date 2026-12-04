@@ -167,6 +167,7 @@ fn check_clang_syntax(dir: &std::path::Path, tag: &str, c_code: &str, fn_name: &
             "int32_t div_mod_magic(int32_t a, uint32_t b);",
         ),
         ("sum_struct_pair", "int64_t sum_struct_pair(const void *p);"),
+        ("sum_lanes", "int32_t sum_lanes();"),
     ];
     let mut decls = String::new();
     for (name, proto) in helper_protos {
@@ -1030,6 +1031,110 @@ fn test_decompile_incoming_stack_args_and_entry_registers() {
             );
             assert_eq!(dec.warnings.len(), 1, "{tag} make: {:?}", dec.warnings);
             check_clang_syntax(dir.path(), tag, &dec.c_code, "make");
+        }
+    }
+}
+
+const UNEXPRESSED_VALUES_C: &str = r#"
+typedef unsigned long u64;
+
+__attribute__((noinline)) u64 carry_hi(u64 a, u64 b, u64 c, u64 d) {
+    unsigned __int128 x = ((unsigned __int128)b << 64) | a, y = ((unsigned __int128)d << 64) | c;
+    return (u64)((x + y) >> 64);
+}
+__attribute__((noinline)) u64 swap(u64 a) { return __builtin_bswap64(a) + 1; }
+__attribute__((noinline)) int uninit(void) { volatile int x; return x; }
+
+typedef int v4si __attribute__((vector_size(16)));
+__attribute__((noinline)) int sum_lanes(v4si v) { return v[0] + v[1] + v[2] + v[3]; }
+__attribute__((noinline)) int splat(int x) {
+    v4si v = {x, x, x, x};
+    return sum_lanes(v) + 1;
+}
+
+int main(int argc, char **argv) {
+    (void)argv;
+    return (int)(carry_hi(argc, 1, 2, 3) + swap(argc)) + uninit() + splat(argc);
+}
+"#;
+
+/// A value the C cannot express is named and declared with a warning instead of printing as `0`:
+/// the result of an instruction that is not lifted (`adc`, `bswap`/`rev`) or a vector with no
+/// scalar form (`{x, x, x, x}` passed in a vector register) is `unlifted_<address>`, and a read
+/// that no write reaches (an uninitialized local) is `undef_<address>`.
+#[test]
+fn test_decompile_unexpressed_values_are_named_and_warned() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("unexpressed_values.c");
+    std::fs::write(&src, UNEXPRESSED_VALUES_C).unwrap();
+    let print_c = std::env::var("BINSTUDIO_PRINT_DEC").is_ok();
+
+    let mut configs: Vec<(&str, String, Vec<&str>)> =
+        vec![("native_o2", "clang".to_string(), vec!["-O2"])];
+    if let Some(cc) = find_x86_64_compiler() {
+        configs.push(("x64_o2", cc, vec!["-O2"]));
+    }
+
+    for (tag, cc, flags) in configs {
+        let bin = dir.path().join(format!("unexpressed_{tag}"));
+        let st = Command::new(&cc)
+            .args(&flags)
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .status()
+            .expect("compile unexpressed values fixture");
+        assert!(st.success(), "{cc} {tag} failed");
+        let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+
+        // (function, name prefix, warning, the statement that uses the value)
+        for (name, prefix, warning, user) in [
+            ("carry_hi", "unlifted_", "/* WARNING: at 0x", "return"),
+            ("swap", "unlifted_", "/* WARNING: at 0x", "return"),
+            (
+                "uninit",
+                "undef_",
+                "/* WARNING: no write reaches the read at 0x",
+                "return",
+            ),
+            (
+                "splat",
+                "unlifted_",
+                "a vector operation has no C form",
+                "v0 = sum_lanes(",
+            ),
+        ] {
+            let dec = decompile_function(&idx, find_func(&idx, name)).unwrap();
+            if print_c {
+                eprintln!("=== {tag} {name} ===\n{}\n", dec.c_code);
+            }
+            let decl = dec
+                .c_code
+                .lines()
+                .find(|l| l.contains(&format!(" {prefix}")) && l.contains(warning))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{tag} {name}: no {prefix} declaration with a warning:\n{}",
+                        dec.c_code
+                    )
+                });
+            let var = decl
+                .split_whitespace()
+                .find(|w| w.starts_with(prefix))
+                .unwrap()
+                .trim_end_matches(';');
+            let used = dec
+                .c_code
+                .lines()
+                .find(|l| l.trim_start().starts_with(user))
+                .unwrap_or_else(|| panic!("{tag} {name}: no `{user}`:\n{}", dec.c_code));
+            assert!(
+                used.contains(var),
+                "{tag} {name}: the value is {var}, not a constant: {used}\n{}",
+                dec.c_code
+            );
+            assert_eq!(dec.warnings.len(), 1, "{tag} {name}: {:?}", dec.warnings);
+            check_clang_syntax(dir.path(), tag, &dec.c_code, name);
         }
     }
 }
