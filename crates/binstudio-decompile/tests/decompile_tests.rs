@@ -1241,3 +1241,197 @@ fn test_decompile_two_result_instructions_and_high_multiply_execute() {
         execute_decompiled_fn(dir.path(), &format!("two_results_{tag}"), &code, &main_body);
     }
 }
+
+const FLAG_CONDITIONS_C: &str = r#"
+#include <math.h>
+typedef unsigned long u64;
+
+__attribute__((noinline)) int uadd(u64 a, u64 b, u64 *r) { return __builtin_add_overflow(a, b, r); }
+__attribute__((noinline)) int uadd5(u64 a, u64 *r) { return __builtin_add_overflow(a, 5, r); }
+__attribute__((noinline)) u64 sat(u64 a, u64 b) { u64 s = a + b; return s < a ? ~0ul : s; }
+__attribute__((noinline)) int sadd(long a, long b, long *r) { return __builtin_add_overflow(a, b, r); }
+__attribute__((noinline)) int ssub(long a, long b, long *r) { return __builtin_sub_overflow(a, b, r); }
+__attribute__((noinline)) int umul(u64 a, u64 b, u64 *r) { return __builtin_mul_overflow(a, b, r); }
+__attribute__((noinline)) int smul(long a, long b, long *r) { return __builtin_mul_overflow(a, b, r); }
+__attribute__((noinline)) int smul32(int a, int b, int *r) { return __builtin_mul_overflow(a, b, r); }
+__attribute__((noinline)) int bit_clear(u64 x, int n) { return !((x >> n) & 1); }
+__attribute__((noinline)) int bit_pick(u64 x, int n, int a, int b) { return ((x >> n) & 1) ? a : b; }
+__attribute__((noinline)) int bit_pick32(unsigned x, int n, int a) {
+    if ((x >> n) & 1) return a * 3;
+    return a + 11;
+}
+__attribute__((noinline)) int either(long a, long b) { return a == 3 || b == -5; }
+__attribute__((noinline)) int feq(double a, double b) { return a == b; }
+__attribute__((noinline)) int fne(double a, double b) { return a != b; }
+__attribute__((noinline)) int funord(double a, double b) { return isunordered(a, b); }
+__attribute__((noinline)) int uadd128(unsigned __int128 a, unsigned __int128 b, unsigned __int128 *r) {
+    return __builtin_add_overflow(a, b, r);
+}
+
+int main(int argc, char **argv) {
+    (void)argv;
+    u64 r;
+    long s;
+    int i;
+    unsigned __int128 w;
+    return uadd(argc, 1, &r) + uadd5(argc, &r) + (int)sat(argc, 3) + sadd(argc, 1, &s) +
+           ssub(argc, 2, &s) + umul(argc, 3, &r) + smul(argc, 3, &s) + smul32(argc, 3, &i) +
+           bit_clear(argc, argc) + bit_pick(argc, argc, 1, 2) + bit_pick32(argc, argc, 3) +
+           either(argc, argc) + feq(argc, 1) + fne(argc, 2) + funord(argc, 1) + uadd128(argc, 1, &w);
+}
+"#;
+
+/// A condition reads what the instruction that set the flags makes of the flag it tests: the
+/// carry of an addition (x86 `b` reads it set, arm64 `hs`), the overflow flag of an addition, a
+/// subtraction, or a multiply (x86 `o`, arm64 `vs`), the parity flag of an x86 float compare
+/// (unordered), a bit that x86 `bt` copies into the carry flag, and the arm64 `ccmn` addition. A
+/// condition on flags that are not modeled (x86 `adc`, arm64 `adcs`) is marked. The decompiled
+/// functions are compiled and run against edge values, including NaN.
+#[test]
+fn test_decompile_flag_conditions_execute() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("flag_conditions.c");
+    std::fs::write(&src, FLAG_CONDITIONS_C).unwrap();
+    let print_c = std::env::var("BINSTUDIO_PRINT_DEC").is_ok();
+
+    let mut configs: Vec<(&str, String)> = vec![("native_o2", "clang".to_string())];
+    if let Some(cc) = find_x86_64_compiler() {
+        configs.push(("x64_o2", cc));
+    }
+
+    for (tag, cc) in configs {
+        let bin = dir.path().join(format!("flag_conditions_{tag}"));
+        let st = Command::new(&cc)
+            .arg("-O2")
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .status()
+            .expect("compile flag-condition fixture");
+        assert!(st.success(), "{cc} {tag} failed");
+        let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+        let is_x64 = idx.arch == BinaryArch::X86_64;
+
+        let mut funcs = vec![
+            "uadd",
+            "sat",
+            "sadd",
+            "ssub",
+            "umul",
+            "smul",
+            "bit_pick",
+            "bit_pick32",
+            "feq",
+            "fne",
+            "funord",
+        ];
+        // arm64 computes `uadd5` with `sbfx`, `smul32` with `smull`, and `bit_clear` without
+        // flags, and x86-64 has no `ccmn` for `either`: this test covers none of those.
+        if is_x64 {
+            funcs.extend(["uadd5", "smul32", "bit_clear"]);
+        } else {
+            funcs.push("either");
+        }
+        let mut code = String::from("#include <math.h>\n");
+        for name in &funcs {
+            let dec = decompile_function(&idx, find_func(&idx, name)).unwrap();
+            if print_c {
+                eprintln!("=== {tag} {name} ===\n{}\n", dec.c_code);
+            }
+            assert!(dec.warnings.is_empty(), "{tag} {name}: {:?}", dec.warnings);
+            code.push_str(&dec.c_code);
+            code.push('\n');
+        }
+
+        // The carry out of the high half comes from `adc` (`adcs`), whose flags are not modeled.
+        let dec = decompile_function(&idx, find_func(&idx, "uadd128")).unwrap();
+        assert!(
+            dec.warnings
+                .iter()
+                .any(|w| w.contains("the condition reads flags that are not modeled")),
+            "{tag} uadd128 is marked: {:?}\n{}",
+            dec.warnings,
+            dec.c_code
+        );
+
+        let mut main_body = String::from(
+            "uint64_t us[] = {0, 1, 4, 5, 3037000499ull, 3037000500ull, 0x7fffffffffffffffull,\n\
+                              0x8000000000000000ull, 0xfffffffffffffffaull, 0xfffffffffffffffbull,\n\
+                              0xffffffffffffffffull};\n\
+             long long ss[] = {0, 1, -1, 2, -2, 3, -5, 3037000500ll, -3037000500ll,\n\
+                               0x7fffffffffffffffll, -0x7fffffffffffffffll - 1};\n\
+             int is[] = {0, 1, -1, 2, 3, 46341, -46341, 65536, 2147483647, -2147483647 - 1};\n\
+             double fs[] = {0.0, -0.0, 1.0, -1.5, NAN, INFINITY};\n\
+             uint64_t ur, uref;\n\
+             int64_t sr, sref;\n\
+             for (unsigned i = 0; i < sizeof us / sizeof us[0]; i++) {\n\
+                 for (unsigned j = 0; j < sizeof us / sizeof us[0]; j++) {\n\
+                     assert(uadd(us[i], us[j], (void *)&ur) == __builtin_add_overflow(us[i], us[j], &uref));\n\
+                     assert(ur == uref);\n\
+                     uref = us[i] + us[j];\n\
+                     assert(sat(us[i], us[j]) == (uref < us[i] ? ~0ull : uref));\n\
+                     assert(umul(us[i], us[j], (void *)&ur) == __builtin_mul_overflow(us[i], us[j], &uref));\n\
+                     assert(ur == uref);\n\
+                 }\n\
+                 for (int n = 0; n < 64; n++) {\n\
+                     assert(bit_pick(us[i], n, 7, 9) == (((us[i] >> n) & 1) ? 7 : 9));\n\
+                 }\n\
+             }\n\
+             for (unsigned i = 0; i < sizeof ss / sizeof ss[0]; i++) {\n\
+                 for (unsigned j = 0; j < sizeof ss / sizeof ss[0]; j++) {\n\
+                     assert(sadd(ss[i], ss[j], (void *)&sr) == __builtin_add_overflow(ss[i], ss[j], &sref));\n\
+                     assert(sr == sref);\n\
+                     assert(ssub(ss[i], ss[j], (void *)&sr) == __builtin_sub_overflow(ss[i], ss[j], &sref));\n\
+                     assert(sr == sref);\n\
+                     assert(smul(ss[i], ss[j], (void *)&sr) == __builtin_mul_overflow(ss[i], ss[j], &sref));\n\
+                     assert(sr == sref);\n\
+                 }\n\
+             }\n\
+             for (unsigned i = 0; i < sizeof is / sizeof is[0]; i++) {\n\
+                 for (int n = 0; n < 32; n++) {\n\
+                     assert(bit_pick32(is[i], n, 4) == ((((unsigned)is[i] >> n) & 1) ? 12 : 15));\n\
+                 }\n\
+             }\n\
+             for (unsigned i = 0; i < sizeof fs / sizeof fs[0]; i++) {\n\
+                 for (unsigned j = 0; j < sizeof fs / sizeof fs[0]; j++) {\n\
+                     assert(feq(fs[i], fs[j]) == (fs[i] == fs[j]));\n\
+                     assert(fne(fs[i], fs[j]) == (fs[i] != fs[j]));\n\
+                     assert(funord(fs[i], fs[j]) == isunordered(fs[i], fs[j]));\n\
+                 }\n\
+             }\n",
+        );
+        if is_x64 {
+            main_body.push_str(
+                "for (unsigned i = 0; i < sizeof us / sizeof us[0]; i++) {\n\
+                     assert(uadd5(us[i], (void *)&ur) == __builtin_add_overflow(us[i], 5, &uref));\n\
+                     assert(ur == uref);\n\
+                     for (int n = 0; n < 64; n++) {\n\
+                         assert(bit_clear(us[i], n) == !((us[i] >> n) & 1));\n\
+                     }\n\
+                 }\n\
+                 int32_t ir, iref;\n\
+                 for (unsigned i = 0; i < sizeof is / sizeof is[0]; i++) {\n\
+                     for (unsigned j = 0; j < sizeof is / sizeof is[0]; j++) {\n\
+                         assert(smul32(is[i], is[j], (void *)&ir) == __builtin_mul_overflow(is[i], is[j], &iref));\n\
+                         assert(ir == iref);\n\
+                     }\n\
+                 }\n",
+            );
+        } else {
+            main_body.push_str(
+                "long long es[] = {3, 4, -5, 5, -3};\n\
+                 for (unsigned i = 0; i < 5; i++) {\n\
+                     for (unsigned j = 0; j < 5; j++) {\n\
+                         assert(either(es[i], es[j]) == (es[i] == 3 || es[j] == -5));\n\
+                     }\n\
+                 }\n",
+            );
+        }
+        execute_decompiled_fn(
+            dir.path(),
+            &format!("flag_conditions_{tag}"),
+            &code,
+            &main_body,
+        );
+    }
+}

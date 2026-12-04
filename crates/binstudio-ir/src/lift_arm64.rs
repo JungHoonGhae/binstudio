@@ -12,7 +12,7 @@ use rustc_hash::FxHashSet;
 use crate::abi::is_known_noreturn_symbol;
 use crate::low::{LowCond, LowExpr, LowFlagOp, LowFunc, LowInsn, LowInsnKind};
 use crate::types::{
-    ARM64_SP, BinKind, CallTarget, CmpPred, REG_CALL_TARGET, REG_VEC_BASE, UnKind, Width,
+    ARM64_SP, BinKind, CallTarget, CmpPred, REG_CALL_TARGET, REG_FLAGS, REG_VEC_BASE, UnKind, Width,
 };
 
 /// Lifts an ARM64 function byte slice `[start_va, end_va)` into `LowFunc`.
@@ -330,9 +330,11 @@ fn cond_to_pred(c: Cond) -> CmpPred {
         Cond::Lt => CmpPred::Slt,
         Cond::Gt => CmpPred::Sgt,
         Cond::Le => CmpPred::Sle,
-        Cond::Mi => CmpPred::Slt,
-        Cond::Pl => CmpPred::Sge,
-        Cond::Vs | Cond::Vc | Cond::Al | Cond::Nv => CmpPred::Ne,
+        Cond::Mi => CmpPred::Negative,
+        Cond::Pl => CmpPred::NonNegative,
+        Cond::Vs => CmpPred::Overflow,
+        Cond::Vc => CmpPred::NoOverflow,
+        Cond::Al | Cond::Nv => CmpPred::Ne,
     }
 }
 
@@ -2349,6 +2351,34 @@ fn lift_one_arm64(
         }
         _ => {
             let text = insn.at(va).to_string().replace('\t', " ");
+            // An instruction that sets the flags without a flag model leaves them unknown, so that
+            // a condition read after it is marked. `fccmp` writes nothing else.
+            let sets_flags = matches!(
+                mn,
+                Mnemonic::Adcs
+                    | Mnemonic::Sbcs
+                    | Mnemonic::Ngcs
+                    | Mnemonic::Fccmp
+                    | Mnemonic::Fccmpe
+                    | Mnemonic::Setf8
+                    | Mnemonic::Setf16
+                    | Mnemonic::Rmif
+                    | Mnemonic::Cfinv
+                    | Mnemonic::Axflag
+                    | Mnemonic::Xaflag
+            );
+            if sets_flags {
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::Assign {
+                        dst: REG_FLAGS,
+                        expr: LowExpr::Intrinsic(text.clone()),
+                    },
+                });
+                if matches!(mn, Mnemonic::Fccmp | Mnemonic::Fccmpe) {
+                    return;
+                }
+            }
             if let Some(Operand::Reg(rd)) = ops.first()
                 && let Some((id, _, is_zr)) = reg_to_id_width(rd.reg)
             {

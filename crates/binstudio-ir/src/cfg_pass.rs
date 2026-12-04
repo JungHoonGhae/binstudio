@@ -603,7 +603,8 @@ fn rewrite_adrp_uses(
             | LowFlagOp::Add { lhs, rhs, .. }
             | LowFlagOp::And { lhs, rhs, .. }
             | LowFlagOp::Ccmp { lhs, rhs, .. }
-            | LowFlagOp::FloatCmp { lhs, rhs, .. } => {
+            | LowFlagOp::FloatCmp { lhs, rhs, .. }
+            | LowFlagOp::MulOverflow { lhs, rhs, .. } => {
                 rewrite_adrp_expr(lhs, state, resolved_adrps);
                 rewrite_adrp_expr(rhs, state, resolved_adrps);
             }

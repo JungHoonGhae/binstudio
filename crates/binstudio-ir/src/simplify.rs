@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 
-use binstudio_loader::BinaryIndex;
+use binstudio_loader::{BinaryArch, BinaryIndex};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ssa::{SsaFunc, SsaOp, Terminator, compute_rpo, prune_unreachable};
@@ -66,7 +66,7 @@ pub(crate) fn run_simplification_passes_with_cache(
                     simplify_binop(ssa, kind, l, r, w)
                         .or_else(|| simplify_binop_alloc(ssa, kind, l, r, w))
                         .or_else(|| try_recover_magic_div_or_mod(ssa, kind, l, r, w))
-                        .or_else(|| try_recover_div_by_const_64(ssa, kind, l, r, w))
+                        .or_else(|| try_recover_div_by_mul_hi(ssa, kind, l, r, w))
                 }
                 SsaOp::UnaryOp {
                     kind,
@@ -557,7 +557,10 @@ fn run_sccp(ssa: &mut SsaFunc) -> bool {
                 let r = lat[ssa.resolve(*rhs).0 as usize];
                 match (l, r) {
                     (SccpLat::Const(a), SccpLat::Const(b)) => {
-                        SccpLat::Const(u64::from(eval_const_cmp(*pred, a, b, *width)))
+                        match eval_const_cmp(*pred, a, b, *width) {
+                            Some(v) => SccpLat::Const(u64::from(v)),
+                            None => SccpLat::Bottom,
+                        }
                     }
                     (SccpLat::Bottom, _) | (_, SccpLat::Bottom) => SccpLat::Bottom,
                     _ => SccpLat::Top,
@@ -767,13 +770,13 @@ fn eval_const_binop(kind: BinKind, lv: u64, rv: u64, w: Width) -> Option<u64> {
     }
 }
 
-fn eval_const_cmp(pred: CmpPred, lv: u64, rv: u64, w: Width) -> bool {
+fn eval_const_cmp(pred: CmpPred, lv: u64, rv: u64, w: Width) -> Option<bool> {
     let mask = w.mask();
     let ua = lv & mask;
     let ub = rv & mask;
     let sa = sign_extend_u64(ua, w.bits());
     let sb = sign_extend_u64(ub, w.bits());
-    match pred {
+    Some(match pred {
         CmpPred::Eq => ua == ub,
         CmpPred::Ne => ua != ub,
         CmpPred::Ult => ua < ub,
@@ -784,7 +787,9 @@ fn eval_const_cmp(pred: CmpPred, lv: u64, rv: u64, w: Width) -> bool {
         CmpPred::Sle => sa <= sb,
         CmpPred::Sgt => sa > sb,
         CmpPred::Sge => sa >= sb,
-    }
+        // Only a `FlagCond` reads a flag.
+        _ => return None,
+    })
 }
 
 fn simplify_binop(ssa: &SsaFunc, kind: BinKind, l: ValueId, r: ValueId, w: Width) -> Option<SsaOp> {
@@ -849,6 +854,17 @@ fn simplify_binop(ssa: &SsaFunc, kind: BinKind, l: ValueId, r: ValueId, w: Width
     }
     if same_val_or_slice(ssa, l, r) && matches!(kind, BinKind::And | BinKind::Or) {
         return Some(SsaOp::Copy(l));
+    }
+    // A comparison is 0 or 1, so `cmp & 1` is the comparison.
+    if kind == BinKind::And {
+        for (c, one) in [(l, r), (r, l)] {
+            if matches!(ssa.values[one.0 as usize].op, SsaOp::Const(1, _))
+                && matches!(ssa.values[c.0 as usize].op, SsaOp::Cmp { .. })
+                && ssa.values[c.0 as usize].width == w
+            {
+                return Some(SsaOp::Copy(c));
+            }
+        }
     }
     if kind == BinKind::Or
         && let Some(sel) = simplify_blend_or_to_select(ssa, l, r, w)
@@ -1190,6 +1206,17 @@ fn simplify_bitslice(ssa: &SsaFunc, v: ValueId, lsb: u8, w: Width) -> Option<Ssa
         if at + w.bits() <= elem.bits() {
             return const_bits(*lane_val, at);
         }
+        // Across lanes of a constant splat (`pxor xmm0, xmm0` read as a `double`): the lane repeats.
+        if let SsaOp::Const(c, _) = ssa.values[ssa.resolve(*lane_val).0 as usize].op
+            && w.bits() <= 64
+            && elem.bits() <= 64
+        {
+            let lane = u128::from(c) & ((1u128 << elem.bits()) - 1);
+            let pattern = (0..128)
+                .step_by(elem.bits() as usize)
+                .fold(0u128, |p, k| p | (lane << k));
+            return Some(SsaOp::Const((pattern >> at) as u64 & w.mask(), w));
+        }
     }
     None
 }
@@ -1230,95 +1257,22 @@ fn simplify_flag_cond(
     flag_phi_cache: &mut FxHashMap<(ValueId, CmpPred), ValueId>,
 ) -> Option<SsaOp> {
     let fdef = ssa.values[flags.0 as usize].op.clone();
+    let blk = ssa.values[flags.0 as usize].block;
+    let addr = ssa.values[flags.0 as usize].addr;
     match fdef {
         SsaOp::SetFlags {
-            kind: FlagOpKind::Sub,
+            kind: kind @ (FlagOpKind::Sub | FlagOpKind::Add),
             lhs,
             rhs,
             width,
             res,
         } => {
-            let l = ssa.resolve(lhs);
-            let r = ssa.resolve(rhs);
-            if matches!(pred, CmpPred::Eq | CmpPred::Ne)
-                && let Some(rv) = res
-            {
-                let rv = ssa.resolve(rv);
-                let blk = ssa.values[flags.0 as usize].block;
-                let addr = ssa.values[flags.0 as usize].addr;
-                let zero = ssa.new_value(blk, addr, width, SsaOp::Const(0, width));
-                return Some(SsaOp::Cmp {
-                    pred,
-                    lhs: rv,
-                    rhs: zero,
-                    width,
-                });
-            }
-            Some(SsaOp::Cmp {
-                pred,
-                lhs: l,
-                rhs: r,
-                width,
-            })
-        }
-        SsaOp::SetFlags {
-            kind: FlagOpKind::Add,
-            lhs,
-            rhs,
-            width,
-            res,
-        } => {
-            let blk = ssa.values[flags.0 as usize].block;
-            let addr = ssa.values[flags.0 as usize].addr;
-            let l = ssa.resolve(lhs);
-            let r = ssa.resolve(rhs);
-            if matches!(pred, CmpPred::Eq | CmpPred::Ne) {
-                let zero = ssa.new_value(blk, addr, width, SsaOp::Const(0, width));
-                let sum_v = if let Some(rv) = res {
-                    ssa.resolve(rv)
-                } else {
-                    ssa.new_value(
-                        blk,
-                        addr,
-                        width,
-                        SsaOp::BinOp {
-                            kind: BinKind::Add,
-                            lhs: l,
-                            rhs: r,
-                            width,
-                        },
-                    )
-                };
-                Some(SsaOp::Cmp {
-                    pred,
-                    lhs: sum_v,
-                    rhs: zero,
-                    width,
-                })
-            } else {
-                // `cmn a, b` sets flags as `a - (-b)`.
-                let neg_r = if let SsaOp::Const(c, cw) = ssa.values[r.0 as usize].op {
-                    let nc = 0u64.wrapping_sub(c) & cw.mask();
-                    ssa.new_value(blk, addr, width, SsaOp::Const(nc, width))
-                } else {
-                    ssa.new_value(
-                        blk,
-                        addr,
-                        width,
-                        SsaOp::UnaryOp {
-                            kind: UnKind::Neg,
-                            val: r,
-                            width,
-                        },
-                    )
-                };
-                Some(SsaOp::Cmp {
-                    pred,
-                    lhs: l,
-                    rhs: neg_r,
-                    width,
-                })
-            }
+            let ops = (
+                ssa.resolve(lhs),
+                ssa.resolve(rhs),
+                res.map(|v| ssa.resolve(v)),
+            );
+            arith_flag_cond(ssa, (blk, addr), kind == FlagOpKind::Add, pred, ops, width)
         }
         SsaOp::SetFlags {
             kind: FlagOpKind::FloatCmp,
@@ -1327,21 +1281,37 @@ fn simplify_flag_cond(
             width,
             ..
         } => {
-            let l = ssa.resolve(lhs);
-            let r = ssa.resolve(rhs);
-            let fpred = match pred {
-                CmpPred::Eq => CmpPred::Eq,
-                CmpPred::Ne => CmpPred::Ne,
-                CmpPred::Ult | CmpPred::Slt => CmpPred::Slt,
-                CmpPred::Ule | CmpPred::Sle => CmpPred::Sle,
-                CmpPred::Ugt | CmpPred::Sgt => CmpPred::Sgt,
-                CmpPred::Uge | CmpPred::Sge => CmpPred::Sge,
-            };
-            Some(SsaOp::Cmp {
-                pred: fpred,
+            let (l, r) = (ssa.resolve(lhs), ssa.resolve(rhs));
+            let cmp = |pred| SsaOp::Cmp {
+                pred,
                 lhs: l,
                 rhs: r,
                 width,
+            };
+            let x86 = ssa.arch == BinaryArch::X86_64;
+            Some(match pred {
+                CmpPred::Eq => cmp(CmpPred::Eq),
+                CmpPred::Ne => cmp(CmpPred::Ne),
+                CmpPred::Ult | CmpPred::Slt => cmp(CmpPred::Slt),
+                CmpPred::Ule | CmpPred::Sle => cmp(CmpPred::Sle),
+                CmpPred::Ugt | CmpPred::Sgt => cmp(CmpPred::Sgt),
+                CmpPred::Uge | CmpPred::Sge => cmp(CmpPred::Sge),
+                // x86 `ucomisd` sets the parity flag, and arm64 `fcmp` the overflow flag, when the
+                // operands are unordered (one is a NaN). x86 clears the overflow and sign flags.
+                CmpPred::Parity | CmpPred::NoParity if x86 => {
+                    unordered(ssa, (blk, addr), pred == CmpPred::Parity, l, r, width)
+                }
+                CmpPred::Overflow | CmpPred::NoOverflow if !x86 => {
+                    unordered(ssa, (blk, addr), pred == CmpPred::Overflow, l, r, width)
+                }
+                CmpPred::Overflow | CmpPred::Negative if x86 => bool_const(false),
+                CmpPred::NoOverflow | CmpPred::NonNegative if x86 => bool_const(true),
+                // arm64 `mi`: less than.
+                CmpPred::Negative => cmp(CmpPred::Slt),
+                CmpPred::NonNegative => cmp(CmpPred::Sge),
+                CmpPred::Overflow | CmpPred::NoOverflow | CmpPred::Parity | CmpPred::NoParity => {
+                    return None;
+                }
             })
         }
         SsaOp::SetFlags {
@@ -1351,10 +1321,32 @@ fn simplify_flag_cond(
             width,
             res,
         } => {
+            // `test`, `and`, `tst` and `ands` clear the carry and overflow flags. x86 reads a clear
+            // carry as `ae` (`Uge`) and arm64 as `lo` (`Ult`), so `be` and `a` read the zero flag
+            // alone, and arm64 `ls` always holds.
+            let x86 = ssa.arch == BinaryArch::X86_64;
+            let pred = match pred {
+                CmpPred::Negative => CmpPred::Slt,
+                CmpPred::NonNegative => CmpPred::Sge,
+                CmpPred::Overflow | CmpPred::NoOverflow => {
+                    return Some(bool_const(pred == CmpPred::NoOverflow));
+                }
+                CmpPred::Parity | CmpPred::NoParity => return None,
+                CmpPred::Ult | CmpPred::Uge => {
+                    return Some(bool_const((pred == CmpPred::Uge) == x86));
+                }
+                CmpPred::Ule | CmpPred::Ugt if x86 => {
+                    if pred == CmpPred::Ule {
+                        CmpPred::Eq
+                    } else {
+                        CmpPred::Ne
+                    }
+                }
+                CmpPred::Ule | CmpPred::Ugt => return Some(bool_const(pred == CmpPred::Ule)),
+                p => p,
+            };
             let l = ssa.resolve(lhs);
             let r = ssa.resolve(rhs);
-            let blk = ssa.values[flags.0 as usize].block;
-            let addr = ssa.values[flags.0 as usize].addr;
             let zero = ssa.new_value(blk, addr, width, SsaOp::Const(0, width));
             if same_val_or_slice(ssa, l, r)
                 && matches!(
@@ -1408,9 +1400,16 @@ fn simplify_flag_cond(
             width,
             ..
         } => {
+            // Flags from a result: `or` and `xor` clear the carry and overflow flags, so comparing
+            // the result with 0 reads them too. The overflow and parity flags themselves are not
+            // modeled (a shift sets the overflow flag from the bits it shifts out).
+            let pred = match pred {
+                CmpPred::Negative => CmpPred::Slt,
+                CmpPred::NonNegative => CmpPred::Sge,
+                p if p.is_flag_only() => return None,
+                p => p,
+            };
             let l = ssa.resolve(lhs);
-            let blk = ssa.values[flags.0 as usize].block;
-            let addr = ssa.values[flags.0 as usize].addr;
             let zero = ssa.new_value(blk, addr, width, SsaOp::Const(0, width));
             Some(SsaOp::Cmp {
                 pred,
@@ -1426,45 +1425,67 @@ fn simplify_flag_cond(
             width,
             ..
         } => {
+            // arm64 `tbnz` reads the bit as `Ne`; x86 `bt` copies it into the carry flag, which
+            // `b` (`Ult`) reads, and leaves the other flags undefined.
+            let set = match pred {
+                CmpPred::Ne | CmpPred::Ult => true,
+                CmpPred::Eq | CmpPred::Uge => false,
+                _ => return None,
+            };
             let l = ssa.resolve(lhs);
             let r = ssa.resolve(rhs);
-            if let SsaOp::Const(bit, _) = ssa.values[r.0 as usize].op {
-                let blk = ssa.values[flags.0 as usize].block;
-                let addr = ssa.values[flags.0 as usize].addr;
-                let zero = ssa.new_value(blk, addr, width, SsaOp::Const(0, width));
-                if (width == Width::B32 && bit == 31) || (width == Width::B64 && bit == 63) {
-                    let mp = if pred == CmpPred::Ne {
-                        CmpPred::Slt
-                    } else {
-                        CmpPred::Sge
-                    };
-                    return Some(SsaOp::Cmp {
-                        pred: mp,
-                        lhs: l,
-                        rhs: zero,
-                        width,
-                    });
-                }
-                let mask_v = ssa.new_value(blk, addr, width, SsaOp::Const(1u64 << bit, width));
-                let and_v = ssa.new_value(
-                    blk,
-                    addr,
-                    width,
-                    SsaOp::BinOp {
-                        kind: BinKind::And,
-                        lhs: l,
-                        rhs: mask_v,
-                        width,
-                    },
-                );
+            let SsaOp::Const(bit, _) = ssa.values[r.0 as usize].op else {
+                return None;
+            };
+            let zero = ssa.new_value(blk, addr, width, SsaOp::Const(0, width));
+            if bit + 1 == u64::from(width.bits()) {
                 return Some(SsaOp::Cmp {
-                    pred,
-                    lhs: and_v,
+                    pred: if set { CmpPred::Slt } else { CmpPred::Sge },
+                    lhs: l,
                     rhs: zero,
                     width,
                 });
             }
-            None
+            let mask_v = ssa.new_value(blk, addr, width, SsaOp::Const(1u64 << bit, width));
+            let and_v = ssa.new_value(
+                blk,
+                addr,
+                width,
+                SsaOp::BinOp {
+                    kind: BinKind::And,
+                    lhs: l,
+                    rhs: mask_v,
+                    width,
+                },
+            );
+            Some(SsaOp::Cmp {
+                pred: if set { CmpPred::Ne } else { CmpPred::Eq },
+                lhs: and_v,
+                rhs: zero,
+                width,
+            })
+        }
+        SsaOp::SetFlags {
+            kind: FlagOpKind::MulOverflow,
+            lhs,
+            rhs,
+            width,
+            ..
+        } => {
+            // x86 `mul` and `imul` set the carry and overflow flags when the high half of the
+            // product (`lhs`) is not the extension of the low half (`rhs`), and leave the other
+            // flags undefined.
+            let set = match pred {
+                CmpPred::Overflow | CmpPred::Ult => true,
+                CmpPred::NoOverflow | CmpPred::Uge => false,
+                _ => return None,
+            };
+            Some(SsaOp::Cmp {
+                pred: if set { CmpPred::Ne } else { CmpPred::Eq },
+                lhs: ssa.resolve(lhs),
+                rhs: ssa.resolve(rhs),
+                width,
+            })
         }
         SsaOp::Ccmp {
             prev_flags,
@@ -1473,52 +1494,31 @@ fn simplify_flag_cond(
             rhs,
             nzcv,
             width,
-            ..
+            is_add,
         } => {
+            // `ccmp` (`ccmn`) sets the flags of `lhs - rhs` (`lhs + rhs`) when the guard holds, and
+            // `nzcv` otherwise.
+            let fallback_holds = nzcv_satisfies_pred(nzcv, pred)?;
+            let ops = (ssa.resolve(lhs), ssa.resolve(rhs), None);
+            let cur_op = arith_flag_cond(ssa, (blk, addr), is_add, pred, ops, width)?;
+            let cur_val = ssa.new_value(blk, addr, Width::B8, cur_op);
             let pf = ssa.resolve(prev_flags);
-            let blk = ssa.values[flags.0 as usize].block;
-            let addr = ssa.values[flags.0 as usize].addr;
-            let guard_val = ssa.new_value(
+            // If fallback NZCV causes `pred` to hold, guard failure means TRUE (`!guard || cur`),
+            // else guard failure means FALSE (`guard && cur`).
+            let (kind, guard) = if fallback_holds {
+                (BinKind::Or, guard_pred.invert())
+            } else {
+                (BinKind::And, guard_pred)
+            };
+            let guard_eff = ssa.new_value(
                 blk,
                 addr,
                 Width::B8,
                 SsaOp::FlagCond {
-                    pred: guard_pred,
+                    pred: guard,
                     flags: pf,
                 },
             );
-            let cur_val = ssa.new_value(
-                blk,
-                addr,
-                Width::B8,
-                SsaOp::Cmp {
-                    pred,
-                    lhs: ssa.resolve(lhs),
-                    rhs: ssa.resolve(rhs),
-                    width,
-                },
-            );
-            // If fallback NZCV causes `pred` to hold, guard failure means TRUE (`guard || cur`),
-            // else guard failure means FALSE (`guard && cur`).
-            let fallback_holds = nzcv_satisfies_pred(nzcv, pred);
-            let kind = if fallback_holds {
-                BinKind::Or
-            } else {
-                BinKind::And
-            };
-            let guard_eff = if fallback_holds {
-                ssa.new_value(
-                    blk,
-                    addr,
-                    Width::B8,
-                    SsaOp::FlagCond {
-                        pred: guard_pred.invert(),
-                        flags: pf,
-                    },
-                )
-            } else {
-                guard_val
-            };
             Some(SsaOp::BinOp {
                 kind,
                 lhs: guard_eff,
@@ -1580,12 +1580,175 @@ fn simplify_flag_cond(
     }
 }
 
-fn nzcv_satisfies_pred(nzcv: u8, pred: CmpPred) -> bool {
+fn bool_const(b: bool) -> SsaOp {
+    SsaOp::Const(u64::from(b), Width::B8)
+}
+
+/// What `pred` reads from the flags of `l + r` (`is_add`) or `l - r`, `res` being the result when
+/// the instruction kept it. Both architectures read a subtraction the same way; after an addition,
+/// x86 sets the carry flag on a carry out and reads it set as `b` (`Ult`), arm64 sets C on a carry
+/// out and reads it set as `hs` (`Uge`).
+fn arith_flag_cond(
+    ssa: &mut SsaFunc,
+    (blk, addr): (BlockId, u64),
+    is_add: bool,
+    pred: CmpPred,
+    (l, r, res): (ValueId, ValueId, Option<ValueId>),
+    w: Width,
+) -> Option<SsaOp> {
+    let cmp = |pred, lhs, rhs| SsaOp::Cmp {
+        pred,
+        lhs,
+        rhs,
+        width: w,
+    };
+    let result = |ssa: &mut SsaFunc| {
+        res.unwrap_or_else(|| {
+            let kind = if is_add { BinKind::Add } else { BinKind::Sub };
+            let op = SsaOp::BinOp {
+                kind,
+                lhs: l,
+                rhs: r,
+                width: w,
+            };
+            ssa.new_value(blk, addr, w, op)
+        })
+    };
+    let zero = |ssa: &mut SsaFunc| ssa.new_value(blk, addr, w, SsaOp::Const(0, w));
+    match pred {
+        CmpPred::Eq | CmpPred::Ne if !is_add && res.is_none() => Some(cmp(pred, l, r)),
+        CmpPred::Eq | CmpPred::Ne | CmpPred::Negative | CmpPred::NonNegative => {
+            let pred = match pred {
+                CmpPred::Negative => CmpPred::Slt,
+                CmpPred::NonNegative => CmpPred::Sge,
+                p => p,
+            };
+            let v = result(ssa);
+            let z = zero(ssa);
+            Some(cmp(pred, v, z))
+        }
+        CmpPred::Overflow | CmpPred::NoOverflow => {
+            // Signed overflow: the sign of the result differs from that of both operands of an
+            // addition, or from that of `l` when the operands of a subtraction differ in sign.
+            let v = result(ssa);
+            let mut xor = |a, b| {
+                let op = SsaOp::BinOp {
+                    kind: BinKind::Xor,
+                    lhs: a,
+                    rhs: b,
+                    width: w,
+                };
+                ssa.new_value(blk, addr, w, op)
+            };
+            let a = xor(l, v);
+            let b = if is_add { xor(r, v) } else { xor(l, r) };
+            let both = SsaOp::BinOp {
+                kind: BinKind::And,
+                lhs: a,
+                rhs: b,
+                width: w,
+            };
+            let both = ssa.new_value(blk, addr, w, both);
+            let z = zero(ssa);
+            let pred = if pred == CmpPred::Overflow {
+                CmpPred::Slt
+            } else {
+                CmpPred::Sge
+            };
+            Some(cmp(pred, both, z))
+        }
+        CmpPred::Parity | CmpPred::NoParity => None,
+        _ if !is_add => Some(cmp(pred, l, r)),
+        CmpPred::Slt | CmpPred::Sle | CmpPred::Sgt | CmpPred::Sge => {
+            // `l + r` against 0, as `l` against `-r`.
+            let neg_r = if let SsaOp::Const(c, cw) = ssa.values[r.0 as usize].op {
+                let nc = 0u64.wrapping_sub(c) & cw.mask();
+                ssa.new_value(blk, addr, w, SsaOp::Const(nc, w))
+            } else {
+                let op = SsaOp::UnaryOp {
+                    kind: UnKind::Neg,
+                    val: r,
+                    width: w,
+                };
+                ssa.new_value(blk, addr, w, op)
+            };
+            Some(cmp(pred, l, neg_r))
+        }
+        _ => {
+            // The carry, and for `be`/`a` (`ls`/`hi`) the zero flag: `Some(true)` is "or zero",
+            // `Some(false)` "and not zero".
+            let x86 = ssa.arch == BinaryArch::X86_64;
+            let (carry, zf) = match (pred, x86) {
+                (CmpPred::Ult, true) | (CmpPred::Uge, false) => (true, None),
+                (CmpPred::Uge, true) | (CmpPred::Ult, false) => (false, None),
+                (CmpPred::Ule, true) => (true, Some(true)),
+                (CmpPred::Ugt, true) => (false, Some(false)),
+                (CmpPred::Ugt, false) => (true, Some(false)),
+                (CmpPred::Ule, false) => (false, Some(true)),
+                _ => return None,
+            };
+            if let SsaOp::Const(k, _) = ssa.values[r.0 as usize].op
+                && k & w.mask() != 0
+            {
+                // With `r` a constant other than 0, the carry is `l >= -r` and zero is `l == -r`.
+                let n = 0u64.wrapping_sub(k) & w.mask();
+                let n = ssa.new_value(blk, addr, w, SsaOp::Const(n, w));
+                let pred = match (carry, zf) {
+                    (true, None | Some(true)) => CmpPred::Uge,
+                    (false, None | Some(false)) => CmpPred::Ult,
+                    (true, Some(false)) => CmpPred::Ugt,
+                    (false, Some(true)) => CmpPred::Ule,
+                };
+                return Some(cmp(pred, l, n));
+            }
+            if zf.is_some() {
+                return None;
+            }
+            // Otherwise the carry is `l + r < l`.
+            let v = result(ssa);
+            let pred = if carry { CmpPred::Ult } else { CmpPred::Uge };
+            Some(cmp(pred, v, l))
+        }
+    }
+}
+
+/// Whether the operands of a floating-point comparison are unordered (`l != l || r != r`), or,
+/// with `set` false, ordered.
+fn unordered(
+    ssa: &mut SsaFunc,
+    (blk, addr): (BlockId, u64),
+    set: bool,
+    l: ValueId,
+    r: ValueId,
+    w: Width,
+) -> SsaOp {
+    let pred = if set { CmpPred::Ne } else { CmpPred::Eq };
+    let self_cmp = |v| SsaOp::Cmp {
+        pred,
+        lhs: v,
+        rhs: v,
+        width: w,
+    };
+    if l == r {
+        return self_cmp(l);
+    }
+    let a = ssa.new_value(blk, addr, Width::B8, self_cmp(l));
+    let b = ssa.new_value(blk, addr, Width::B8, self_cmp(r));
+    SsaOp::BinOp {
+        kind: if set { BinKind::Or } else { BinKind::And },
+        lhs: a,
+        rhs: b,
+        width: Width::B8,
+    }
+}
+
+/// Whether `pred` holds for the flags `nzcv` (`None` for the x86 parity flag).
+fn nzcv_satisfies_pred(nzcv: u8, pred: CmpPred) -> Option<bool> {
     let n = (nzcv >> 3) & 1 != 0;
     let z = (nzcv >> 2) & 1 != 0;
     let c = (nzcv >> 1) & 1 != 0;
     let v = (nzcv & 1) != 0;
-    match pred {
+    Some(match pred {
         CmpPred::Eq => z,
         CmpPred::Ne => !z,
         CmpPred::Uge => c,
@@ -1596,7 +1759,12 @@ fn nzcv_satisfies_pred(nzcv: u8, pred: CmpPred) -> bool {
         CmpPred::Slt => n != v,
         CmpPred::Sgt => !z && (n == v),
         CmpPred::Sle => z || (n != v),
-    }
+        CmpPred::Negative => n,
+        CmpPred::NonNegative => !n,
+        CmpPred::Overflow => v,
+        CmpPred::NoOverflow => !v,
+        CmpPred::Parity | CmpPred::NoParity => return None,
+    })
 }
 
 fn simplify_cmp(
@@ -1608,11 +1776,9 @@ fn simplify_cmp(
 ) -> Option<SsaOp> {
     if let (SsaOp::Const(lv, _), SsaOp::Const(rv, _)) =
         (&ssa.values[l.0 as usize].op, &ssa.values[r.0 as usize].op)
+        && let Some(v) = eval_const_cmp(pred, *lv, *rv, w)
     {
-        return Some(SsaOp::Const(
-            u64::from(eval_const_cmp(pred, *lv, *rv, w)),
-            Width::B8,
-        ));
+        return Some(SsaOp::Const(u64::from(v), Width::B8));
     }
     if matches!(pred, CmpPred::Eq | CmpPred::Ne)
         && w == Width::B8
@@ -2206,49 +2372,53 @@ fn simplify_binop_alloc(
     None
 }
 
-/// 64-bit division by a constant, which compilers emit as a high multiply and a shift, and the
-/// remainder computed from it:
-/// - `umulh(x, m) >> s` is `x / d` for every 64-bit `x` when `2^(64+s) <= m*d <= 2^(64+s) + 2^s`
-///   (Granlund and Montgomery 1994, theorem 4.2); `d` is the only candidate near `2^(64+s) / m`.
-/// - `(h >> s) - (x >> 63)` and `(h >> s) + (h >>> 63)`, with `h` the signed high product of `x`
-///   and `m` (plus `x` when `m` needs 64 bits), are `x / d`; see `signed_magic_divisor`.
+/// Division by a constant, which compilers emit as a high multiply and a shift, and the remainder
+/// computed from it, for `N`-bit values (`N` up to 64):
+/// - `umulh(x, m) >> s` is `x / d` for every `N`-bit `x` when `2^(N+s) <= m*d <= 2^(N+s) + 2^s`
+///   (Granlund and Montgomery 1994, theorem 4.2); `d` is the only candidate near `2^(N+s) / m`.
+/// - `(h >> s) - (x >> (N-1))` and `(h >> s) + (h >>> (N-1))`, with `h` the signed high product of
+///   `x` and `m` (plus `x` when `m` needs all `N` bits), are `x / d`; see `signed_magic_divisor`.
 /// - `x - (x / d) * d` is `x % d`.
-fn try_recover_div_by_const_64(
+fn try_recover_div_by_mul_hi(
     ssa: &mut SsaFunc,
     kind: BinKind,
     l: ValueId,
     r: ValueId,
     w: Width,
 ) -> Option<SsaOp> {
-    if w != Width::B64 {
+    let bits = w.bits();
+    if bits > 64 {
         return None;
     }
     let const_of = |ssa: &SsaFunc, v: ValueId| match ssa.values[ssa.resolve(v).0 as usize].op {
-        SsaOp::Const(c, _) => Some(c),
+        SsaOp::Const(c, _) => Some(c & w.mask()),
         _ => None,
     };
     match kind {
         BinKind::Lshr => {
-            let s = const_of(ssa, r).filter(|&s| s < 64)?;
+            let s = const_of(ssa, r).filter(|&s| s < u64::from(bits))?;
             let SsaOp::BinOp {
                 kind: BinKind::UMulHi,
                 lhs,
                 rhs,
-                ..
+                width,
             } = ssa.values[l.0 as usize].op
             else {
                 return None;
             };
+            if width != w {
+                return None;
+            }
             let (x, m) = match (const_of(ssa, lhs), const_of(ssa, rhs)) {
                 (_, Some(m)) => (ssa.resolve(lhs), m),
                 (Some(m), None) => (ssa.resolve(rhs), m),
                 (None, None) => return None,
             };
-            let n = 1u128 << (64 + s);
+            let n = 1u128 << (u64::from(bits) + s);
             let d0 = n / u128::from(m.max(1));
             let d = [d0, d0 + 1].into_iter().find(|&d| {
                 let md = u128::from(m) * d;
-                (2..=u128::from(u64::MAX)).contains(&d) && md >= n && md - n <= 1u128 << s
+                (2..=u128::from(w.mask())).contains(&d) && md >= n && md - n <= 1u128 << s
             })?;
             let (blk, addr) = (
                 ssa.values[l.0 as usize].block,
@@ -2263,7 +2433,7 @@ fn try_recover_div_by_const_64(
             })
         }
         BinKind::Sub | BinKind::Add => {
-            if let Some((x, d)) = signed_div_by_const_64(ssa, kind, l, r) {
+            if let Some((x, d)) = signed_div_by_mul_hi(ssa, kind, l, r, w) {
                 let (blk, addr) = (
                     ssa.values[l.0 as usize].block,
                     ssa.values[l.0 as usize].addr,
@@ -2294,20 +2464,22 @@ fn try_recover_div_by_const_64(
                     kind: dk @ (BinKind::UDiv | BinKind::SDiv),
                     lhs: qx,
                     rhs: qd,
-                    width: Width::B64,
+                    width: qw,
                 } = ssa.values[ssa.resolve(q).0 as usize].op
                 else {
                     return None;
                 };
-                (ssa.resolve(qx) == l && const_of(ssa, qd) == Some(d)).then(|| SsaOp::BinOp {
-                    kind: if dk == BinKind::UDiv {
-                        BinKind::URem
-                    } else {
-                        BinKind::SRem
-                    },
-                    lhs: l,
-                    rhs: ssa.resolve(dv),
-                    width: w,
+                (qw == w && ssa.resolve(qx) == l && const_of(ssa, qd) == Some(d)).then(|| {
+                    SsaOp::BinOp {
+                        kind: if dk == BinKind::UDiv {
+                            BinKind::URem
+                        } else {
+                            BinKind::SRem
+                        },
+                        lhs: l,
+                        rhs: ssa.resolve(dv),
+                        width: w,
+                    }
                 })
             })
         }
@@ -2315,24 +2487,32 @@ fn try_recover_div_by_const_64(
     }
 }
 
-/// `x` and `d` when `l kind r` is a signed 64-bit division of `x` by the constant `d`:
-/// `(h >> s) - (x >> 63)` (GCC) or `(h >> s) + (h >>> 63)` (clang, MSVC), where `h` is the high
-/// half of the signed product of `x` and the magic number, and `s` may be 0. Both add one when `x`
-/// is negative: `h` has the sign of `x`, and so does `h >> s`, which MSVC takes the sign bit of.
-fn signed_div_by_const_64(
+/// `x` and `d` when `l kind r` is a signed `N`-bit division of `x` by the constant `d`:
+/// `(h >> s) - (x >> (N-1))` (GCC) or `(h >> s) + (h >>> (N-1))` (clang, MSVC), where `h` is the
+/// high half of the signed product of `x` and the magic number, and `s` may be 0. Both add one
+/// when `x` is negative: `h` has the sign of `x`, and so does `h >> s`, which MSVC takes the sign
+/// bit of.
+fn signed_div_by_mul_hi(
     ssa: &SsaFunc,
     kind: BinKind,
     l: ValueId,
     r: ValueId,
+    w: Width,
 ) -> Option<(ValueId, u64)> {
     let op = |v: ValueId| &ssa.values[ssa.resolve(v).0 as usize].op;
-    let shift_63 = |v: ValueId, want: BinKind| match op(v) {
+    let sign_shift = u64::from(w.bits()) - 1;
+    let shift_sign = |v: ValueId, want: BinKind| match op(v) {
         SsaOp::BinOp {
             kind: k,
             lhs,
             rhs,
-            width: Width::B64,
-        } if *k == want && matches!(op(*rhs), SsaOp::Const(63, _)) => Some(ssa.resolve(*lhs)),
+            width,
+        } if *k == want
+            && *width == w
+            && matches!(op(*rhs), SsaOp::Const(c, _) if *c == sign_shift) =>
+        {
+            Some(ssa.resolve(*lhs))
+        }
         _ => None,
     };
     let candidates = if kind == BinKind::Add {
@@ -2341,18 +2521,18 @@ fn signed_div_by_const_64(
         vec![(l, r)]
     };
     for (est, sign) in candidates {
-        let Some((x, m, s)) = signed_mul_hi_shift(ssa, est) else {
+        let Some((x, m, s)) = signed_mul_hi_shift(ssa, est, w) else {
             continue;
         };
         let sign_ok = if kind == BinKind::Sub {
-            shift_63(sign, BinKind::Ashr) == Some(x)
+            shift_sign(sign, BinKind::Ashr).is_some_and(|x2| same_val_or_slice(ssa, x2, x))
         } else {
             // The sign bit of the high product, shifted or not, which may be a second copy of it.
-            shift_63(sign, BinKind::Lshr)
-                .and_then(|h| signed_mul_hi_shift(ssa, h))
-                .is_some_and(|(x2, m2, _)| x2 == x && m2 == m)
+            shift_sign(sign, BinKind::Lshr)
+                .and_then(|h| signed_mul_hi_shift(ssa, h, w))
+                .is_some_and(|(x2, m2, _)| same_val_or_slice(ssa, x2, x) && m2 == m)
         };
-        if sign_ok && let Some(d) = signed_magic_divisor(m, s) {
+        if sign_ok && let Some(d) = signed_magic_divisor(m, s, w.bits()) {
             return Some((x, d));
         }
     }
@@ -2360,17 +2540,19 @@ fn signed_div_by_const_64(
 }
 
 /// `(x, m, s)` for `v = h >> s` (or `v = h`, `s = 0`), where `h` is `smulh(x, m)` with `m` below
-/// `2^63`, or `smulh(x, m) + x` with `m` from `2^63` (the multiplier is `m` read as unsigned).
-fn signed_mul_hi_shift(ssa: &SsaFunc, v: ValueId) -> Option<(ValueId, u64, u32)> {
+/// `2^(N-1)`, or `smulh(x, m) + x` with `m` from `2^(N-1)` (the multiplier is `m` read as
+/// unsigned), all `N` bits wide.
+fn signed_mul_hi_shift(ssa: &SsaFunc, v: ValueId, w: Width) -> Option<(ValueId, u64, u32)> {
     let op = |v: ValueId| &ssa.values[ssa.resolve(v).0 as usize].op;
+    let bits = w.bits();
     let (h, s) = match op(v) {
         SsaOp::BinOp {
             kind: BinKind::Ashr,
             lhs,
             rhs,
-            width: Width::B64,
-        } => match op(*rhs) {
-            SsaOp::Const(s, _) if *s < 64 => (ssa.resolve(*lhs), *s as u32),
+            width,
+        } if *width == w => match op(*rhs) {
+            SsaOp::Const(s, _) if *s < u64::from(bits) => (ssa.resolve(*lhs), *s as u32),
             _ => return None,
         },
         _ => (ssa.resolve(v), 0),
@@ -2380,42 +2562,48 @@ fn signed_mul_hi_shift(ssa: &SsaFunc, v: ValueId) -> Option<(ValueId, u64, u32)>
             kind: BinKind::SMulHi,
             lhs,
             rhs,
-            ..
-        } => match (op(*lhs), op(*rhs)) {
-            (_, SsaOp::Const(m, _)) => Some((ssa.resolve(*lhs), *m)),
-            (SsaOp::Const(m, _), _) => Some((ssa.resolve(*rhs), *m)),
+            width,
+        } if *width == w => match (op(*lhs), op(*rhs)) {
+            (_, SsaOp::Const(m, _)) => Some((ssa.resolve(*lhs), *m & w.mask())),
+            (SsaOp::Const(m, _), _) => Some((ssa.resolve(*rhs), *m & w.mask())),
             _ => None,
         },
         _ => None,
     };
+    let top = 1u64 << (bits - 1);
     if let Some((x, m)) = mul_hi(h) {
-        return (m < 1 << 63).then_some((x, m, s));
+        return (m < top).then_some((x, m, s));
     }
     let SsaOp::BinOp {
         kind: BinKind::Add,
         lhs,
         rhs,
-        width: Width::B64,
+        width,
     } = op(h)
     else {
         return None;
     };
+    if *width != w {
+        return None;
+    }
     let (lhs, rhs) = (ssa.resolve(*lhs), ssa.resolve(*rhs));
     [(lhs, rhs), (rhs, lhs)].into_iter().find_map(|(p, x)| {
-        mul_hi(p).and_then(|(px, m)| (px == x && m >= 1 << 63).then_some((x, m, s)))
+        mul_hi(p)
+            .and_then(|(px, m)| (same_val_or_slice(ssa, px, x) && m >= top).then_some((x, m, s)))
     })
 }
 
-/// The divisor `d` for which `floor(x * m / 2^(64+s))`, plus one when `x` is negative, is the
-/// truncated quotient `x / d` for every signed 64-bit `x`. With `e = m*d - 2^(64+s)`,
-/// `x * m / 2^(64+s)` is `x/d + x*e / (d * 2^(64+s))`, and for `x` other than 0 the second term
+/// The divisor `d` for which `floor(x * m / 2^(N+s))`, plus one when `x` is negative, is the
+/// truncated quotient `x / d` for every signed `N`-bit `x`. With `e = m*d - 2^(N+s)`,
+/// `x * m / 2^(N+s)` is `x/d + x*e / (d * 2^(N+s))`, and for `x` other than 0 the second term
 /// moves `x/d` away from zero by more than 0 and at most `1/d` when `0 < e <= 2^(s+1)`, since
-/// `|x| <= 2^63`. Only the `d` just above `2^(64+s) / m` can meet that.
-fn signed_magic_divisor(m: u64, s: u32) -> Option<u64> {
-    let n = 1u128 << (64 + s);
+/// `|x| <= 2^(N-1)`. Only the `d` just above `2^(N+s) / m` can meet that.
+fn signed_magic_divisor(m: u64, s: u32, bits: u32) -> Option<u64> {
+    let n = 1u128 << (bits + s);
     let m = u128::from(m.max(1));
     let d = n / m + 1;
-    ((2..=i64::MAX as u128).contains(&d) && m * d - n <= 1u128 << (s + 1)).then_some(d as u64)
+    let max_d = (1u128 << (bits - 1)) - 1;
+    ((2..=max_d).contains(&d) && m * d - n <= 1u128 << (s + 1)).then_some(d as u64)
 }
 
 fn try_recover_magic_div_or_mod(

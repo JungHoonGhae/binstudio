@@ -62,6 +62,13 @@ pub enum LowFlagOp {
         rhs: Box<LowExpr>,
         width: Width,
     },
+    /// The flags of a multiply: set when `lhs` (the high half of the product) is not `rhs` (what
+    /// the high half is when the low half holds the whole product).
+    MulOverflow {
+        lhs: Box<LowExpr>,
+        rhs: Box<LowExpr>,
+        width: Width,
+    },
 }
 
 #[derive(Clone, Debug)]
