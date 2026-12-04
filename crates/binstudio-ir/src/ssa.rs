@@ -550,7 +550,7 @@ impl BraunBuilder {
                     let addr = ssa.blocks[cur_bb.0 as usize].start_va;
                     // Read before any write on the way from the function's entry: the register's
                     // value on entry. Parameters and callee-saved registers are bound there already.
-                    let op = if addr == ssa.start_va && var < REG_FLAGS as u32 {
+                    let op = if cur_bb == BlockId(0) && var < REG_FLAGS as u32 {
                         SsaOp::EntryValue(var as u16)
                     } else {
                         SsaOp::Undef

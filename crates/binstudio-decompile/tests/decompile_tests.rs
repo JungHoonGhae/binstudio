@@ -958,7 +958,8 @@ fn test_decompile_incoming_stack_args_and_entry_registers() {
     let mut configs: Vec<(&str, String, Vec<&str>)> =
         vec![("native_o2", "clang".to_string(), vec!["-O2"])];
     if let Some(cc) = find_x86_64_compiler() {
-        configs.push(("x64_o2", cc, vec!["-O2"]));
+        // `-fcf-protection` starts each function with `endbr64`, as Ubuntu's GCC does by default.
+        configs.push(("x64_o2", cc, vec!["-O2", "-fcf-protection"]));
     }
 
     for (tag, cc, flags) in configs {
