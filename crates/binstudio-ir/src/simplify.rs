@@ -437,6 +437,7 @@ fn run_sccp(ssa: &mut SsaFunc) -> bool {
                 | SsaOp::VecExtractLane { .. }
                 | SsaOp::Undef
                 | SsaOp::EntryValue(_)
+                | SsaOp::AfterCall(_)
         ) || matches!(
             vd.op,
             SsaOp::BinOp {

@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use binstudio_ir::{
-    BinKind, BlockId, CallTarget, CmpPred, SsaFunc, SsaOp, Terminator, UnKind, ValueId, Width,
+    BinKind, BlockId, CallTarget, CmpPred, REG_VEC_BASE, SsaFunc, SsaOp, Terminator, UnKind,
+    ValueId, Width, X64_RDX, swift_error_reg,
 };
 use binstudio_loader::{BinaryArch, BinaryFormat, BinaryIndex, FuncId};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -582,6 +583,11 @@ impl<'a> StructCtx<'a> {
             }
             SsaOp::InitialSaved(reg) => CExpr::Var(format!("saved_r{reg}")),
             SsaOp::EntryValue(reg) => CExpr::Var(entry_value_name(self.index.arch, *reg)),
+            SsaOp::AfterCall(reg) => CExpr::Var(after_call_value_name(
+                self.index.arch,
+                *reg,
+                self.ssa.values[r.0 as usize].addr,
+            )),
             SsaOp::Undef => CExpr::Var(undef_value_name(self.ssa.values[r.0 as usize].addr)),
             SsaOp::Const(v, w) => {
                 let ty = self.types.value_types.get(r.0 as usize);
@@ -2001,6 +2007,7 @@ impl<'a> StructCtx<'a> {
                                     | SsaOp::Param(_)
                                     | SsaOp::FpParam(_)
                                     | SsaOp::EntryValue(_)
+                                    | SsaOp::AfterCall(_)
                                     | SsaOp::GlobalAddr(_)
                                     | SsaOp::StackAddr(_)
                             )
@@ -2026,6 +2033,7 @@ impl<'a> StructCtx<'a> {
                                         | SsaOp::Param(_)
                                         | SsaOp::FpParam(_)
                                         | SsaOp::EntryValue(_)
+                                        | SsaOp::AfterCall(_)
                                         | SsaOp::GlobalAddr(_)
                                         | SsaOp::StackAddr(_)
                                         | SsaOp::Phi { .. }
@@ -3568,6 +3576,8 @@ impl<'a> StructCtx<'a> {
     /// The values the C output has no expression for, each to be declared once, uninitialized, with
     /// a warning, as (address, name, declared type, warning):
     /// - a register read on entry that is not a parameter (`SsaOp::EntryValue`): `in_rax`;
+    /// - a register read after a call that does not preserve it (`SsaOp::AfterCall`):
+    ///   `x1_after_<call address>`;
     /// - the result of an instruction that is not lifted, or of an operation with no C form
     ///   (`has_no_c_form`): `unlifted_<address>`;
     /// - a read that no write reaches (`SsaOp::Undef`): `undef_<address>`.
@@ -3584,6 +3594,27 @@ impl<'a> StructCtx<'a> {
                         gpr_name(arch, *reg)
                     );
                     (self.ssa.start_va, name, warning)
+                }
+                SsaOp::AfterCall(reg) => {
+                    let name = after_call_value_name(arch, *reg, vd.addr);
+                    let reg_s = reg_name(arch, *reg);
+                    let second_ret = match (arch, self.index.format) {
+                        (BinaryArch::Arm64, _) => Some(1),
+                        (BinaryArch::X86_64, BinaryFormat::Pe) => None,
+                        (BinaryArch::X86_64, _) => Some(X64_RDX),
+                    };
+                    let what = if *reg == swift_error_reg(arch) {
+                        format!("can set {reg_s}, Swift's error register")
+                    } else if Some(*reg) == second_ret {
+                        format!("does not preserve {reg_s}, which can hold a second return value")
+                    } else {
+                        format!("does not preserve {reg_s}")
+                    };
+                    let warning = format!(
+                        "the call at {:#x} {what}; {name} stands for {reg_s} after it",
+                        vd.addr
+                    );
+                    (vd.addr, name, warning)
                 }
                 SsaOp::Undef => {
                     let name = undef_value_name(vd.addr);
@@ -3668,6 +3699,21 @@ fn undef_value_name(addr: u64) -> String {
 /// that is not a parameter: `in_rax`, `in_x8`.
 fn entry_value_name(arch: BinaryArch, reg: u16) -> String {
     format!("in_{}", gpr_name(arch, reg))
+}
+
+/// The name the C output gives the value a register holds after a call that does not preserve it:
+/// `x1_after_100003f2c` for `x1` after the call at `0x100003f2c`.
+fn after_call_value_name(arch: BinaryArch, reg: u16, call_addr: u64) -> String {
+    format!("{}_after_{call_addr:x}", reg_name(arch, reg))
+}
+
+/// A general-purpose or vector register's name: `x1`, `rdx`, `v1`, `xmm1`.
+fn reg_name(arch: BinaryArch, reg: u16) -> String {
+    match (arch, reg.checked_sub(REG_VEC_BASE)) {
+        (BinaryArch::Arm64, Some(n)) => format!("v{n}"),
+        (BinaryArch::X86_64, Some(n)) => format!("xmm{n}"),
+        (_, None) => gpr_name(arch, reg),
+    }
 }
 
 fn gpr_name(arch: BinaryArch, reg: u16) -> String {

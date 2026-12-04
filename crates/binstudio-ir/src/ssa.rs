@@ -13,7 +13,7 @@ use crate::low::{LowCond, LowExpr, LowFlagOp, LowFunc, LowInsnKind};
 use crate::simplify;
 use crate::types::{
     AbiProfile, BinKind, BlockId, CallTarget, CmpPred, FlagOpKind, REG_CALL_TARGET, REG_FLAGS,
-    REG_SWITCH_INDEX, REG_VEC_BASE, UnKind, ValueId, Width,
+    REG_SWITCH_INDEX, REG_VEC_BASE, UnKind, ValueId, Width, X64_R12,
 };
 
 #[derive(Clone, Debug)]
@@ -26,6 +26,12 @@ pub enum SsaOp {
     /// for example `al` in a SysV variadic function, or `x8`, the indirect result pointer on
     /// arm64. Unknown, but not undefined.
     EntryValue(u16),
+    /// The value of register `reg` after a call that does not preserve it; the value's `addr` is
+    /// the call's. The call's result is in the return registers; a callee may change any
+    /// caller-saved register (on arm64 and SysV this includes the register that holds the second
+    /// half of a two-register result), and Swift's error register when the caller zeroed it for
+    /// the call. Unknown, but not undefined.
+    AfterCall(u16),
     Const(u64, Width),
     Const128 {
         lo: u64,
@@ -250,7 +256,8 @@ impl SsaOp {
             | Self::GlobalAddr(_)
             | Self::Intrinsic(_)
             | Self::Undef
-            | Self::EntryValue(_) => {}
+            | Self::EntryValue(_)
+            | Self::AfterCall(_) => {}
         }
     }
 }
@@ -838,6 +845,95 @@ impl BraunBuilder {
     }
 }
 
+/// The registers a call does not preserve besides its return registers: every general-purpose
+/// and vector register the calling convention does not make callee-saved, except the stack
+/// pointer and a reserved register. Vector registers the convention saves in part (the low half of
+/// `v8` to `v15` on arm64) are taken as saved.
+fn call_clobbered_regs(abi: &AbiProfile, arch: BinaryArch) -> Vec<u16> {
+    let (gprs, vecs) = match arch {
+        BinaryArch::Arm64 => (31, 32),
+        BinaryArch::X86_64 => (16, 16),
+    };
+    (0..gprs)
+        .filter(|&r| {
+            r != abi.ret_reg && r != abi.sp_reg && !abi.is_callee_saved(r) && !abi.is_reserved(r)
+        })
+        .chain(
+            (0..vecs)
+                .map(|i| REG_VEC_BASE + i)
+                .filter(|&r| r != abi.fp_ret_reg && !abi.is_callee_saved(r)),
+        )
+        .collect()
+}
+
+/// Whether a call is to a stack probe (`___chkstk_darwin`, `__chkstk`, `___chkstk_ms`). A compiler
+/// calls one in the prologue of a function with a large frame, with the frame size in a register,
+/// and keeps values in the other registers across it, the arguments included: the probe writes no
+/// register its caller reads after it, not even the return register.
+fn is_stack_probe(
+    ssa: &SsaFunc,
+    index: &BinaryIndex,
+    target: &CallTarget,
+    callee: Option<ValueId>,
+) -> bool {
+    let name = match target {
+        CallTarget::Direct(va) => index.resolve_symbol(*va),
+        CallTarget::Named(name) => Some(std::borrow::Cow::Borrowed(name.as_str())),
+        CallTarget::Indirect => callee.and_then(|c| {
+            let SsaOp::Load {
+                addr,
+                width: Width::B64,
+            } = ssa.values[ssa.resolve(c).0 as usize].op
+            else {
+                return None;
+            };
+            let SsaOp::GlobalAddr(slot) = ssa.values[ssa.resolve(addr).0 as usize].op else {
+                return None;
+            };
+            simplify::readonly_bound_import(index, slot).map(std::borrow::Cow::Borrowed)
+        }),
+    };
+    name.is_some_and(|n| {
+        matches!(
+            n.trim_start_matches('_'),
+            "chkstk_darwin" | "chkstk" | "chkstk_ms"
+        )
+    })
+}
+
+/// Swift's error register (`x21`, `r12`): callee-saved in C, but a throwing Swift function sets
+/// it, and its caller zeroes it for the call and tests it after.
+pub fn swift_error_reg(arch: BinaryArch) -> u16 {
+    match arch {
+        BinaryArch::Arm64 => 21,
+        BinaryArch::X86_64 => X64_R12,
+    }
+}
+
+/// Whether `v` is zero by construction: the constant 0, or `x ^ x` or `x - x` (the x86 zeroing
+/// idioms), possibly extended or cut to a narrower width.
+fn is_zeroed(ssa: &SsaFunc, v: ValueId, depth: u8) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    match ssa.values[ssa.resolve(v).0 as usize].op {
+        SsaOp::Const(0, _) => true,
+        SsaOp::BinOp {
+            kind: BinKind::Xor | BinKind::Sub,
+            lhs,
+            rhs,
+            ..
+        } => ssa.resolve(lhs) == ssa.resolve(rhs),
+        SsaOp::UnaryOp {
+            kind: UnKind::Zext | UnKind::Sext | UnKind::Trunc,
+            val,
+            ..
+        }
+        | SsaOp::BitSlice { val, lsb: 0, .. } => is_zeroed(ssa, val, depth + 1),
+        _ => false,
+    }
+}
+
 fn resolve_call_target(target: &CallTarget, index: &BinaryIndex) -> CallTarget {
     match target {
         CallTarget::Direct(va) => {
@@ -898,9 +994,11 @@ fn braun_lift_blocks(
             }
         }
     }
+    let clobbered = call_clobbered_regs(abi, index.arch);
     if has_calls {
         writable_vars.insert(abi.ret_reg as u32);
         writable_vars.insert(abi.fp_ret_reg as u32);
+        writable_vars.extend(clobbered.iter().map(|&r| r as u32));
     }
 
     let mut bind_entry = |var: u32, val: ValueId| {
@@ -1036,8 +1134,26 @@ fn braun_lift_blocks(
                     );
                     call_sp_vals.insert(call_val, sp_at_call);
                     call_fp_args.insert(call_val, fp_args);
-                    builder.write_var(abi.ret_reg as u32, bb, call_val);
-                    builder.write_var(abi.fp_ret_reg as u32, bb, call_val);
+                    if !is_stack_probe(ssa, index, target, callee) {
+                        builder.write_var(abi.ret_reg as u32, bb, call_val);
+                        builder.write_var(abi.fp_ret_reg as u32, bb, call_val);
+                        // A call can set Swift's error register when the caller zeroed it for the
+                        // call, or left it as an earlier throwing call set it: on the path where
+                        // that call threw nothing it is still zero.
+                        let err_reg = swift_error_reg(index.arch);
+                        let err_before = builder.read_var(err_reg as u32, bb, ssa, Width::B64);
+                        let sets_swift_error = is_zeroed(ssa, err_before, 0)
+                            || matches!(ssa.values[err_before.0 as usize].op, SsaOp::AfterCall(r) if r == err_reg);
+                        for &reg in clobbered.iter().chain(sets_swift_error.then_some(&err_reg)) {
+                            let width = if reg >= REG_VEC_BASE {
+                                Width::B256
+                            } else {
+                                Width::B64
+                            };
+                            let after = ssa.new_value(bb, insn.addr, width, SsaOp::AfterCall(reg));
+                            builder.write_var(reg as u32, bb, after);
+                        }
+                    }
                     let nr = *is_noreturn
                         || matches!(target, CallTarget::Direct(va) if noreturn_vas.contains(va));
                     if nr {
@@ -2962,22 +3078,14 @@ fn recover_calls_and_abi(
                 // Caller-side register-def fallback for unknown external / indirect calls.
                 for (i, &a) in args.iter().enumerate() {
                     let r = ssa.resolve(a);
-                    let is_passthrough = matches!(
-                        ssa.values[r.0 as usize].op,
-                        SsaOp::Undef | SsaOp::EntryValue(_) | SsaOp::InitialSaved(_)
-                    ) || matches!(ssa.values[r.0 as usize].op, SsaOp::Param(p) if p as usize == i && i > 0);
-                    if is_passthrough && i >= 1 {
+                    if i >= 1 && is_unset_arg(ssa, r, i) {
                         break;
                     }
                     recovered_args.push(r);
                 }
                 while let Some(&last) = recovered_args.last() {
                     let idx = recovered_args.len() - 1;
-                    let uninit = matches!(
-                        ssa.values[last.0 as usize].op,
-                        SsaOp::Undef | SsaOp::EntryValue(_) | SsaOp::InitialSaved(_)
-                    ) || matches!(ssa.values[last.0 as usize].op, SsaOp::Param(p) if p as usize == idx && idx >= 1);
-                    if uninit {
+                    if is_unset_arg(ssa, last, idx) {
                         recovered_args.pop();
                     } else {
                         break;
@@ -3204,6 +3312,33 @@ fn recover_calls_and_abi(
     ssa.fp_param_count = fp_live.iter().max().map_or(0, |&m| m as usize + 1);
     ssa.max_param_used = (!param_slots.is_empty()).then(|| (param_slots.len() - 1) as u16);
     ssa.param_slots = param_slots;
+}
+
+/// Whether the value an argument register holds at a call of unknown signature is one the
+/// function did not set for that call: unknown on entry or undefined, the value a callee-saved
+/// register or an earlier call left, the function's own parameter in the same slot, or a phi of
+/// only such values. Such a register is not an argument of the call. `false` when the phis to look
+/// through are too many.
+fn is_unset_arg(ssa: &SsaFunc, v: ValueId, slot: usize) -> bool {
+    let mut stack = vec![v];
+    let mut seen_phis = FxHashSet::default();
+    while let Some(cur) = stack.pop() {
+        let r = ssa.resolve(cur);
+        match &ssa.values[r.0 as usize].op {
+            SsaOp::Undef | SsaOp::EntryValue(_) | SsaOp::AfterCall(_) | SsaOp::InitialSaved(_) => {}
+            SsaOp::Param(p) if *p as usize == slot && slot > 0 => {}
+            SsaOp::Phi { incoming, .. } => {
+                if seen_phis.insert(r) {
+                    if seen_phis.len() > 64 {
+                        return false;
+                    }
+                    stack.extend(incoming.iter().map(|&(_, iv)| iv));
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn is_undef_plus_stored_phi(ssa: &SsaFunc, v: ValueId, stored_vals: &FxHashSet<ValueId>) -> bool {
