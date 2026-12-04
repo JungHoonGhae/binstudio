@@ -12,7 +12,7 @@ Turn compiled macOS, Linux, and Windows executables into readable C and visual c
 
 v0.1 decompiles ARM64 and x86_64 executables in Mach-O, ELF, and PE format. On optimized, stripped C and C++ binaries its C is less accurate than Ghidra's and Kuna's, and types, call arguments, or control flow can be wrong without a warning; on the one Rust function tested it did better than both, and IDA has not been tested ([side-by-side comparison](docs/comparison.md)). It is built for a fast first look at large binaries with AI agents annotating live; check the functions that matter against the disassembly or another decompiler.
 
-> v0.1.0 (`rust-toolchain.toml` = `1.95.0`). Prebuilt binaries for macOS (Apple silicon), Linux (x86_64), and Windows (x86_64) are on the [Releases](https://github.com/JungHoonGhae/binstudio/releases) page.
+> v0.1.1 (`rust-toolchain.toml` = `1.95.0`). Prebuilt binaries for macOS (Apple silicon), Linux (x86_64), and Windows (x86_64) are on the [Releases](https://github.com/JungHoonGhae/binstudio/releases) page.
 
 </div>
 
@@ -170,7 +170,7 @@ BinStudio focuses on doing one job fast and cleanly, complementing other tools r
   <img alt="BinStudio vs Ghidra 12.2 and radare2 6.1.6 benchmark multipliers on Apple M4 Max" src="assets/benchmarks-light.svg" width="100%" />
 </picture>
 
-Measured on an Apple M4 Max (`16` logical CPUs, `64.0 GiB` RAM, ARM64 Mach-O binaries) across `1` warmup + `5` timed trials with 20 ms process-group RSS sampling including child processes. The tools do not do the same work in these rows: the "What is timed" column says what each side does, and the ratio is plain wall time and memory, not a speedup on equal work. For the same functions decompiled by BinStudio, Ghidra, and Kuna, with the output side by side, see [docs/comparison.md](docs/comparison.md). These rows were measured at commit `98bd905c`, before the decompiler fixes in [#38](https://github.com/JungHoonGhae/binstudio/pull/38) to [#49](https://github.com/JungHoonGhae/binstudio/pull/49), and have not been measured again since; the comparison's own timing of the old and new builds is in [docs/comparison.md](docs/comparison.md#speed-and-memory-before-and-after).
+Measured on an Apple M4 Max (`16` logical CPUs, `64.0 GiB` RAM, ARM64 Mach-O binaries) across `1` warmup + `5` timed trials with 20 ms process-group RSS sampling including child processes. The tools do not do the same work in these rows: the "What is timed" column says what each side does, and the ratio is plain wall time and memory, not a speedup on equal work. For the same functions decompiled by BinStudio, Ghidra, and Kuna, with the output side by side, see [docs/comparison.md](docs/comparison.md). These rows were measured at commit `98bd905c`, before the decompiler fixes in [#38](https://github.com/JungHoonGhae/binstudio/pull/38) to [#52](https://github.com/JungHoonGhae/binstudio/pull/52), and have not been measured again since; the comparison's own timing of the old and new builds is in [docs/comparison.md](docs/comparison.md#speed-and-memory-before-and-after).
 
 | Workload | What is timed | `BinStudio` (`binstudio`) | Baseline | Ratio (baseline / BinStudio) |
 | :--- | :--- | :--- | :--- | :--- |

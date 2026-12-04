@@ -514,7 +514,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "binstudio-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "binstudio-cfg-layout",
  "binstudio-db",
@@ -536,14 +536,14 @@ dependencies = [
 
 [[package]]
 name = "binstudio-cfg-layout"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "binstudio-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "binstudio-db",
  "binstudio-decompile",
@@ -562,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "binstudio-db"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "binstudio-decompile",
@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "binstudio-decompile"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "binstudio-ir",
  "binstudio-loader",
@@ -591,7 +591,7 @@ dependencies = [
 
 [[package]]
 name = "binstudio-ir"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "binstudio-loader",
  "exarmo-aarch64",
@@ -603,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "binstudio-loader"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cpp_demangle",
  "exarmo-aarch64",
@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "binstudio-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "binstudio-db",
@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "binstudio-oracle"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "binstudio-decompile",
  "binstudio-ir",

@@ -10,7 +10,7 @@
   },
   "decompile": {
     "versions": {
-      "binstudio": "binstudio 0.1.0",
+      "binstudio": "binstudio 0.1.1",
       "kuna": "kuna 1.1014",
       "ghidra": "Ghidra 12.2",
       "java": "openjdk version \"25.0.5.0.3\" 2026-10-24"
@@ -64,7 +64,7 @@
           "rva": "0x100038588",
           "name": "sub_100038588",
           "warnings": [],
-          "lines": 4055
+          "lines": 4071
         },
         "ghidra": {
           "status": "function_at_address",
@@ -114,7 +114,7 @@
           "rva": "0x420590",
           "name": "sub_420590",
           "warnings": [],
-          "lines": 113
+          "lines": 115
         },
         "ghidra": {
           "status": "function_at_address",
@@ -189,7 +189,7 @@
             "at 0x41c51a, `Movhps` is not lifted; unlifted_41c51a stands for its result",
             "at 0x41c5be, `Movhps` is not lifted; unlifted_41c5be stands for its result"
           ],
-          "lines": 1831
+          "lines": 1835
         },
         "ghidra": {
           "status": "function_at_address",
@@ -217,7 +217,7 @@
           "warnings": [
             "at 0x434b46, `Adc` is not lifted; unlifted_434b46 stands for its result"
           ],
-          "lines": 3149
+          "lines": 3161
         },
         "ghidra": {
           "status": "function_at_address",
@@ -1535,5 +1535,6 @@
         ]
       }
     ]
-  }
+  },
+  "binstudio_rerun_at": "2026-12-04T14:01:44+00:00"
 }
