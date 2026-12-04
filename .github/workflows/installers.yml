@@ -1,0 +1,216 @@
+name: Installers
+
+# Lints install.sh and runs install.sh and install.ps1 end to end against the published
+# GitHub release, so a broken installer or a release without the expected assets shows up here.
+on:
+  pull_request:
+    branches: [main]
+    paths: [install.sh, install.ps1, .github/workflows/installers.yml]
+  push:
+    branches: [main]
+    paths: [install.sh, install.ps1, .github/workflows/installers.yml]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+concurrency:
+  group: installers-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    name: shellcheck install.sh
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint install.sh
+        run: |
+          shellcheck --version
+          shellcheck install.sh
+
+  macos:
+    name: install.sh on macOS
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the latest release
+        run: |
+          export TMPDIR="$RUNNER_TEMP/tmp" BINSTUDIO_INSTALL_DIR="$RUNNER_TEMP/latest"
+          mkdir -p "$TMPDIR"
+          sh < install.sh | tee "$RUNNER_TEMP/latest.log"
+          test -z "$(ls -A "$TMPDIR")"
+          grep 'is not on your PATH' "$RUNNER_TEMP/latest.log"
+          "$BINSTUDIO_INSTALL_DIR/binstudio" --version
+          "$BINSTUDIO_INSTALL_DIR/binstudio" inspect /usr/bin/sqlite3 > "$RUNNER_TEMP/inspect.log"
+          head -3 "$RUNNER_TEMP/inspect.log"
+          status=0
+          "$BINSTUDIO_INSTALL_DIR/binstudio-app" --help 2> "$RUNNER_TEMP/app.log" || status=$?
+          test "$status" -eq 2
+          grep '^Usage: binstudio-app' "$RUNNER_TEMP/app.log"
+      - name: Install a pinned release
+        run: |
+          BINSTUDIO_VERSION=v0.1.0 BINSTUDIO_INSTALL_DIR="$RUNNER_TEMP/pinned" sh < install.sh
+          "$RUNNER_TEMP/pinned/binstudio" --version | grep -x 'binstudio 0.1.0'
+
+  linux:
+    name: install.sh on ${{ matrix.image }} (${{ matrix.downloader }})
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: ubuntu:24.04 # glibc 2.39: binstudio and binstudio-app
+            downloader: curl
+          - image: ubuntu:22.04 # glibc 2.35: binstudio only
+            downloader: wget
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ${{ matrix.downloader }}
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates ${{ matrix.downloader }}
+      - name: Install the latest release
+        run: |
+          mkdir -p /tmp/installer-tmp
+          TMPDIR=/tmp/installer-tmp sh < install.sh | tee /tmp/latest.log
+          test -z "$(ls -A /tmp/installer-tmp)"
+          grep 'is not on your PATH' /tmp/latest.log
+          ~/.local/bin/binstudio --version
+          ~/.local/bin/binstudio inspect /bin/ls > /tmp/inspect.log
+          head -3 /tmp/inspect.log
+      - name: Check that binstudio-app loads
+        if: matrix.image == 'ubuntu:24.04'
+        run: |
+          status=0
+          ~/.local/bin/binstudio-app --help 2> /tmp/app.log || status=$?
+          test "$status" -eq 2
+          grep '^Usage: binstudio-app' /tmp/app.log
+      - name: Check that only the CLI was installed
+        if: matrix.image == 'ubuntu:22.04'
+        run: |
+          test ! -e ~/.local/bin/binstudio-app
+          grep 'binstudio-app was not installed: it needs glibc 2.39 or newer' /tmp/latest.log
+      - name: Install a pinned release
+        run: |
+          BINSTUDIO_VERSION=0.1.0 BINSTUDIO_INSTALL_DIR=/tmp/pinned sh < install.sh
+          /tmp/pinned/binstudio --version | grep -x 'binstudio 0.1.0'
+      - name: Refuse a corrupted checksum
+        if: matrix.downloader == 'curl'
+        run: |
+          # A curl wrapper that zeroes every hash in the downloaded SHA256SUMS.txt.
+          mkdir -p /tmp/shim /tmp/installer-tmp
+          real_curl=$(command -v curl)
+          cat > /tmp/shim/curl <<EOF
+          #!/bin/sh
+          "$real_curl" "\$@" || exit \$?
+          out="" prev=""
+          for arg in "\$@"; do [ "\$prev" = --output ] && out=\$arg; prev=\$arg; done
+          case "\$out" in
+              *SHA256SUMS.txt) sed -i 's/^[0-9a-f]\{64\}/0000000000000000000000000000000000000000000000000000000000000000/' "\$out" ;;
+          esac
+          EOF
+          chmod 755 /tmp/shim/curl
+          status=0
+          PATH="/tmp/shim:$PATH" TMPDIR=/tmp/installer-tmp BINSTUDIO_INSTALL_DIR=/tmp/corrupt \
+            sh < install.sh 2> /tmp/corrupt.log || status=$?
+          cat /tmp/corrupt.log
+          test "$status" -ne 0
+          grep 'checksum mismatch' /tmp/corrupt.log
+          test ! -e /tmp/corrupt
+          test -z "$(ls -A /tmp/installer-tmp)"
+      - name: Refuse to install without a SHA-256 tool
+        if: matrix.downloader == 'curl'
+        run: |
+          rm -f /usr/bin/sha256sum /usr/bin/shasum
+          status=0
+          BINSTUDIO_INSTALL_DIR=/tmp/no-sha256 sh < install.sh 2> /tmp/no-sha256.log || status=$?
+          cat /tmp/no-sha256.log
+          test "$status" -ne 0
+          grep 'needs sha256sum or shasum' /tmp/no-sha256.log
+          test ! -e /tmp/no-sha256
+
+  linux-arm64:
+    name: install.sh on Linux arm64 (no prebuilt binaries)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Refuse with a pointer to building from source
+        run: |
+          status=0
+          BINSTUDIO_INSTALL_DIR="$RUNNER_TEMP/arm64" sh < install.sh 2> "$RUNNER_TEMP/arm64.log" || status=$?
+          cat "$RUNNER_TEMP/arm64.log"
+          test "$status" -ne 0
+          grep 'no prebuilt binaries' "$RUNNER_TEMP/arm64.log"
+          grep 'Build BinStudio from source instead' "$RUNNER_TEMP/arm64.log"
+          test ! -e "$RUNNER_TEMP/arm64"
+
+  windows:
+    name: install.ps1 on Windows (${{ matrix.shell }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [pwsh, powershell] # PowerShell 7 and Windows PowerShell 5.1
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the latest release
+        run: |
+          $env:BINSTUDIO_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'latest'
+          $tempDirs = { @(Get-ChildItem ([System.IO.Path]::GetTempPath()) -Filter 'binstudio-install-*' -Directory).Count }
+          $before = & $tempDirs
+          $log = Get-Content -Raw .\install.ps1 | Invoke-Expression 6>&1 | Out-String
+          Write-Output $log
+          if ((& $tempDirs) -ne $before) { throw 'the temporary folder was not removed' }
+          if ($log -notmatch 'is not on your PATH') { throw 'no PATH hint' }
+          $bin = Join-Path $env:BINSTUDIO_INSTALL_DIR 'binstudio.exe'
+          & $bin --version
+          $inspect = & $bin inspect "$env:SystemRoot\System32\cmd.exe"
+          if ($LASTEXITCODE -ne 0) { throw "binstudio inspect failed with exit code $LASTEXITCODE" }
+          $inspect | Select-Object -First 3
+          $appLog = Join-Path $env:RUNNER_TEMP 'app.log'
+          $app = Start-Process -FilePath (Join-Path $env:BINSTUDIO_INSTALL_DIR 'binstudio-app.exe') -ArgumentList '--help' -NoNewWindow -Wait -PassThru -RedirectStandardError $appLog
+          Get-Content $appLog
+          if ($app.ExitCode -ne 2 -or -not (Select-String -LiteralPath $appLog -Pattern '^Usage: binstudio-app' -Quiet)) { throw 'binstudio-app did not load' }
+          exit 0
+      - name: Install a pinned release
+        run: |
+          $env:BINSTUDIO_VERSION = 'v0.1.0'
+          $env:BINSTUDIO_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'pinned'
+          Get-Content -Raw .\install.ps1 | Invoke-Expression
+          $version = & (Join-Path $env:BINSTUDIO_INSTALL_DIR 'binstudio.exe') --version
+          if ($version -ne 'binstudio 0.1.0') { throw "unexpected version: $version" }
+          exit 0
+      - name: Refuse a corrupted checksum
+        run: |
+          # Shadows Invoke-WebRequest to zero every hash in the downloaded SHA256SUMS.txt.
+          function global:Invoke-WebRequest {
+            param([switch] $UseBasicParsing, [string] $Uri, [string] $OutFile)
+            Microsoft.PowerShell.Utility\Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $OutFile
+            if ($OutFile -like '*SHA256SUMS.txt') {
+              (Get-Content -LiteralPath $OutFile) -replace '^[0-9a-f]{64}', ('0' * 64) | Set-Content -LiteralPath $OutFile
+            }
+          }
+          $env:BINSTUDIO_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'corrupt'
+          $message = $null
+          try { Get-Content -Raw .\install.ps1 | Invoke-Expression } catch { $message = $_.Exception.Message }
+          Write-Output "installer error: $message"
+          if ($message -notmatch 'Checksum mismatch') { throw 'the installer did not refuse the corrupted checksum' }
+          if (Test-Path -LiteralPath $env:BINSTUDIO_INSTALL_DIR) { throw 'something was installed' }
+          exit 0
+      - name: Refuse an architecture without prebuilt binaries
+        run: |
+          $env:PROCESSOR_ARCHITECTURE = 'ARM64'
+          $env:BINSTUDIO_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'arm64'
+          $message = $null
+          try { Get-Content -Raw .\install.ps1 | Invoke-Expression } catch { $message = $_.Exception.Message }
+          Write-Output "installer error: $message"
+          if ($message -notmatch 'Build BinStudio from source instead') { throw 'the installer did not refuse ARM64' }
+          if (Test-Path -LiteralPath $env:BINSTUDIO_INSTALL_DIR) { throw 'something was installed' }
+          exit 0
