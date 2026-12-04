@@ -8,8 +8,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::cfg_pass::{LowBlock, compute_low_dominators};
 use crate::lift_x86_64::decode_x86_64_tail;
-use crate::low::{LowCond, LowExpr, LowFlagOp, LowFunc, LowInsnKind};
-use crate::types::{BinKind, CmpPred, UnKind, Width};
+use crate::low::{LowCond, LowExpr, LowFlagOp, LowFunc, LowInsn, LowInsnKind};
+use crate::types::{BinKind, CmpPred, REG_SWITCH_INDEX, UnKind, Width};
 
 const MAX_SLICE_DEPTH: usize = 16;
 const MAX_JUMP_TABLE_ENTRIES: usize = 2048;
@@ -97,16 +97,36 @@ pub fn resolve_jump_tables(low: &mut LowFunc, blocks: &[LowBlock], index: &Binar
             }
         }
 
+        let mut rewritten = false;
         for insn in &mut low.insns {
             if insn.addr == term_addr && matches!(insn.kind, LowInsnKind::IndirectJump(_)) {
                 insn.kind = LowInsnKind::Switch {
-                    scrutinee: scrutinee_expr.clone(),
+                    scrutinee: LowExpr::Reg(REG_SWITCH_INDEX, Width::B64),
                     cases: cases.clone(),
                     default: default_va,
                 };
-                changed = true;
+                rewritten = true;
                 break;
             }
+        }
+        // The slice expresses the index in the registers at the start of the jump's block, so
+        // compute it there, before the block overwrites them with the table entry and target.
+        let block_start = blocks[bb_idx]
+            .insns
+            .first()
+            .map_or(blocks[bb_idx].start_va, |i| i.addr);
+        if rewritten && let Some(pos) = low.insns.iter().position(|i| i.addr == block_start) {
+            low.insns.insert(
+                pos,
+                LowInsn {
+                    addr: block_start,
+                    kind: LowInsnKind::Assign {
+                        dst: REG_SWITCH_INDEX,
+                        expr: scrutinee_expr,
+                    },
+                },
+            );
+            changed = true;
         }
     }
 

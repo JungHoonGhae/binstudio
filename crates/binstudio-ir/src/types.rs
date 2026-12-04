@@ -212,6 +212,10 @@ pub const REG_FLAGS: u16 = 64;
 /// `Call { target: CallTarget::Indirect }`, so SSA lowering keeps what is called (a register, a
 /// function-pointer field, or a vtable slot) instead of only the fact that a call happened.
 pub const REG_CALL_TARGET: u16 = 65;
+/// Pseudo-register the jump-table pass assigns, at the start of the block that ends in a recovered
+/// jump table, with the `switch` index. The index is computed from the registers as they are at
+/// that point; by the jump itself the code has usually overwritten them with the table entry.
+pub const REG_SWITCH_INDEX: u16 = 66;
 pub const REG_VEC_BASE: u16 = 128;
 
 pub const ARM64_FP_ARG_REGS: &[u16] = &[
