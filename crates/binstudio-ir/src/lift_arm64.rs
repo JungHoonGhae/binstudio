@@ -2041,17 +2041,106 @@ fn lift_one_arm64(
                 emit_assign(ops.first(), expr, va, adrp_pages, insns);
             }
         }
+        // `cinc`, `cinv` and `cneg` are `csinc`, `csinv` and `csneg` with one source and the
+        // condition inverted: the result is the changed source when the condition holds.
+        Mnemonic::Cinc | Mnemonic::Cinv | Mnemonic::Cneg => {
+            if let (Some(a), Some(Operand::Cond(c))) = (ops.get(1), ops.get(2)) {
+                let src = read_op_expr(a, dst_w);
+                let changed = match mn {
+                    Mnemonic::Cinc => LowExpr::BinOp(
+                        BinKind::Add,
+                        Box::new(src.clone()),
+                        Box::new(LowExpr::Const(1, dst_w)),
+                        dst_w,
+                    ),
+                    Mnemonic::Cinv => LowExpr::UnaryOp(UnKind::Not, Box::new(src.clone()), dst_w),
+                    _ => LowExpr::UnaryOp(UnKind::Neg, Box::new(src.clone()), dst_w),
+                };
+                let expr = LowExpr::Select {
+                    cond: LowCond::Flag(cond_to_pred(*c)),
+                    t_val: Box::new(changed),
+                    f_val: Box::new(src),
+                    width: dst_w,
+                };
+                emit_assign(ops.first(), expr, va, adrp_pages, insns);
+            }
+        }
+        // Rotate right, with the shifts C has: `(x >> (n & m)) | (x << (-n & m))`, `m` = bits - 1.
+        Mnemonic::Ror | Mnemonic::Rorv => {
+            if let (Some(a), Some(n)) = (ops.get(1), ops.get(2)) {
+                let x = read_op_expr(a, dst_w);
+                let amount = read_op_expr(n, dst_w);
+                let masked = |e: LowExpr| {
+                    LowExpr::BinOp(
+                        BinKind::And,
+                        Box::new(e),
+                        Box::new(LowExpr::Const(u64::from(dst_w.bits()) - 1, dst_w)),
+                        dst_w,
+                    )
+                };
+                let right = LowExpr::BinOp(
+                    BinKind::Lshr,
+                    Box::new(x.clone()),
+                    Box::new(masked(amount.clone())),
+                    dst_w,
+                );
+                let left = LowExpr::BinOp(
+                    BinKind::Shl,
+                    Box::new(x),
+                    Box::new(masked(LowExpr::UnaryOp(
+                        UnKind::Neg,
+                        Box::new(amount),
+                        dst_w,
+                    ))),
+                    dst_w,
+                );
+                let expr = LowExpr::BinOp(BinKind::Or, Box::new(right), Box::new(left), dst_w);
+                emit_assign(ops.first(), expr, va, adrp_pages, insns);
+            }
+        }
+        // Unscaled (`ldur*`) and acquire (`ldar*`, `ldapr*`, `ldapur*`) forms load the same way.
         Mnemonic::Ldr
         | Mnemonic::Ldrb
         | Mnemonic::Ldrh
         | Mnemonic::Ldrsb
         | Mnemonic::Ldrsh
         | Mnemonic::Ldrsw
-        | Mnemonic::Ldur => {
+        | Mnemonic::Ldur
+        | Mnemonic::Ldurb
+        | Mnemonic::Ldurh
+        | Mnemonic::Ldursb
+        | Mnemonic::Ldursh
+        | Mnemonic::Ldursw
+        | Mnemonic::Ldar
+        | Mnemonic::Ldarb
+        | Mnemonic::Ldarh
+        | Mnemonic::Ldapr
+        | Mnemonic::Ldaprb
+        | Mnemonic::Ldaprh
+        | Mnemonic::Ldapur
+        | Mnemonic::Ldapurb
+        | Mnemonic::Ldapurh
+        | Mnemonic::Ldapursb
+        | Mnemonic::Ldapursh
+        | Mnemonic::Ldapursw => {
             let load_w = match mn {
-                Mnemonic::Ldrb | Mnemonic::Ldrsb => Width::B8,
-                Mnemonic::Ldrh | Mnemonic::Ldrsh => Width::B16,
-                Mnemonic::Ldrsw => Width::B32,
+                Mnemonic::Ldrb
+                | Mnemonic::Ldrsb
+                | Mnemonic::Ldurb
+                | Mnemonic::Ldursb
+                | Mnemonic::Ldarb
+                | Mnemonic::Ldaprb
+                | Mnemonic::Ldapurb
+                | Mnemonic::Ldapursb => Width::B8,
+                Mnemonic::Ldrh
+                | Mnemonic::Ldrsh
+                | Mnemonic::Ldurh
+                | Mnemonic::Ldursh
+                | Mnemonic::Ldarh
+                | Mnemonic::Ldaprh
+                | Mnemonic::Ldapurh
+                | Mnemonic::Ldapursh => Width::B16,
+                Mnemonic::Ldrsw | Mnemonic::Ldursw | Mnemonic::Ldapursw => Width::B32,
                 _ => dst_w,
             };
             match ops.get(1) {
@@ -2071,8 +2160,18 @@ fn lift_one_arm64(
                         addr_expr
                     };
                     let mut load_expr = LowExpr::Load(Box::new(access_addr), load_w);
-                    if matches!(mn, Mnemonic::Ldrsw | Mnemonic::Ldrsb | Mnemonic::Ldrsh)
-                        && dst_w != load_w
+                    if matches!(
+                        mn,
+                        Mnemonic::Ldrsw
+                            | Mnemonic::Ldrsb
+                            | Mnemonic::Ldrsh
+                            | Mnemonic::Ldursw
+                            | Mnemonic::Ldursb
+                            | Mnemonic::Ldursh
+                            | Mnemonic::Ldapursw
+                            | Mnemonic::Ldapursb
+                            | Mnemonic::Ldapursh
+                    ) && dst_w != load_w
                     {
                         load_expr = LowExpr::UnaryOp(UnKind::Sext, Box::new(load_expr), dst_w);
                     }
@@ -2136,10 +2235,22 @@ fn lift_one_arm64(
                 }
             }
         }
-        Mnemonic::Str | Mnemonic::Strb | Mnemonic::Strh | Mnemonic::Stur => {
+        // Unscaled (`stur*`) and release (`stlr*`, `stlur*`) forms store the same way.
+        Mnemonic::Str
+        | Mnemonic::Strb
+        | Mnemonic::Strh
+        | Mnemonic::Stur
+        | Mnemonic::Sturb
+        | Mnemonic::Sturh
+        | Mnemonic::Stlr
+        | Mnemonic::Stlrb
+        | Mnemonic::Stlrh
+        | Mnemonic::Stlur
+        | Mnemonic::Stlurb
+        | Mnemonic::Stlurh => {
             let store_w = match mn {
-                Mnemonic::Strb => Width::B8,
-                Mnemonic::Strh => Width::B16,
+                Mnemonic::Strb | Mnemonic::Sturb | Mnemonic::Stlrb | Mnemonic::Stlurb => Width::B8,
+                Mnemonic::Strh | Mnemonic::Sturh | Mnemonic::Stlrh | Mnemonic::Stlurh => Width::B16,
                 _ => dst_w,
             };
             if let (Some(src), Some(Operand::Mem(m))) = (ops.first(), ops.get(1)) {
