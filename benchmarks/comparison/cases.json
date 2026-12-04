@@ -193,13 +193,14 @@
     {
       "id": "ninja-format-status",
       "binary": "ninja-linux",
-      "name": "StatusPrinter::FormatProgressStatus",
+      "name": "StatusPrinter::PrintStatus (StatusPrinter::FormatProgressStatus inlined)",
       "address": "0x41b790",
       "unwind_size": 3909,
       "size_bucket": "large",
       "features": ["L", "S", "P"],
       "anchor": "unknown placeholder '%%%c' in $NINJA_STATUS",
-      "source": "src/status_printer.cc:264"
+      "source": "src/status_printer.cc:408 and :264",
+      "note": "Committed with the label StatusPrinter::FormatProgressStatus. Reading the outputs showed that GCC inlined FormatProgressStatus into PrintStatus, which is the only out-of-line function that references the anchor. Only the label and source line changed; the address, size, bucket, and features are the ones committed before any decompiler ran."
     },
     {
       "id": "ninja-build",
