@@ -170,7 +170,7 @@ BinStudio focuses on doing one job fast and cleanly, complementing other tools r
   <img alt="BinStudio vs Ghidra 12.2 and radare2 6.1.6 benchmark multipliers on Apple M4 Max" src="assets/benchmarks-light.svg" width="100%" />
 </picture>
 
-Measured on an Apple M4 Max (`16` logical CPUs, `64.0 GiB` RAM, ARM64 Mach-O binaries) across `1` warmup + `5` timed trials with 20 ms process-group RSS sampling including child processes. The tools do not do the same work in these rows: the "What is timed" column says what each side does, and the ratio is plain wall time and memory, not a speedup on equal work. For the same functions decompiled by BinStudio, Ghidra, and Kuna, with the output side by side, see [docs/comparison.md](docs/comparison.md).
+Measured on an Apple M4 Max (`16` logical CPUs, `64.0 GiB` RAM, ARM64 Mach-O binaries) across `1` warmup + `5` timed trials with 20 ms process-group RSS sampling including child processes. The tools do not do the same work in these rows: the "What is timed" column says what each side does, and the ratio is plain wall time and memory, not a speedup on equal work. For the same functions decompiled by BinStudio, Ghidra, and Kuna, with the output side by side, see [docs/comparison.md](docs/comparison.md). These rows were measured at commit `98bd905c`, before the decompiler fixes in [#38](https://github.com/JungHoonGhae/binstudio/pull/38) to [#49](https://github.com/JungHoonGhae/binstudio/pull/49), and have not been measured again since; the comparison's own timing of the old and new builds is in [docs/comparison.md](docs/comparison.md#speed-and-memory-before-and-after).
 
 | Workload | What is timed | `BinStudio` (`binstudio`) | Baseline | Ratio (baseline / BinStudio) |
 | :--- | :--- | :--- | :--- | :--- |
@@ -229,16 +229,16 @@ Scored by `binstudio-oracle` against `42` stripped binaries (`366` functions acr
 | :--- | ---: | ---: | ---: | ---: |
 | `func_boundary_f1` | >= 0.99 | **1.0000** | >= 0.96 | **0.9945** |
 | `cfg_block_recall` | >= 0.99 | **0.9913** | >= 0.95 | **0.9872** |
-| `cfg_edge_recall` | >= 0.98 | **0.9880** | >= 0.94 | **0.9703** |
+| `cfg_edge_recall` | >= 0.98 | **0.9880** | >= 0.94 | **0.9727** |
 | `callgraph_edge_f1` | >= 0.99 | **1.0000** | >= 0.96 | **0.9888** |
-| `abi_arity_accuracy` | >= 0.97 | **0.9945** | >= 0.92 | **0.9945** |
+| `abi_arity_accuracy` | >= 0.97 | **1.0000** | >= 0.92 | **1.0000** |
 | `branch_cond_accuracy` | >= 0.95 | **0.9799** | >= 0.90 | **0.9597** |
-| `spurious_goto_per_fn` | <= 0.05 | **0.0328** | <= 0.35 | **0.1436** |
+| `spurious_goto_per_fn` | <= 0.05 | **0.1311** (fails) | <= 0.35 | **0.1823** |
 | `cyclomatic_ratio_median` | 0.95..1.15 | **1.0000** | <= 1.35 | **1.0000** |
 | `c_syntax_validity_rate` | 1.00 | **1.0000** | 1.00 | **1.0000** |
 | `placeholder_failures` | 0 | **0** | 0 | **0** |
 
-These scores are measured on the project's own corpus of seven small C programs, and third-party optimized binaries show lower accuracy, including output that is wrong without a warning ([docs/comparison.md](docs/comparison.md)).
+These scores are measured on the project's own corpus of seven small C programs, and third-party optimized binaries show lower accuracy, including output that is wrong without a warning ([docs/comparison.md](docs/comparison.md)). The `-O0` `goto` gate fails since [#49](https://github.com/JungHoonGhae/binstudio/pull/49), which keeps control-flow edges and value copies that the structurer used to drop, at the cost of more `goto` statements ([details](docs/comparison.md#oracle)).
 
 ```sh
 cargo build --release -p binstudio-oracle -p binstudio-cli --locked
