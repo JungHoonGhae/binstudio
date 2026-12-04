@@ -127,15 +127,18 @@ pub fn run_overlay_command(
                 }));
             }
 
-            println!(
+            outln!(
                 "Overlay rev {} (wal={})",
                 status.revision,
                 status.wal_path.as_deref().unwrap_or("<in-memory>")
-            );
-            println!(
+            )?;
+            outln!(
                 "  renamed_functions={} var_overrides={} comments={} bookmarks={}",
-                status.renamed_functions, status.var_overrides, status.comments, status.bookmarks
-            );
+                status.renamed_functions,
+                status.var_overrides,
+                status.comments,
+                status.bookmarks
+            )?;
             Ok(())
         }
         OverlayCommand::RenameFn {
@@ -177,10 +180,10 @@ pub fn run_overlay_command(
                     "affected_funcs": receipt.affected_funcs,
                 }));
             }
-            println!(
+            outln!(
                 "Renamed {old_name} @ {rva:#x} -> {new_name} (rev {})",
                 receipt.new_revision
-            );
+            )?;
             Ok(())
         }
         OverlayCommand::RenameVar {
@@ -220,10 +223,10 @@ pub fn run_overlay_command(
                     "affected_funcs": receipt.affected_funcs,
                 }));
             }
-            println!(
+            outln!(
                 "Renamed variable {var_id} -> {new_name} in {func_rva:#x} (rev {})",
                 receipt.new_revision
-            );
+            )?;
             Ok(())
         }
         OverlayCommand::RetypeVar {
@@ -266,10 +269,10 @@ pub fn run_overlay_command(
                     "affected_funcs": receipt.affected_funcs,
                 }));
             }
-            println!(
+            outln!(
                 "Retyped variable {var_id} -> `{parsed_type}` in {func_rva:#x} (rev {})",
                 receipt.new_revision
-            );
+            )?;
             Ok(())
         }
         OverlayCommand::Comment {
@@ -324,7 +327,7 @@ pub fn run_overlay_command(
                     "affected_funcs": receipt.affected_funcs,
                 }));
             }
-            println!("Updated comment at {rva:#x} (rev {})", receipt.new_revision);
+            outln!("Updated comment at {rva:#x} (rev {})", receipt.new_revision)?;
             Ok(())
         }
         OverlayCommand::Apply {
@@ -366,10 +369,11 @@ pub fn run_overlay_command(
                     "affected_funcs": receipt.affected_funcs,
                 }));
             }
-            println!(
+            outln!(
                 "Applied {} operations atomically (rev {})",
-                receipt.applied_count, receipt.new_revision
-            );
+                receipt.applied_count,
+                receipt.new_revision
+            )?;
             Ok(())
         }
     }
@@ -415,13 +419,13 @@ pub fn run_compact(
         });
     }
 
-    println!(
+    outln!(
         "Compacted {} ({} -> {} lines, rev {})",
         stats.path.display(),
         stats.previous_lines,
         stats.compacted_lines,
         stats.revision
-    );
+    )?;
     Ok(())
 }
 

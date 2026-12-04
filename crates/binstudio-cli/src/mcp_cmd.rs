@@ -95,11 +95,11 @@ pub fn run_mcp_command(
                     "session_file": sess_file.to_string_lossy(),
                 }))?;
             } else {
-                println!(
+                outln!(
                     "binstudio MCP HTTP server listening at {} (session: {})",
                     handle.endpoint_url,
                     sess_file.display()
-                );
+                )?;
             }
             std::future::pending::<()>().await;
             #[allow(unreachable_code)]
@@ -160,12 +160,12 @@ pub fn run_attach_command(
                     "tools": tools["tools"],
                 }));
             }
-            println!(
+            outln!(
                 "Connected to PID {} ({}) - {} tools available",
                 info.pid,
                 info.mcp_url,
                 tools["tools"].as_array().map_or(0, Vec::len)
-            );
+            )?;
             return Ok(());
         }
 
@@ -186,7 +186,7 @@ pub fn run_attach_command(
                     "result": result,
                 }))?;
             } else {
-                println!("{result}");
+                outln!("{result}")?;
             }
             if is_error {
                 return Err(CliError::Runtime(format!(
@@ -216,10 +216,13 @@ pub fn run_attach_command(
             }));
         }
 
-        println!(
+        outln!(
             "Attached to PID {} ({}) | binary={} | overlay rev={}",
-            info.pid, info.mcp_url, info.binary_path, status["revision"]
-        );
+            info.pid,
+            info.mcp_url,
+            info.binary_path,
+            status["revision"]
+        )?;
         Ok(())
     })
 }
