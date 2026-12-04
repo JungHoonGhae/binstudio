@@ -10,7 +10,7 @@
   },
   "decompile": {
     "versions": {
-      "binstudio": "binstudio 0.1.0",
+      "binstudio": "binstudio 0.1.1",
       "kuna": "kuna 1.1014",
       "ghidra": "Ghidra 12.2",
       "java": "openjdk version \"25.0.5.0.3\" 2026-10-24"
@@ -22,7 +22,7 @@
           "rva": "0x10000ac54",
           "name": "sub_10000ac54",
           "warnings": [],
-          "lines": 55
+          "lines": 57
         },
         "ghidra": {
           "status": "function_at_address",
@@ -45,7 +45,7 @@
           "rva": "0x10000b23c",
           "name": "sub_10000b23c",
           "warnings": [],
-          "lines": 707
+          "lines": 709
         },
         "ghidra": {
           "status": "function_at_address",
@@ -91,7 +91,7 @@
           "rva": "0x401d80",
           "name": "sub_401d80",
           "warnings": [],
-          "lines": 421
+          "lines": 423
         },
         "ghidra": {
           "status": "function_at_address",
@@ -140,7 +140,7 @@
           "rva": "0x4b07b0",
           "name": "sub_4b07b0",
           "warnings": [],
-          "lines": 36
+          "lines": 867
         },
         "ghidra": {
           "status": "function_at_address",
@@ -187,7 +187,7 @@
           "warnings": [
             "unresolved indirect jump at 0x14004d309; the code it reaches is not shown"
           ],
-          "lines": 274
+          "lines": 278
         },
         "ghidra": {
           "status": "function_at_address",
@@ -209,7 +209,7 @@
           "rva": "0x14004e6a0",
           "name": "sub_14004e6a0",
           "warnings": [],
-          "lines": 727
+          "lines": 729
         },
         "ghidra": {
           "status": "function_at_address",
@@ -275,5 +275,6 @@
         "kuna": "target/comparison/tools/kuna-1.1014/kuna decompile-all target/comparison/bins/fd-linux-musl --addr @target/comparison/addrs/fd-linux-musl.txt --json"
       }
     }
-  }
+  },
+  "binstudio_rerun_at": "2026-12-04T14:01:44+00:00"
 }

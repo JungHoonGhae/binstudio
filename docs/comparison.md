@@ -4,11 +4,11 @@ This page puts the C output of BinStudio 0.1.0 next to Ghidra 12.2 and Kuna 1.10
 
 The functions were fixed in a commit before any of the three tools ran on them, and the rule that picked them is below. Everything here can be regenerated with [`benchmarks/comparison/compare.py`](../benchmarks/comparison/compare.py).
 
-After the fixes that this comparison called for, the same functions and a held-out set of ten more were run again with BinStudio built from `main`: see [Re-comparison after the fixes](#re-comparison-after-the-fixes). The sections after it describe BinStudio 0.1.0 and keep its numbers.
+After the fixes that this comparison called for, the same functions and a held-out set of ten more were run again with BinStudio 0.1.1: see [Re-comparison after the fixes](#re-comparison-after-the-fixes). The sections after it describe BinStudio 0.1.0 and keep its numbers.
 
 ## Read this first
 
-- **After the fixes, 1 of the 11 BinStudio outputs is still wrong without a warning (it was 5), and 1 of the 10 held-out outputs is cut short without a warning.** BinStudio built from `main` at `803d3c1` is still less accurate than Ghidra and Kuna on this set: 0 right and 10 right with errors, against 3 and 8 right. Its speed and memory are about the same as 0.1.0's. See [Re-comparison after the fixes](#re-comparison-after-the-fixes). The rest of this list describes 0.1.0.
+- **In BinStudio 0.1.1, none of the 11 outputs is wrong without a warning where we checked (0.1.0 had 5), and none of the 10 held-out outputs is cut short without a warning.** It is still less accurate than Ghidra and Kuna on this set: 0 right and 11 right with errors, against 3 and 8 right, and types, call arguments, and widths are still wrong in places without a warning. Its speed and memory are about the same as 0.1.0's, except where a function is now decompiled whole. See [Re-comparison after the fixes](#re-comparison-after-the-fixes). The rest of this list describes 0.1.0.
 - **BinStudio's output is less accurate than Ghidra's and Kuna's on this set.** None of the eleven BinStudio outputs is fully right. Five of them change what the code does without any warning: a dropped tail call, a loop that loses an exit, a value folded to a constant, a function cut short by a Windows unwind-table bug, and a switch on the wrong expression. In Ghidra's and Kuna's outputs the errors we found are in argument lists and types; where they could not decompile part of a function, they said so in a warning.
 - **Kuna was the most accurate of the three on this set:** 8 of 11 right, against 3 for Ghidra and none for BinStudio.
 - **BinStudio was ahead on one function.** On the Rust `Display` implementation it is the only tool that decompiled all nine `match` arms; Ghidra and Kuna left the jump table unresolved. It also keeps some call arguments that Ghidra drops (string arguments in ninja's `Builder::Build`, floating-point arguments in ninja's status printer).
@@ -16,21 +16,21 @@ After the fixes that this comparison called for, the same functions and a held-o
 
 ## Re-comparison after the fixes
 
-The first run (everything below this section) used BinStudio 0.1.0. The causes it found were then fixed or marked in PRs [#38](https://github.com/JungHoonGhae/binstudio/pull/38) to [#49](https://github.com/JungHoonGhae/binstudio/pull/49), each with a regression test built from a small reproducer, and the same eleven functions were run again on 2026-12-04 with BinStudio built from `main` at [`803d3c1`](https://github.com/JungHoonGhae/binstudio/commit/803d3c1475dcc3d3bbc8ebfa52785f5e4dad8d3b). The held-out set of ten functions, committed in [#37](https://github.com/JungHoonGhae/binstudio/pull/37) before any fix and before any tool ran on those binaries, was run with both builds. Ghidra 12.2 and Kuna 1.1014 were run again on all 21 functions; their outputs for the original eleven are byte-identical to the first run.
+The first run (everything below this section) used BinStudio 0.1.0. The causes it found were then fixed or marked in PRs [#38](https://github.com/JungHoonGhae/binstudio/pull/38) to [#49](https://github.com/JungHoonGhae/binstudio/pull/49), each with a regression test built from a small reproducer, and the same eleven functions were run again on 2026-12-04 with BinStudio built from `main` at [`803d3c1`](https://github.com/JungHoonGhae/binstudio/commit/803d3c1475dcc3d3bbc8ebfa52785f5e4dad8d3b), together with a held-out set of ten functions committed in [#37](https://github.com/JungHoonGhae/binstudio/pull/37) before any fix and before any tool ran on those binaries. That run left two causes that were wrong without a warning, both fixed before the 0.1.1 release: [#51](https://github.com/JungHoonGhae/binstudio/pull/51) (a call that returns treated as one that does not) and [#52](https://github.com/JungHoonGhae/binstudio/pull/52) (sign versus zero extension). The tables below give BinStudio 0.1.1, built from [`d514703`](https://github.com/JungHoonGhae/binstudio/commit/d5147036e47ad7fe29e2ba547042c5bbf0ff38c1) with the version set to 0.1.1, against 0.1.1's starting point, 0.1.0.
 
-`results.json` and `heldout-results.json` hold the outputs of this run. They record the BinStudio version as `binstudio 0.1.0` because `main` has not changed the version string; the build is `803d3c1`. The first run's `results.json` is in the history of [`6c452a9`](https://github.com/JungHoonGhae/binstudio/commit/6c452a9).
+For 0.1.1 only BinStudio was run again, on all 21 functions. Ghidra 12.2 and Kuna 1.1014 were run on all 21 in the `803d3c1` run, and their outputs for the original eleven are byte-identical to the first run. `results.json` and `heldout-results.json` hold BinStudio 0.1.1's outputs (`binstudio_rerun_at`) and Ghidra's and Kuna's from the `803d3c1` run (`generated_at`). The first run's `results.json` is in the history of [`6c452a9`](https://github.com/JungHoonGhae/binstudio/commit/6c452a9), and the `803d3c1` run's in [`5c477fb`](https://github.com/JungHoonGhae/binstudio/commit/5c477fb).
 
 ### The original eleven, before and after
 
 The "after" verdicts were checked at the places each function's section names, against the source and the disassembly, as in the first run. For the five long outputs (marked *) we did not re-read every line.
 
-| # | Function | BinStudio 0.1.0 | BinStudio `803d3c1` | What changed |
+| # | Function | BinStudio 0.1.0 | BinStudio 0.1.1 | What changed |
 | ---: | :--- | :--- | :--- | :--- |
 | 1 | `sqlite3_errstr` | Right, with errors | Right, with errors | Output unchanged: the 64-bit pointer is still stored in `int32_t`. |
 | 2 | `unixRandomness` | Right, with errors | Right, with errors | The pointer temporaries now have pointer types; the extra call arguments remain. |
 | 3 | `sqlite3_str_vappendf`* | Wrong | Right, with errors | The flag `switch` is on the format character minus 32, matching its case labels ([#41](https://github.com/JungHoonGhae/binstudio/pull/41)); the conditions that were folded to constants (`0 == 10` for `%Q`) read the values again ([#43](https://github.com/JungHoonGhae/binstudio/pull/43), [#44](https://github.com/JungHoonGhae/binstudio/pull/44)). The three parameters are still `int32_t` where the source has pointers. |
 | 4 | `jq_report_error` | Wrong | Right, with errors | The tail call through `jq->err_cb` is a call, not `abort()` ([#40](https://github.com/JungHoonGhae/binstudio/pull/40)). It passes only `err_cb_data`, typed `int32_t`; the `jv value` argument (two registers) is dropped. |
-| 5 | `jvp_utf8_next` | Wrong | **Wrong** | The loop leaves on a bad continuation byte, and a code point above `0x10FFFF` stays `-1` ([#49](https://github.com/JungHoonGhae/binstudio/pull/49)). Still wrong: the first byte and the continuation bytes are `int8_t` and index the tables sign-extended, while the binary zero-extends them (`movzbl`), so every byte from `0x80` up reads the wrong table entry. |
+| 5 | `jvp_utf8_next` | Wrong | Right, with errors | The loop leaves on a bad continuation byte, and a code point above `0x10FFFF` stays `-1` ([#49](https://github.com/JungHoonGhae/binstudio/pull/49)). The first byte and the continuation bytes index the tables zero-extended, as the binary does (`(void *)5634432u + (uint8_t)v1`, [#52](https://github.com/JungHoonGhae/binstudio/pull/52)); at `803d3c1` they were still `int8_t` and sign-extended, so every byte from `0x80` up read the wrong table entry. Left: the stack guard read from `fs:0x28` is printed as a read of address 40, and the control flow has 6 `goto` statements. |
 | 6 | `jv_dump_term`* | Wrong | Right, with errors | Seven parameters, not six ([#42](https://github.com/JungHoonGhae/binstudio/pull/42)); the `switch` statements are on a value, not the jump target ([#41](https://github.com/JungHoonGhae/binstudio/pull/41)); the 15 conditions that read through null read the values ([#43](https://github.com/JungHoonGhae/binstudio/pull/43), [#44](https://github.com/JungHoonGhae/binstudio/pull/44)). Parameter types are still wrong: by the x86_64 calling convention the fourth parameter is the `int` `flags`, printed as `int32_t *`. |
 | 7 | `Fatal` | Right, with errors | Right, with errors, 1 warning | `(0 & 255u)` is gone. The function reads `al` on entry (the count of vector registers a variadic call passes), now shown as `in_rax` with a warning. |
 | 8 | `StatusPrinter::PrintStatus`* | Right, with errors | Right, with errors, 3 warnings | Three `movhps` instructions the lifter does not model are marked (`unlifted_<address>`) instead of read as older values. The extra parameters and the format strings printed as numbers remain. |
@@ -38,61 +38,61 @@ The "after" verdicts were checked at the places each function's section names, a
 | 10 | `Builder::Build` (Windows)* | Wrong | Right, with errors | The chained `.pdata` entries are folded into the function ([#38](https://github.com/JungHoonGhae/binstudio/pull/38)), so the whole function is printed (555 lines, was 218) with its main loop; the two `abort()` left follow calls to ninja's `Win32Fatal`, which does not return. |
 | 11 | `<ErrorKind as Display>::fmt` | Right, with errors | Right, with errors | All nine `match` arms, as before; the `&str` data is still not shown as text. |
 
-Totals for BinStudio: 0.1.0 had 0 right, 6 right with errors, and 5 wrong. `803d3c1` has 0 right, 10 right with errors (three of them with warnings), and 1 wrong. Ghidra (3 right, 6 right with errors, 2 incomplete and warned) and Kuna (8 right, 2 right with errors, 1 incomplete and warned) are unchanged. BinStudio is still less accurate than both on this set.
+Totals for BinStudio: 0.1.0 had 0 right, 6 right with errors, and 5 wrong. 0.1.1 has 0 right, 11 right with errors (three of them with warnings), and 0 wrong; `803d3c1` had 0, 10, and 1 (`jvp_utf8_next`). Ghidra (3 right, 6 right with errors, 2 incomplete and warned) and Kuna (8 right, 2 right with errors, 1 incomplete and warned) are unchanged. BinStudio is still less accurate than both on this set.
 
-Lines and `goto` statements in the BinStudio outputs, 0.1.0 then `803d3c1`. The structurer now keeps the value copies and the target of every edge, which costs `goto` statements where it used to drop an edge:
+Lines and `goto` statements in the BinStudio outputs, 0.1.0 then 0.1.1. The structurer now keeps the value copies and the target of every edge, which costs `goto` statements where it used to drop an edge. [#52](https://github.com/JungHoonGhae/binstudio/pull/52) adds a cast where a byte or halfword is extended (135 `(uint8_t)`, 13 `(int8_t)`, and 5 `(uint16_t)` across the 21 functions), which adds up to 16 lines per function where a cast moves an expression into a temporary:
 
 | Function | Lines | `goto` | Warnings |
 | :--- | ---: | ---: | ---: |
-| `sqlite3_str_vappendf` | 3,647 to 4,055 | 67 to 168 | 0 to 0 |
-| `jvp_utf8_next` | 101 to 113 | 1 to 6 | 0 to 0 |
+| `sqlite3_str_vappendf` | 3,647 to 4,071 | 67 to 168 | 0 to 0 |
+| `jvp_utf8_next` | 101 to 115 | 1 to 6 | 0 to 0 |
 | `jv_dump_term` | 2,174 to 2,238 | 84 to 87 | 0 to 0 |
-| `StatusPrinter::PrintStatus` | 1,816 to 1,831 | 41 to 43 | 0 to 3 |
-| `Builder::Build` (Linux) | 2,328 to 3,149 | 64 to 94 | 0 to 1 |
+| `StatusPrinter::PrintStatus` | 1,816 to 1,835 | 41 to 43 | 0 to 3 |
+| `Builder::Build` (Linux) | 2,328 to 3,161 | 64 to 94 | 0 to 1 |
 | `Builder::Build` (Windows) | 218 to 555 | 3 to 14 | 0 to 0 |
 
 ### Held-out set
 
 Ten functions from five binaries that the first run did not use, chosen by the same rule and committed before any tool ran on them ([`heldout-cases.json`](../benchmarks/comparison/heldout-cases.json)). They show whether the fixes generalize. We did not write verdicts for all thirty outputs; the table gives what can be counted, and the notes give what we checked.
 
-| Function | Binary | Size | BinStudio 0.1.0 | BinStudio `803d3c1` | Ghidra | Kuna |
+| Function | Binary | Size | BinStudio 0.1.0 | BinStudio 0.1.1 | Ghidra | Kuna |
 | :--- | :--- | ---: | :--- | :--- | ---: | ---: |
-| `boolop` | macOS awk, arm64e | 220 B | 55 lines | 55 lines | 42 lines | 37 lines |
-| `format` | macOS awk, arm64e | 2,208 B | 697 lines | 707 lines | 333 lines | 291 lines |
+| `boolop` | macOS awk, arm64e | 220 B | 55 lines | 57 lines | 42 lines | 37 lines |
+| `format` | macOS awk, arm64e | 2,208 B | 697 lines | 709 lines | 333 lines | 291 lines |
 | `parse_env` | tini, x86_64 ELF | 91 B | 25 lines | 25 lines | 19 lines | 13 lines |
-| `reap_zombies` | tini, x86_64 ELF | 956 B | 420 lines | 421 lines | 93 lines | 78 lines |
+| `reap_zombies` | tini, x86_64 ELF | 956 B | 420 lines | 423 lines | 93 lines | 78 lines |
 | `Storage::remove_from_remote_storage` | ccache, x86_64 ELF | 613 B | 144 lines | 150 lines, 1 warning | 90 lines | 77 lines |
-| `to_string(const RemoteStorageConfig&)` | ccache, x86_64 ELF | 3,804 B | 36 lines, **cut short** | 36 lines, **cut short** | 461 lines | 404 lines |
+| `to_string(const RemoteStorageConfig&)` | ccache, x86_64 ELF | 3,804 B | 36 lines, **cut short** | 867 lines | 461 lines | 404 lines |
 | `BinaryReaderLogging::OnBlockExpr` | wasm2wat.exe, x86_64 PE | 110 B | 7 lines, ends in `abort()` | 24 lines | 15 lines | 9 lines |
-| `BinaryReader::ReadSections` | wasm2wat.exe, x86_64 PE | 1,772 B | 261 lines | 274 lines, 1 warning | 362 lines | 290 lines |
-| `BinaryReader::ReadTypeSection` | wasm2wat.exe, x86_64 PE | 2,357 B | 15 lines, **cut short** | 727 lines | 396 lines | 361 lines |
+| `BinaryReader::ReadSections` | wasm2wat.exe, x86_64 PE | 1,772 B | 261 lines | 278 lines, 1 warning | 362 lines | 290 lines |
+| `BinaryReader::ReadTypeSection` | wasm2wat.exe, x86_64 PE | 2,357 B | 15 lines, **cut short** | 729 lines | 396 lines | 361 lines |
 | `CommandTemplate::new` | fd, x86_64 ELF (Rust) | 601 B | 200 lines | 207 lines | 114 lines | 107 lines |
 
 What the held-out set shows:
 
-- **Two fixes generalize.** `ReadTypeSection` is continued by chained `.pdata` entries: 0.1.0 printed only the first piece (15 lines ending in `abort()`), and `803d3c1` prints the whole function. `OnBlockExpr` ends in a tail call through a pointer: 0.1.0 printed `abort()`, and `803d3c1` prints the call. No output prints `indirect_call` any more: each call through a pointer shows the pointer.
-- **One output is still wrong without a warning, in both builds.** In ccache's `to_string`, BinStudio stops after the call at `0x4b0842` to `0x4ae2e0` and prints `abort()`, although the binary continues at `0x4b0847`. About 3.7 KiB of the 3.8 KiB function is missing, with no warning. This is a separate cause (a call that returns is treated as one that does not), found here and not fixed.
+- **Two fixes generalize.** `ReadTypeSection` is continued by chained `.pdata` entries: 0.1.0 printed only the first piece (15 lines ending in `abort()`), and 0.1.1 prints the whole function. `OnBlockExpr` ends in a tail call through a pointer: 0.1.0 printed `abort()`, and 0.1.1 prints the call. No output prints `indirect_call` any more: each call through a pointer shows the pointer.
+- **The cause found here is fixed.** In ccache's `to_string`, 0.1.0 and `803d3c1` stopped after the call at `0x4b0842` to `0x4ae2e0` and printed `abort()`, although the binary continues at `0x4b0847`: about 3.7 KiB of the 3.8 KiB function was missing, with no warning. The callee's unwind entry covers `0x4ae2e0..0x4ae5d3`, but the index ends it at `0x4ae47a`, where its cold part jumps back in, so its `ret` was outside the range the noreturn analysis walked. A callee is now treated as noreturn only when every path through it is seen to end ([#51](https://github.com/JungHoonGhae/binstudio/pull/51)), and 0.1.1 prints the whole function; its two `abort()` follow `std::__throw_length_error`, which does not return. The split itself is still open (see the causes below).
 - **The new warnings mark gaps that 0.1.0 hid.** In `ReadSections` an indirect jump that BinStudio cannot resolve is marked and its code is not shown (0.1.0 printed `abort()` there), so that output is now incomplete and warned. In `remove_from_remote_storage` a byte read that no write reaches is named `undef_4b479c` with a warning.
-- **BinStudio's outputs are still the longest** on eight of the ten functions, as in the first run.
+- **BinStudio's outputs are still the longest** on nine of the ten functions (eight at `803d3c1`, where `to_string` was cut short), as in the first run.
 
 ### Speed and memory, before and after
 
-BinStudio 0.1.0 and `803d3c1` were timed on the same workload as the first run (start cold, then decompile the listed functions of one binary), alternating the two builds run by run so they shared the machine's load: 1 warmup and 5 timed runs each, median wall time, highest peak memory of the process group. **The machine was not quiet:** the 1-minute load average was 6.8 to 6.9 on 16 logical CPUs throughout. Ghidra and Kuna were not timed again: their versions and outputs did not change, so their rows under [Speed and memory](#speed-and-memory) stand, and they were not timed on the held-out binaries.
+BinStudio 0.1.0 and 0.1.1 were timed on the same workload as the first run (start cold, then decompile the listed functions of one binary), alternating the two builds run by run so they shared the machine's load: 1 warmup and 5 timed runs each, median wall time, highest peak memory of the process group. **The machine was not quiet:** the 1-minute load average was 5.4 to 5.9 on 16 logical CPUs throughout. Ghidra and Kuna were not timed again: their versions and outputs did not change, so their rows under [Speed and memory](#speed-and-memory) stand, and they were not timed on the held-out binaries.
 
-| Binary (functions) | 0.1.0 | `803d3c1` | 0.1.0 decompile step | `803d3c1` decompile step |
+| Binary (functions) | 0.1.0 | 0.1.1 | 0.1.0 decompile step | 0.1.1 decompile step |
 | :--- | ---: | ---: | ---: | ---: |
-| sqlite3 (3) | 66.5 ms, 19.2 MiB | 83.9 ms, 20.4 MiB | 50.6 ms | 53.4 ms |
-| jq (3) | 66.3 ms, 21.5 MiB | 66.2 ms, 21.5 MiB | 46.1 ms | 49.5 ms |
-| ninja (3) | 89.0 ms, 16.6 MiB | 99.3 ms, 15.9 MiB | 58.8 ms | 59.0 ms |
-| ninja.exe (1) | 33.3 ms, 11.3 MiB | 33.5 ms, 12.0 MiB | 11.8 ms | 18.5 ms |
-| ripgrep (1) | 26.5 ms, 26.2 MiB | 33.8 ms, 26.2 MiB | 0.5 ms | 0.5 ms |
-| macOS awk (2) | 33.4 ms, 9.4 MiB | 33.5 ms, 9.5 MiB | 8.7 ms | 8.9 ms |
-| tini (2) | 27.9 ms, 13.1 MiB | 33.3 ms, 13.2 MiB | 10.6 ms | 10.8 ms |
-| ccache (2) | 66.0 ms, 28.3 MiB | 60.0 ms, 28.7 MiB | 20.7 ms | 21.1 ms |
-| wasm2wat.exe (3) | 26.1 ms, 13.5 MiB | 59.3 ms, 16.6 MiB | 9.5 ms | 42.3 ms |
-| fd (1) | 24.3 ms, 26.8 MiB | 33.5 ms, 26.9 MiB | 7.9 ms | 8.0 ms |
+| sqlite3 (3) | 76.5 ms, 18.9 MiB | 78.6 ms, 20.5 MiB | 52.7 ms | 51.0 ms |
+| jq (3) | 61.8 ms, 20.9 MiB | 63.5 ms, 22.0 MiB | 42.7 ms | 44.6 ms |
+| ninja (3) | 81.1 ms, 16.3 MiB | 85.6 ms, 16.7 MiB | 54.7 ms | 56.2 ms |
+| ninja.exe (1) | 29.3 ms, 11.4 MiB | 33.7 ms, 12.4 MiB | 11.8 ms | 18.6 ms |
+| ripgrep (1) | 31.6 ms, 26.7 MiB | 31.8 ms, 27.3 MiB | 0.5 ms | 0.5 ms |
+| macOS awk (2) | 33.3 ms, 9.5 MiB | 33.2 ms, 9.5 MiB | 8.6 ms | 8.9 ms |
+| tini (2) | 33.2 ms, 13.1 MiB | 33.5 ms, 13.0 MiB | 10.6 ms | 10.9 ms |
+| ccache (2) | 61.2 ms, 28.8 MiB | 66.1 ms, 29.4 MiB | 20.8 ms | 26.1 ms |
+| wasm2wat.exe (3) | 27.7 ms, 13.3 MiB | 59.8 ms, 16.9 MiB | 9.3 ms | 41.1 ms |
+| fd (1) | 30.7 ms, 27.1 MiB | 30.6 ms, 27.8 MiB | 7.7 ms | 7.9 ms |
 
-The decompile step, which BinStudio times itself, changed only where a function is now decompiled whole: `ReadTypeSection` (wasm2wat.exe, 9.5 to 42.3 ms) and the Windows `Builder::Build` (11.8 to 18.5 ms). Elsewhere it moved by at most 3.4 ms. Apart from wasm2wat.exe, wall times differ by -6 to +17 ms between the builds, which at this load is mostly run-to-run noise, since the decompile step itself barely moved. Peak memory stayed within 1.2 MiB, except wasm2wat.exe (13.5 to 16.6 MiB).
+The decompile step, which BinStudio times itself, changed only where a function is now decompiled whole: `ReadTypeSection` (wasm2wat.exe, 9.3 to 41.1 ms), the Windows `Builder::Build` (11.8 to 18.6 ms), and ccache's `to_string` (both ccache functions together, 20.8 to 26.1 ms). Elsewhere it moved by at most 1.9 ms. Apart from wasm2wat.exe (+32.1 ms), wall times differ by -0.1 to +4.9 ms between the builds. Peak memory stayed within 1.6 MiB, except wasm2wat.exe (13.3 to 16.9 MiB).
 
 ### Causes: fixed, marked, and open
 
@@ -108,17 +108,18 @@ The decompile step, which BinStudio times itself, changed only where a function 
 | Flag conditions read from the wrong instruction or the wrong flag (found during the fixes) | Fixed for the flags the lifter models; a condition on flags it does not model (`adc`, `sbb`, arm64 `adcs`, `fccmp`) is marked ([#47](https://github.com/JungHoonGhae/binstudio/pull/47)) |
 | x86 `mul`, `div`, `xchg` keep one result; a constant moved into a float register is lost (found during the fixes) | Fixed ([#46](https://github.com/JungHoonGhae/binstudio/pull/46), [#45](https://github.com/JungHoonGhae/binstudio/pull/45)) |
 | Type inference takes exponential time on long select chains, so the decompiler hangs (found during the fixes) | Fixed ([#48](https://github.com/JungHoonGhae/binstudio/pull/48)); none of the 21 functions takes longer than 0.1 s |
+| A byte the binary zero-extends is typed `int8_t` and used sign-extended (function 5); arm64 `sbfx` is not sign-extended | Fixed: a byte or halfword is cast to its unsigned type where the binary zero-extends it, and arm64 `sbfx`, `sbfiz`, and `sbfm` sign-extend their field ([#52](https://github.com/JungHoonGhae/binstudio/pull/52)) |
+| A call that returns is treated as one that does not (ccache `to_string`, held-out) | Fixed: a callee is treated as noreturn only when every path through it is seen to end ([#51](https://github.com/JungHoonGhae/binstudio/pull/51)) |
 | Instructions the lifter does not model (x86 `adc`, `movhps`; arm64 `extr`, `umaddl`) | Marked: the result is `unlifted_<address>` with a warning |
-| A byte the binary zero-extends is typed `int8_t` and used sign-extended (function 5); arm64 `sbfx` is not sign-extended | **Open**, wrong without a warning |
-| Width and type: pointers stored in `int32_t`, returns typed `int32_t` where the source returns 64 bits, `1 << n` printed as a 32-bit shift, pointer arithmetic on a struct pointer scaled wrongly | **Open**, wrong without a warning in some reproducers |
+| Width and type: pointers stored in `int32_t`, returns typed `int32_t` where the source returns 64 bits, `1 << n` printed as a 32-bit shift, pointer arithmetic on a struct pointer scaled wrongly, a 32-bit value the binary zero-extends to 64 bits kept in a signed type ([#52](https://github.com/JungHoonGhae/binstudio/pull/52) casts only bytes and halfwords) | **Open**, wrong without a warning in some reproducers |
 | Extra or missing call arguments (bug 5), and the `jv` argument dropped from `err_cb` (function 4) | **Open** |
-| A call that returns is treated as one that does not (ccache `to_string`, held-out) | **Open**, wrong without a warning |
+| A function is split where its cold part jumps back in: the index takes the jump target as a new function and ends the first piece there, although one unwind entry covers the whole function (found while fixing [#51](https://github.com/JungHoonGhae/binstudio/pull/51); ccache `0x4ae2e0`) | **Open**, wrong without a warning: the pieces decompile as separate functions, the first ends in `abort()` where its code continues, and a caller of a function cut this way can lose the return value |
 | Strings loaded with 32-bit immediates and Rust `&str` data are not shown as text (bug 6) | **Open** |
 | One reproducer (`parse_num`, x86_64, Ubuntu clang 18 `-O1`) returns a wrong value without a warning | **Open**; it is left out of the regression test, as [#49](https://github.com/JungHoonGhae/binstudio/pull/49) says |
 
 ### Oracle
 
-The project's oracle (42 binaries built with clang from seven small C programs) did not catch these causes and still does not: it has no C++, no Rust, no GCC or MSVC output, and no function as large as the ones above, and it scores control flow, the call graph, argument counts, and syntax, not what the decompiled C computes. On `803d3c1` it reports `abi_arity_accuracy` 1.0000 at `-O0` and `-O2` (was 0.9945), `-O2` `cfg_edge_recall` 0.9727 (was 0.9703), and `spurious_goto_per_fn` 0.1311 at `-O0` (was 0.0328) and 0.1823 at `-O2` (was 0.1436). **The `-O0` goto gate (at most 0.05) now fails**: [#49](https://github.com/JungHoonGhae/binstudio/pull/49) keeps the edges it used to drop, at the cost of `goto` statements. The reproducers behind the fixes are in the decompile tests (`crates/binstudio-decompile/tests/decompile_tests.rs`), which compile the decompiled C and run it against the original; they have not been added to the oracle corpus.
+The project's oracle (42 binaries built with clang from seven small C programs) did not catch these causes and still does not: it has no C++, no Rust, no GCC or MSVC output, and no function as large as the ones above, and it scores control flow, the call graph, argument counts, and syntax, not what the decompiled C computes. On `803d3c1` it reports `abi_arity_accuracy` 1.0000 at `-O0` and `-O2` (was 0.9945), `-O2` `cfg_edge_recall` 0.9727 (was 0.9703), and `spurious_goto_per_fn` 0.1311 at `-O0` (was 0.0328) and 0.1823 at `-O2` (was 0.1436); 0.1.1 reports the same, since [#51](https://github.com/JungHoonGhae/binstudio/pull/51) and [#52](https://github.com/JungHoonGhae/binstudio/pull/52) change no aggregate. **The `-O0` goto gate (at most 0.05) now fails**: [#49](https://github.com/JungHoonGhae/binstudio/pull/49) keeps the edges it used to drop, at the cost of `goto` statements. The reproducers behind the fixes are in the decompile tests (`crates/binstudio-decompile/tests/decompile_tests.rs`), which compile the decompiled C and run it against the original; they have not been added to the oracle corpus.
 
 ## Results at a glance
 
@@ -1553,7 +1554,7 @@ unsafe fn sub_1ac770(mut a0: *mut u64, mut a1: *mut u64)
 
 ## BinStudio bugs found
 
-These were found in the first run, with 0.1.0, and each one is visible in the outputs above. What became of each on `803d3c1` is under [Causes: fixed, marked, and open](#causes-fixed-marked-and-open).
+These were found in the first run, with 0.1.0, and each one is visible in the outputs above. What became of each in 0.1.1 is under [Causes: fixed, marked, and open](#causes-fixed-marked-and-open).
 
 1. **An indirect jump it cannot resolve becomes `abort()`.** [`crates/binstudio-ir/src/ssa.rs:1012`](../crates/binstudio-ir/src/ssa.rs#L1012-L1014) lowers `LowInsnKind::IndirectJump` to `Terminator::Trap`, which the structurer prints as `abort()`. A tail call through a function pointer (`jmp rax`) therefore disappears (function 4). The x86_64 lifter emits `IndirectJump` for every indirect `jmp` that does not go through an import slot ([`lift_x86_64.rs:1000`](../crates/binstudio-ir/src/lift_x86_64.rs#L1000-L1022)), and the arm64 lifter does the same for `br` ([`lift_arm64.rs:575`](../crates/binstudio-ir/src/lift_arm64.rs#L575)).
 2. **Chained `.pdata` entries are loaded as separate functions.** [`crates/binstudio-loader/src/format.rs:1009`](../crates/binstudio-loader/src/format.rs#L1009-L1033) seeds a function for every `RUNTIME_FUNCTION` without checking `UNW_FLAG_CHAININFO`. MSVC uses chained entries to describe one function in several pieces (ninja.exe has 334 of them), so functions are split, the first piece looks like it never returns, and callers are cut short (function 10).
@@ -1590,6 +1591,6 @@ python3 benchmarks/comparison/compare.py decompile    # raw outputs in target/co
 python3 benchmarks/comparison/compare.py time         # timing and memory rows in results.json
 ```
 
-The held-out set runs through the same steps with `--cases benchmarks/comparison/heldout-cases.json --results benchmarks/comparison/heldout-results.json`; `--binstudio <path>` picks the BinStudio build. The re-comparison used a release build of `803d3c1`.
+The held-out set runs through the same steps with `--cases benchmarks/comparison/heldout-cases.json --results benchmarks/comparison/heldout-results.json`; `--binstudio <path>` picks the BinStudio build. The `803d3c1` run used a release build of that commit for all three tools. For 0.1.1 only BinStudio's part of `decompile` was run, with the same command `compare.py` uses (one process per function), on a release build of 0.1.1.
 
 `python3 benchmarks/comparison/compare.py all` runs all five steps. Raw results, tool versions, and the exact commands are written to [`benchmarks/comparison/results.json`](../benchmarks/comparison/results.json).
