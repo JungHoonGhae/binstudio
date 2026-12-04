@@ -461,6 +461,7 @@ pub fn lower_to_ssa(mut low: LowFunc, index: &BinaryIndex) -> SsaFunc {
     simplify::scalarize_vectors(&mut ssa, index);
     simplify::run_simplification_passes_with_cache(&mut ssa, &abi, index, &mut flag_phi_cache);
 
+    resolve_constant_callees(&mut ssa, index);
     let call_sp_offsets = resolve_call_sp_offsets(&ssa, &lift_out.call_sp_vals);
     classify_indirect_jumps(
         &mut ssa,
@@ -2135,6 +2136,46 @@ fn strip_stack_canary(ssa: &mut SsaFunc, index: &BinaryIndex) {
         compute_rpo(ssa);
         prune_unreachable(ssa);
         compute_rpo(ssa);
+    }
+}
+
+/// Makes an indirect call or jump direct when its target is known once loads are folded: the
+/// start of a function (a Mach-O rebased pointer folds to its target), or the import a read-only
+/// Mach-O slot is bound to (called as the lifters call through a GOT slot they see).
+fn resolve_constant_callees(ssa: &mut SsaFunc, index: &BinaryIndex) {
+    for bi in 0..ssa.blocks.len() {
+        for si in 0..ssa.blocks[bi].stmts.len() {
+            let sid = ssa.blocks[bi].stmts[si];
+            let SsaOp::Call {
+                target: CallTarget::Indirect,
+                callee: Some(c),
+                ..
+            } = ssa.values[sid.0 as usize].op
+            else {
+                continue;
+            };
+            let direct = match ssa.values[ssa.resolve(c).0 as usize].op {
+                SsaOp::GlobalAddr(va) if index.function_by_va(va).is_some() => Some(va),
+                SsaOp::Load {
+                    addr,
+                    width: Width::B64,
+                } => match ssa.values[ssa.resolve(addr).0 as usize].op {
+                    SsaOp::GlobalAddr(slot)
+                        if simplify::readonly_bound_import(index, slot).is_some() =>
+                    {
+                        Some(slot)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(va) = direct
+                && let SsaOp::Call { target, callee, .. } = &mut ssa.values[sid.0 as usize].op
+            {
+                *target = resolve_call_target(&CallTarget::Direct(va), index);
+                *callee = None;
+            }
+        }
     }
 }
 

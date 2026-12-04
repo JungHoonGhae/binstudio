@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 
-use binstudio_loader::{BinaryArch, BinaryIndex};
+use binstudio_loader::{BinaryArch, BinaryFormat, BinaryIndex};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ssa::{SsaFunc, SsaOp, Terminator, compute_rpo, prune_unreachable};
@@ -305,8 +305,41 @@ fn is_readonly_pool_va(index: &BinaryIndex, va: u64) -> bool {
     })
 }
 
+/// The import a Mach-O slot is bound to, when the program does not write the slot: it is in
+/// read-only data or in a GOT (`__got`, `__auth_got`), so dyld's write of the import's address
+/// is the slot's value for good. A slot in other writable data (a table of function pointers in
+/// `__DATA`) can be changed later, like any other writable data.
+pub fn readonly_bound_import(index: &BinaryIndex, va: u64) -> Option<&str> {
+    if index.format != BinaryFormat::MachO {
+        return None;
+    }
+    let name = index.imports_by_got_va.get(&va)?;
+    let in_got = index.sections.iter().any(|s| {
+        (s.name == "__got" || s.name == "__auth_got")
+            && va >= s.va
+            && va < s.va.saturating_add(s.file_size as u64)
+    });
+    (in_got || is_readonly_pool_va(index, va)).then_some(name.as_str())
+}
+
 fn fold_const_pool_load(index: &BinaryIndex, va: u64, w: Width) -> Option<SsaOp> {
     let n = w.bytes() as usize;
+    // A Mach-O pointer that dyld fixes up holds a chain entry in the file, not the pointer. A
+    // rebased pointer is its target; an import's address (a bind) is known only at run time, so a
+    // load from a bound slot, or one that overlaps a fixup, is not folded.
+    if index.format == BinaryFormat::MachO {
+        if w == Width::B64
+            && let Some(&target) = index.rebases_by_va.get(&va)
+        {
+            return Some(SsaOp::GlobalAddr(target));
+        }
+        let overlaps_fixup = (va.saturating_sub(7)..va.saturating_add(n as u64)).any(|loc| {
+            index.rebases_by_va.contains_key(&loc) || index.imports_by_got_va.contains_key(&loc)
+        });
+        if overlaps_fixup {
+            return None;
+        }
+    }
     let bytes = index.read_bytes_at_va(va, n)?;
     if bytes.len() < n {
         return None;

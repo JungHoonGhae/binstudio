@@ -219,6 +219,9 @@ pub struct BinaryIndex {
     pub string_arena: Vec<u8>,
     pub import_stubs: FxHashMap<u64, ImportStub>,
     pub imports_by_got_va: FxHashMap<u64, String>,
+    /// Mach-O chained rebases: the address of each pointer and the address dyld stores there
+    /// (before sliding). In the file, such a pointer holds a chain entry.
+    pub rebases_by_va: FxHashMap<u64, u64>,
     pub pdb_path: Option<String>,
     pub metrics: LoaderMetrics,
     pub timings: IndexTimings,
@@ -280,6 +283,7 @@ impl BinaryIndex {
                 sections,
                 import_stubs,
                 imports_by_got_va,
+                rebases_by_va,
                 pdb_path,
                 metrics,
                 ..
@@ -305,6 +309,7 @@ impl BinaryIndex {
                 string_arena,
                 import_stubs,
                 imports_by_got_va,
+                rebases_by_va,
                 pdb_path,
                 metrics,
                 timings,
@@ -642,6 +647,7 @@ struct BuiltIndexParts {
     string_arena: Vec<u8>,
     import_stubs: FxHashMap<u64, ImportStub>,
     imports_by_got_va: FxHashMap<u64, String>,
+    rebases_by_va: FxHashMap<u64, u64>,
     pdb_path: Option<String>,
     metrics: LoaderMetrics,
     timings: IndexTimings,
@@ -671,6 +677,7 @@ impl BuiltIndexParts {
             string_arena: self.string_arena,
             import_stubs: self.import_stubs,
             imports_by_got_va: self.imports_by_got_va,
+            rebases_by_va: self.rebases_by_va,
             pdb_path: self.pdb_path,
             metrics: self.metrics,
             timings: self.timings,
@@ -808,6 +815,7 @@ fn build_index_parts(
         sections,
         import_stubs,
         imports_by_got_va,
+        rebases_by_va,
         pdb_path,
         metrics,
         ..
@@ -833,6 +841,7 @@ fn build_index_parts(
         string_arena,
         import_stubs,
         imports_by_got_va,
+        rebases_by_va,
         pdb_path,
         metrics,
         timings,

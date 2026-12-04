@@ -2266,3 +2266,112 @@ fn test_decompile_x86_64_macho_got_calls_through_bind_opcodes() {
         );
     }
 }
+
+/// arm64 Mach-O chained fixups are applied (#56). A load of a rebased pointer is the pointer's
+/// target, a load of a read-only slot bound to an import is the import (bound by chained fixups
+/// or by opcodes), an `__objc_stubs` entry calls `objc_msgSend` through its bound slot, and a
+/// constant string's address is not named after the class bound inside it.
+#[test]
+fn test_decompile_arm64_macho_chained_fixups_applied() {
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        eprintln!("skipping: the chained-fixup reproducers are arm64 Mach-O code");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let print_c = std::env::var("BINSTUDIO_PRINT_DEC").is_ok();
+    let rebase_src = macho_sweep_fixture("chained-fixups/rebase.c");
+    let table_src = macho_sweep_fixture("chained-fixups/rebase_table.c");
+    let bin = build_macho_fixture(
+        dir.path(),
+        "rebase",
+        &[
+            "-O2",
+            "-arch",
+            "arm64",
+            rebase_src.to_str().unwrap(),
+            table_src.to_str().unwrap(),
+        ],
+    );
+    let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+    assert!(
+        idx.metrics.chained_rebase_count >= 2,
+        "the reproducer must be linked with chained fixups"
+    );
+    let mut code = String::from("static int answer(void) { return 42; }\n");
+    for name in ["get_greeting", "call_answer"] {
+        let dec = decompile_function(&idx, find_func(&idx, name)).unwrap();
+        if print_c {
+            eprintln!("=== {name} ===\n{}\n", dec.c_code);
+        }
+        assert!(dec.warnings.is_empty(), "{name}: {:?}", dec.warnings);
+        code.push_str(&dec.c_code);
+        code.push('\n');
+    }
+    assert!(
+        code.contains("return \"hello\";"),
+        "get_greeting returns the string its rebased pointer points to:\n{code}"
+    );
+    execute_decompiled_fn(
+        dir.path(),
+        "chained_rebase",
+        &code,
+        "assert(get_greeting()[0] == 'h');\nassert(call_answer() == 42);\n",
+    );
+
+    // Linked as is, the slots are bound with chained fixups; with `-undefined dynamic_lookup`, ld
+    // binds them with `LC_DYLD_INFO_ONLY` opcodes, whose file bytes are zero.
+    let objc_src = macho_sweep_fixture("chained-fixups/import_data.m");
+    for (tag, extra) in [
+        ("chained", None),
+        ("opcodes", Some("-Wl,-undefined,dynamic_lookup")),
+    ] {
+        let mut args = vec![
+            "-O2",
+            "-arch",
+            "arm64",
+            "-fobjc-arc",
+            "-framework",
+            "Foundation",
+            objc_src.to_str().unwrap(),
+        ];
+        args.extend(extra);
+        let bin = build_macho_fixture(dir.path(), &format!("import_data_{tag}"), &args);
+        let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+        assert_eq!(
+            idx.metrics.chained_bind_count > 0,
+            tag == "chained",
+            "{tag}: the reproducer is bound with the wrong kind of fixups"
+        );
+        let dec = |name: &str| {
+            let dec = decompile_function(&idx, find_func(&idx, name)).unwrap();
+            if print_c {
+                eprintln!("=== {tag} {name} ===\n{}\n", dec.c_code);
+            }
+            dec
+        };
+        let make_array = dec("make_array");
+        assert!(
+            make_array.c_code.contains("objc_opt_new(")
+                && make_array.c_code.contains("OBJC_CLASS_$_NSMutableArray")
+                && !make_array.c_code.contains("objc_opt_new(0)")
+                && !make_array.c_code.contains("-92"),
+            "{tag}: make_array passes the class bound in its GOT slot, not the slot's file bytes:\n{}",
+            make_array.c_code
+        );
+        let greeting = dec("greeting");
+        assert!(
+            !greeting.c_code.contains("CFConstantStringClassReference"),
+            "{tag}: greeting returns the string's address, not the class bound inside it:\n{}",
+            greeting.c_code
+        );
+        let stub = dec("objc_msgSend$count");
+        assert!(
+            stub.c_code.contains("objc_msgSend(")
+                && stub.c_code.contains("\"count\"")
+                && stub.warnings.is_empty(),
+            "{tag}: the __objc_stubs entry sends `count` through objc_msgSend:\n{}\n{:?}",
+            stub.c_code,
+            stub.warnings
+        );
+    }
+}

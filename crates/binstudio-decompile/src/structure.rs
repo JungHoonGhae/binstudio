@@ -188,6 +188,33 @@ impl<'a> StructCtx<'a> {
         }
     }
 
+    /// The import whose address a load reads from a read-only Mach-O slot bound to it, printed
+    /// as the import's name, as a global's address is.
+    fn bound_import_name(&self, addr: ValueId, width: Width) -> Option<String> {
+        if width != Width::B64 {
+            return None;
+        }
+        let SsaOp::GlobalAddr(slot) = self.ssa.values[self.ssa.resolve(addr).0 as usize].op else {
+            return None;
+        };
+        let name = binstudio_ir::simplify::readonly_bound_import(self.index, slot)?;
+        Some(self.strip_macho_prefix(name).to_string())
+    }
+
+    /// The symbol a global address is named after. A Mach-O location bound to an import that the
+    /// program does not write is not named after the import: a load from it prints the import
+    /// itself, and its address is not the import's (a CFString's first word is bound to its
+    /// class). A writable one keeps the name, which says what it holds.
+    fn global_addr_symbol(&self, va: u64) -> Option<std::borrow::Cow<'_, str>> {
+        if binstudio_ir::simplify::readonly_bound_import(self.index, va).is_some()
+            && !self.index.import_stubs.contains_key(&va)
+            && self.index.function_by_va(va).is_none()
+        {
+            return None;
+        }
+        self.index.resolve_symbol(va)
+    }
+
     fn strip_macho_prefix<'b>(&self, name: &'b str) -> &'b str {
         if self.index.format == BinaryFormat::MachO {
             name.strip_prefix('_').unwrap_or(name)
@@ -593,7 +620,7 @@ impl<'a> StructCtx<'a> {
                     CExpr::StrLit(s)
                 } else if let Some(ov) = self.overlay.function_name(*va) {
                     CExpr::Var(ov.to_string())
-                } else if let Some(sym) = self.index.resolve_symbol(*va) {
+                } else if let Some(sym) = self.global_addr_symbol(*va) {
                     CExpr::Var(self.strip_macho_prefix(&sym).to_string())
                 } else {
                     CExpr::Cast {
@@ -812,6 +839,9 @@ impl<'a> StructCtx<'a> {
                 }
             }
             SsaOp::Load { addr, width } => {
+                if let Some(name) = self.bound_import_name(*addr, *width) {
+                    return CExpr::Var(name);
+                }
                 let is_float = matches!(
                     self.types.value_types.get(r.0 as usize),
                     Some(TypeLat::Float(_))
