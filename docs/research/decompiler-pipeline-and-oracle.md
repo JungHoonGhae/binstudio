@@ -1,8 +1,8 @@
 # 순수 Rust 디컴파일 파이프라인(CFG → SSA → 타입 추론 → 구조화) 및 clang 자동 회귀 오라클 설계
 
-> **Ticket**: [JungHoonGhae/hexveil#3](https://github.com/JungHoonGhae/hexveil/issues/3) (`wayfinder:research`)  
-> **Wayfinder Map**: [JungHoonGhae/hexveil#1](https://github.com/JungHoonGhae/hexveil/issues/1)  
-> **관련 티켓**: [#2 바이너리 파싱·디코더·IR 리프터](https://github.com/JungHoonGhae/hexveil/issues/2), [#5 코어 디컴파일러 스파이크](https://github.com/JungHoonGhae/hexveil/issues/5)  
+> **Ticket**: [JungHoonGhae/binstudio#3](https://github.com/JungHoonGhae/binstudio/issues/3) (`wayfinder:research`)  
+> **Wayfinder Map**: [JungHoonGhae/binstudio#1](https://github.com/JungHoonGhae/binstudio/issues/1)  
+> **관련 티켓**: [#2 바이너리 파싱·디코더·IR 리프터](https://github.com/JungHoonGhae/binstudio/issues/2), [#5 코어 디컴파일러 스파이크](https://github.com/JungHoonGhae/binstudio/issues/5)  
 > **작성 기준일**: 2026-12-03 | **라이선스 원칙**: `MIT OR Apache-2.0` (모든 런타임 의존성 검증 필수)
 
 ---
@@ -554,7 +554,7 @@ AI 워커들이 디컴파일러 패스를 수정할 때마다 정량 지표로 �
 
 ## 9. 미결 선택지 및 후속 작업 전달 사항 (`/to-spec` · `#5` 스파이크)
 
-코어 스파이크([#5](https://github.com/JungHoonGhae/hexveil/issues/5)) 및 본 스펙(`/to-spec`) 진입 전 조율이 필요한 열린 선택지 4건:
+코어 스파이크([#5](https://github.com/JungHoonGhae/binstudio/issues/5)) 및 본 스펙(`/to-spec`) 진입 전 조율이 필요한 열린 선택지 4건:
 
 1. **PE `.exe` + `.pdb` 오라클 크로스 컴파일러 선택**:
    - *옵션 A*: Docker 빌더 이미지(`debian:bookworm-slim` + `mingw-w64` + `lld`)로 ELF/PE 통합 생성.

@@ -1,6 +1,6 @@
 # 바이너리 파싱 · x86_64/ARM64 디코딩 · IR 리프팅 생태계 및 `<1s` 병렬 인덱싱 아키텍처 조사
 
-- **관련 이슈**: [JungHoonGhae/hexveil#2](https://github.com/JungHoonGhae/hexveil/issues/2) (Wayfinder Map: [#1](https://github.com/JungHoonGhae/hexveil/issues/1), 후속 스파이크: [#5](https://github.com/JungHoonGhae/hexveil/issues/5))
+- **관련 이슈**: [JungHoonGhae/binstudio#2](https://github.com/JungHoonGhae/binstudio/issues/2) (Wayfinder Map: [#1](https://github.com/JungHoonGhae/binstudio/issues/1), 후속 스파이크: [#5](https://github.com/JungHoonGhae/binstudio/issues/5))
 - **기준일 / 검증 환경**: `2026-12-03` (crates.io Live API, GitHub `Cargo.toml`·`LICENSE`·소스 코드 원문 대조, 로컬 툴체인 `rustc 1.94.1` / `cargo 1.94.1`)
 - **목적**: `hexveil` v0.1 (`MIT OR Apache-2.0` 듀얼 라이선스, Zero-Java / Pure-Rust, ARM64 Mach-O · x86_64/ARM64 ELF · x86_64 PE 지원, 100MB 바이너리 1초 미만 로드·인덱싱)을 위한 프론트엔드 파서 · 디코더 · IR 리프터 · 병렬 인덱싱 스택 확정 및 라이선스 호환성 감사.
 
@@ -323,7 +323,7 @@ pub struct BinaryIndex {
 
 ## 6. 티켓 `#5` (코어 디컴파일러 스파이크) 인계 검증 체크리스트
 
-후속 프로토타입 티켓 [JungHoonGhae/hexveil#5](https://github.com/JungHoonGhae/hexveil/issues/5) (`spikes/decompiler-spike/`, `docs/prototypes/decompiler-spike.md`)에서 반드시 실측·확정해야 할 검증 항목:
+후속 프로토타입 티켓 [JungHoonGhae/binstudio#5](https://github.com/JungHoonGhae/binstudio/issues/5) (`spikes/decompiler-spike/`, `docs/prototypes/decompiler-spike.md`)에서 반드시 실측·확정해야 할 검증 항목:
 
 1. **[ ] `exarmo-aarch64 0.4.0` vs `fARM64 0.1.0` 실측 A/B 벤치마크**:
    - `spikes/decompiler-spike`에서 두 크레이트의 (a) clean release 빌드 시간, (b) incremental 빌드 시간, (c) 바이너리 크기 증가분, (d) 실제 macOS ARM64 Mach-O 바이너리 대상 단일/멀티코어 디코딩 처리량(MB/s)을 실측한다.

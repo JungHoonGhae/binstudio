@@ -10,7 +10,7 @@
 
 Turn compiled macOS, Linux, and Windows executables into readable C and visual control flow right on your desktop, and let Claude Code, Codex, or Cursor rename functions and explain code live on screen in 1 frame.
 
-> Private v0.1 release candidate (`rust-toolchain.toml` = `1.95.0`). Repository stays private until owner sign-off.
+> v0.1.0 (`rust-toolchain.toml` = `1.95.0`). Prebuilt binaries for macOS (Apple silicon), Linux (x86_64), and Windows (x86_64) are on the [Releases](https://github.com/JungHoonGhae/binstudio/releases) page.
 
 </div>
 
@@ -30,6 +30,22 @@ Turn compiled macOS, Linux, and Windows executables into readable C and visual c
 - **"See what your AI agent is doing instead of trusting a wall of terminal text."** Watch your agent rename functions, infer argument types, and leave concise notes live inside a 60fps desktop app in 1 frame. Your original executable opens read-only and never changes on disk.
 
 ## Try it in 30 seconds
+
+### 0. Install `binstudio` and `binstudio-app`
+
+Download the archive for your platform from the [latest release](https://github.com/JungHoonGhae/binstudio/releases/latest) (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, or `x86_64-pc-windows-msvc`), check it against `SHA256SUMS.txt`, and put both binaries on your `PATH`. On an Apple silicon Mac:
+
+```sh
+curl -LO https://github.com/JungHoonGhae/binstudio/releases/latest/download/binstudio-aarch64-apple-darwin.tar.gz
+curl -LO https://github.com/JungHoonGhae/binstudio/releases/latest/download/SHA256SUMS.txt
+shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+tar -xzf binstudio-aarch64-apple-darwin.tar.gz
+sudo mkdir -p /usr/local/bin
+sudo install -m 755 binstudio-aarch64-apple-darwin/binstudio binstudio-aarch64-apple-darwin/binstudio-app /usr/local/bin/
+binstudio --version
+```
+
+On Linux, check with `sha256sum -c --ignore-missing SHA256SUMS.txt`. To build from source instead, see [Getting started](#getting-started).
 
 ### 1. Install the built-in AI skill
 
@@ -139,9 +155,9 @@ Measured on an Apple M4 Max (`16` logical CPUs, `64.0 GiB` RAM, ARM64 Mach-O bin
 | :--- | :--- | :--- | :--- |
 | Cold parse (`clang-arm64`, `134.8 MiB`) | `66.1 ms` (`221 MiB`) | `Ghidra 12.2`: `18.85 s` (`r2`: `9.27 s`) | **`285.3x` faster** (`140.2x` vs `r2`) |
 | Full index (`cargo-clippy`, `1.08 MiB`) | `32.2 ms · 6.8 MiB` (`16T`) | `Ghidra 12.2 (2G)`: `6.31 s · 874 MiB` | **`196.1x` faster · `128.9x` less RAM** |
-| Full index (`cargo`, `29.8 MiB`) | `67.0 ms · 125 MiB` (`16T`) | `r2 aaa`: `114.85 s · 1.51 GiB` (`Ghidra`: `>180s` timeout, `17.2 GiB`) | **`1,713.6x` faster · `12.1x` less RAM** (`137.5x` vs `Ghidra`) |
-| Full index (`mise`, `81.0 MiB`) | `172.8 ms · 325 MiB` (`16T`) | `r2 aaa`: `296.35 s · 3.90 GiB` (`Ghidra`: `>300s` timeout, `20.4 GiB`) | **`1,714.7x` faster · `12.0x` less RAM** (`62.7x` vs `Ghidra`) |
-| Full index (`clang-arm64`, `134.8 MiB`) | `220.2 ms · 436 MiB` (`16T`) | `Ghidra 12.2` / `r2`: `>300s` timeout (`17.0` / `4.7 GiB`) | **`>1,362.4x` faster · `39.1x` less RAM** (vs `Ghidra 2G`) |
+| Full index (`cargo`, `29.8 MiB`) | `67.0 ms · 125 MiB` (`16T`) | `r2 aaa`: `114.85 s · 1.48 GiB` (`Ghidra`: `>180s` timeout, `16.8 GiB`) | **`1,713.6x` faster · `12.1x` less RAM** (`137.5x` vs `Ghidra`) |
+| Full index (`mise`, `81.0 MiB`) | `172.8 ms · 325 MiB` (`16T`) | `r2 aaa`: `296.35 s · 3.81 GiB` (`Ghidra`: `>300s` timeout, `19.9 GiB`) | **`1,714.7x` faster · `12.0x` less RAM** (`62.7x` vs `Ghidra`) |
+| Full index (`clang-arm64`, `134.8 MiB`) | `220.2 ms · 436 MiB` (`16T`) | `Ghidra 12.2` / `r2`: `>300s` timeout (`16.6` / `4.6 GiB`) | **`>1,362.4x` faster · `39.1x` less RAM** (vs `Ghidra 2G`) |
 | Top-50 decompile (`cargo-clippy`, `1.08 MiB`) | `416.5 ms · 90.4 MiB` (`16T`) | `Ghidra 12.2 (2G)`: `7.69 s · 1,113 MiB` | **`18.5x` faster · `12.3x` less RAM** |
 
 <details>

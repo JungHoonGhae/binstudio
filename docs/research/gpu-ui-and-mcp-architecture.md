@@ -1,6 +1,6 @@
 # GPU 네이티브 3패널 UI 프레임워크 및 AI-First MCP/CLI 코어 경계 설계
 
-- **Related Issue**: `JungHoonGhae/hexveil#4` (`wayfinder:research`)
+- **Related Issue**: `JungHoonGhae/binstudio#4` (`wayfinder:research`)
 - **Date**: `2026-12-03`
 - **Target License**: `MIT OR Apache-2.0` (모든 직접·전이 런타임 의존성 호환성 검증 필수)
 - **Primary Source Verification**: `crates.io` API v1 및 각 프로젝트 공식 GitHub 저장소의 `Cargo.toml` / `LICENSE` / 소스 코드 직접 조회(`2026-12-03` 기준)
