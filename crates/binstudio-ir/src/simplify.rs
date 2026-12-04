@@ -1138,6 +1138,50 @@ fn simplify_bitslice(ssa: &SsaFunc, v: ValueId, lsb: u8, w: Width) -> Option<Ssa
             });
         }
     }
+    // A slice inside one lane of a vector reads the value put in that lane. A constant moved into
+    // a floating-point register through an integer one (`mov x8, #...; fmov d1, x8`) is such a
+    // lane. Only a constant is taken: the C output types it by its use. Any other value moved
+    // that way changes how its bits are read (integer to floating point), which the C output has
+    // no cast for, so it stays an opaque vector value.
+    let (start, end) = (u32::from(lsb), u32::from(lsb) + w.bits());
+    let const_bits = |v: ValueId, at: u32| match ssa.values[ssa.resolve(v).0 as usize].op {
+        SsaOp::Const(c, cw) if at + w.bits() <= cw.bits() => {
+            Some(SsaOp::Const((c >> at) & w.mask(), w))
+        }
+        _ => None,
+    };
+    if let SsaOp::VecInsertLane {
+        vec,
+        val: lane_val,
+        lane,
+        elem,
+        ..
+    } = v_op
+    {
+        let lane_start = u32::from(*lane) * elem.bits();
+        let lane_end = lane_start + elem.bits();
+        if start >= lane_start && end <= lane_end {
+            return const_bits(*lane_val, start - lane_start);
+        }
+        if end <= lane_start || start >= lane_end {
+            return Some(SsaOp::BitSlice {
+                val: ssa.resolve(*vec),
+                lsb,
+                width: w,
+            });
+        }
+    }
+    if let SsaOp::VecSplat {
+        val: lane_val,
+        elem,
+        ..
+    } = v_op
+    {
+        let at = start % elem.bits();
+        if at + w.bits() <= elem.bits() {
+            return const_bits(*lane_val, at);
+        }
+    }
     None
 }
 
