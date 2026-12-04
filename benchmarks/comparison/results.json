@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-04T07:10:41+00:00",
+  "generated_at": "2026-12-04T13:05:05+00:00",
   "machine": {
     "os": "macOS-26.5.2-arm64-arm-64bit-Mach-O",
     "machine": "arm64",
@@ -42,7 +42,7 @@
           "rva": "0x10003bee8",
           "name": "sub_10003bee8",
           "warnings": [],
-          "lines": 41
+          "lines": 45
         },
         "ghidra": {
           "status": "function_at_address",
@@ -64,7 +64,7 @@
           "rva": "0x100038588",
           "name": "sub_100038588",
           "warnings": [],
-          "lines": 3647
+          "lines": 4055
         },
         "ghidra": {
           "status": "function_at_address",
@@ -91,7 +91,7 @@
           "rva": "0x4053c0",
           "name": "sub_4053c0",
           "warnings": [],
-          "lines": 18
+          "lines": 25
         },
         "ghidra": {
           "status": "function_at_address",
@@ -114,7 +114,7 @@
           "rva": "0x420590",
           "name": "sub_420590",
           "warnings": [],
-          "lines": 101
+          "lines": 113
         },
         "ghidra": {
           "status": "function_at_address",
@@ -136,7 +136,7 @@
           "rva": "0x41e690",
           "name": "sub_41e690",
           "warnings": [],
-          "lines": 2174
+          "lines": 2238
         },
         "ghidra": {
           "status": "function_at_address",
@@ -160,8 +160,10 @@
           "status": "ok",
           "rva": "0x417800",
           "name": "sub_417800",
-          "warnings": [],
-          "lines": 39
+          "warnings": [
+            "reads rax before writing it, and it is not a parameter; in_rax is its unknown value on entry"
+          ],
+          "lines": 40
         },
         "ghidra": {
           "status": "function_at_address",
@@ -182,8 +184,12 @@
           "status": "ok",
           "rva": "0x41b790",
           "name": "sub_41b790",
-          "warnings": [],
-          "lines": 1816
+          "warnings": [
+            "at 0x41c465, `Movhps` is not lifted; unlifted_41c465 stands for its result",
+            "at 0x41c51a, `Movhps` is not lifted; unlifted_41c51a stands for its result",
+            "at 0x41c5be, `Movhps` is not lifted; unlifted_41c5be stands for its result"
+          ],
+          "lines": 1831
         },
         "ghidra": {
           "status": "function_at_address",
@@ -208,8 +214,10 @@
           "status": "ok",
           "rva": "0x434120",
           "name": "sub_434120",
-          "warnings": [],
-          "lines": 2328
+          "warnings": [
+            "at 0x434b46, `Adc` is not lifted; unlifted_434b46 stands for its result"
+          ],
+          "lines": 3149
         },
         "ghidra": {
           "status": "function_at_address",
@@ -234,7 +242,7 @@
           "rva": "0x140012f80",
           "name": "sub_140012f80",
           "warnings": [],
-          "lines": 218
+          "lines": 555
         },
         "ghidra": {
           "status": "function_at_address",
@@ -260,7 +268,7 @@
           "rva": "0x1ac770",
           "name": "sub_1ac770",
           "warnings": [],
-          "lines": 99
+          "lines": 93
         },
         "ghidra": {
           "status": "created_by_script",

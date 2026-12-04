@@ -1,0 +1,279 @@
+{
+  "generated_at": "2026-12-04T13:08:35+00:00",
+  "machine": {
+    "os": "macOS-26.5.2-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpus": 16,
+    "cpu": "Apple M4 Max",
+    "mem_gib": 64.0,
+    "macos": "26.5.2"
+  },
+  "decompile": {
+    "versions": {
+      "binstudio": "binstudio 0.1.0",
+      "kuna": "kuna 1.1014",
+      "ghidra": "Ghidra 12.2",
+      "java": "openjdk version \"25.0.5.0.3\" 2026-10-24"
+    },
+    "functions": {
+      "awk-boolop": {
+        "binstudio": {
+          "status": "ok",
+          "rva": "0x10000ac54",
+          "name": "sub_10000ac54",
+          "warnings": [],
+          "lines": 55
+        },
+        "ghidra": {
+          "status": "function_at_address",
+          "lines": 42
+        },
+        "kuna": {
+          "status": "ok",
+          "name": "sub_10000ac54",
+          "warnings": {
+            "iteregion: rewrote 1 if/else assignment diamond(s) to ?: ternary in sub_10000ac54": 1,
+            "Subroutine does not return": 1
+          },
+          "interior_to": null,
+          "lines": 37
+        }
+      },
+      "awk-format": {
+        "binstudio": {
+          "status": "ok",
+          "rva": "0x10000b23c",
+          "name": "sub_10000b23c",
+          "warnings": [],
+          "lines": 707
+        },
+        "ghidra": {
+          "status": "function_at_address",
+          "lines": 333
+        },
+        "kuna": {
+          "status": "ok",
+          "name": "sub_10000b23c",
+          "warnings": {
+            "Subroutine does not return": 7,
+            "branchflip: flipped negated guard for linearity (positive condition, if/else arms swapped)": 10,
+            "taildup: duplicated return-call tail to remove goto": 1
+          },
+          "interior_to": null,
+          "lines": 291
+        }
+      },
+      "tini-parse-env": {
+        "binstudio": {
+          "status": "ok",
+          "rva": "0x4015b0",
+          "name": "sub_4015b0",
+          "warnings": [],
+          "lines": 25
+        },
+        "ghidra": {
+          "status": "function_at_address",
+          "lines": 19
+        },
+        "kuna": {
+          "status": "ok",
+          "name": "sub_4015b0",
+          "warnings": {
+            "returndup: duplicated 1 shared bare-epilogue return(s) for early-return recovery in sub_4015b0": 1
+          },
+          "interior_to": null,
+          "lines": 13
+        }
+      },
+      "tini-reap-zombies": {
+        "binstudio": {
+          "status": "ok",
+          "rva": "0x401d80",
+          "name": "sub_401d80",
+          "warnings": [],
+          "lines": 421
+        },
+        "ghidra": {
+          "status": "function_at_address",
+          "lines": 93
+        },
+        "kuna": {
+          "status": "ok",
+          "name": "sub_401d80",
+          "warnings": {
+            "returndup: duplicated 1 shared bare-epilogue return(s) for early-return recovery in sub_401d80": 1,
+            "branchflip: flipped negated guard for linearity (positive condition, if/else arms swapped)": 1
+          },
+          "interior_to": null,
+          "lines": 78
+        }
+      },
+      "ccache-remove-from-remote": {
+        "binstudio": {
+          "status": "ok",
+          "rva": "0x4b46f0",
+          "name": "sub_4b46f0",
+          "warnings": [
+            "no write reaches the read at 0x4b479c; undef_4b479c stands for the value read"
+          ],
+          "lines": 150
+        },
+        "ghidra": {
+          "status": "function_at_address",
+          "lines": 90
+        },
+        "kuna": {
+          "status": "ok",
+          "name": "sub_4b46f0",
+          "warnings": {
+            "returndup: duplicated 1 shared bare-epilogue return(s) for early-return recovery in sub_4b46f0": 1,
+            "returndup: duplicated 2 shared bare-epilogue return(s) for early-return recovery in sub_4b46f0": 1,
+            "branchflip: flipped negated guard for linearity (positive condition, if/else arms swapped)": 2
+          },
+          "interior_to": null,
+          "lines": 77
+        }
+      },
+      "ccache-remote-config-to-string": {
+        "binstudio": {
+          "status": "ok",
+          "rva": "0x4b07b0",
+          "name": "sub_4b07b0",
+          "warnings": [],
+          "lines": 36
+        },
+        "ghidra": {
+          "status": "function_at_address",
+          "lines": 461
+        },
+        "kuna": {
+          "status": "ok",
+          "name": "sub_4b07b0",
+          "warnings": {
+            "iteregion: rewrote 1 if/else assignment diamond(s) to ?: ternary in sub_4b07b0": 1,
+            "branchflip: flipped negated guard for linearity (positive condition, if/else arms swapped)": 11,
+            "taildup: duplicated return-call tail to remove goto": 1,
+            "tailcalljump: recovered tail call -> introduced call to 0x0041d374": 1
+          },
+          "interior_to": null,
+          "lines": 404
+        }
+      },
+      "wasm2wat-logging-onblockexpr": {
+        "binstudio": {
+          "status": "ok",
+          "rva": "0x140060430",
+          "name": "sub_140060430",
+          "warnings": [],
+          "lines": 24
+        },
+        "ghidra": {
+          "status": "function_at_address",
+          "lines": 15
+        },
+        "kuna": {
+          "status": "ok",
+          "name": "wabt::BinaryReaderLogging::vfunc_83",
+          "warnings": {},
+          "interior_to": null,
+          "lines": 9
+        }
+      },
+      "wasm2wat-read-sections": {
+        "binstudio": {
+          "status": "ok",
+          "rva": "0x14004d150",
+          "name": "sub_14004d150",
+          "warnings": [
+            "unresolved indirect jump at 0x14004d309; the code it reaches is not shown"
+          ],
+          "lines": 274
+        },
+        "ghidra": {
+          "status": "function_at_address",
+          "lines": 362
+        },
+        "kuna": {
+          "status": "ok",
+          "name": "sub_14004d150",
+          "warnings": {
+            "branchflip: flipped negated guard for linearity (positive condition, if/else arms swapped)": 9
+          },
+          "interior_to": null,
+          "lines": 290
+        }
+      },
+      "wasm2wat-read-type-section": {
+        "binstudio": {
+          "status": "ok",
+          "rva": "0x14004e6a0",
+          "name": "sub_14004e6a0",
+          "warnings": [],
+          "lines": 727
+        },
+        "ghidra": {
+          "status": "function_at_address",
+          "lines": 396
+        },
+        "kuna": {
+          "status": "ok",
+          "name": "sub_14004e6a0",
+          "warnings": {
+            "branchflip: flipped negated guard for linearity (positive condition, if/else arms swapped)": 11
+          },
+          "interior_to": null,
+          "lines": 361
+        }
+      },
+      "fd-command-template-new": {
+        "binstudio": {
+          "status": "ok",
+          "rva": "0x5bc10",
+          "name": "sub_5bc10",
+          "warnings": [],
+          "lines": 207
+        },
+        "ghidra": {
+          "status": "function_at_address",
+          "lines": 114
+        },
+        "kuna": {
+          "status": "ok",
+          "name": "sub_5bc10",
+          "warnings": {
+            "Treating indirect jump as call": 1
+          },
+          "interior_to": null,
+          "lines": 107
+        }
+      }
+    },
+    "commands": {
+      "awk-arm64e": {
+        "binstudio": "target/release/binstudio --json decompile target/comparison/bins/awk-arm64e <address> --max-lines 1000000 --no-line-map",
+        "ghidra": "/opt/homebrew/opt/ghidra/libexec/support/analyzeHeadless <tmpdir> Compare -import target/comparison/bins/awk-arm64e -readOnly -deleteProject -scriptPath benchmarks/ghidra_scripts -postScript DecompileAddrs.java target/comparison/addrs/awk-arm64e.txt target/comparison/out/_ghidra/awk-arm64e with-containing",
+        "kuna": "target/comparison/tools/kuna-1.1014/kuna decompile-all target/comparison/bins/awk-arm64e --addr @target/comparison/addrs/awk-arm64e.txt --json"
+      },
+      "tini-static-amd64": {
+        "binstudio": "target/release/binstudio --json decompile target/comparison/bins/tini-static-amd64 <address> --max-lines 1000000 --no-line-map",
+        "ghidra": "/opt/homebrew/opt/ghidra/libexec/support/analyzeHeadless <tmpdir> Compare -import target/comparison/bins/tini-static-amd64 -readOnly -deleteProject -scriptPath benchmarks/ghidra_scripts -postScript DecompileAddrs.java target/comparison/addrs/tini-static-amd64.txt target/comparison/out/_ghidra/tini-static-amd64 with-containing",
+        "kuna": "target/comparison/tools/kuna-1.1014/kuna decompile-all target/comparison/bins/tini-static-amd64 --addr @target/comparison/addrs/tini-static-amd64.txt --json"
+      },
+      "ccache-linux": {
+        "binstudio": "target/release/binstudio --json decompile target/comparison/bins/ccache-linux <address> --max-lines 1000000 --no-line-map",
+        "ghidra": "/opt/homebrew/opt/ghidra/libexec/support/analyzeHeadless <tmpdir> Compare -import target/comparison/bins/ccache-linux -readOnly -deleteProject -scriptPath benchmarks/ghidra_scripts -postScript DecompileAddrs.java target/comparison/addrs/ccache-linux.txt target/comparison/out/_ghidra/ccache-linux with-containing",
+        "kuna": "target/comparison/tools/kuna-1.1014/kuna decompile-all target/comparison/bins/ccache-linux --addr @target/comparison/addrs/ccache-linux.txt --json"
+      },
+      "wasm2wat-win": {
+        "binstudio": "target/release/binstudio --json decompile target/comparison/bins/wasm2wat-win <address> --max-lines 1000000 --no-line-map",
+        "ghidra": "/opt/homebrew/opt/ghidra/libexec/support/analyzeHeadless <tmpdir> Compare -import target/comparison/bins/wasm2wat-win -readOnly -deleteProject -scriptPath benchmarks/ghidra_scripts -postScript DecompileAddrs.java target/comparison/addrs/wasm2wat-win.txt target/comparison/out/_ghidra/wasm2wat-win with-containing",
+        "kuna": "target/comparison/tools/kuna-1.1014/kuna decompile-all target/comparison/bins/wasm2wat-win --addr @target/comparison/addrs/wasm2wat-win.txt --json"
+      },
+      "fd-linux-musl": {
+        "binstudio": "target/release/binstudio --json decompile target/comparison/bins/fd-linux-musl <address> --max-lines 1000000 --no-line-map",
+        "ghidra": "/opt/homebrew/opt/ghidra/libexec/support/analyzeHeadless <tmpdir> Compare -import target/comparison/bins/fd-linux-musl -loader ElfLoader -loader-imagebase 0 -readOnly -deleteProject -scriptPath benchmarks/ghidra_scripts -postScript DecompileAddrs.java target/comparison/addrs/fd-linux-musl.txt target/comparison/out/_ghidra/fd-linux-musl with-containing",
+        "kuna": "target/comparison/tools/kuna-1.1014/kuna decompile-all target/comparison/bins/fd-linux-musl --addr @target/comparison/addrs/fd-linux-musl.txt --json"
+      }
+    }
+  }
+}
