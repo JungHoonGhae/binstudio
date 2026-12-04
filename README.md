@@ -33,6 +33,23 @@ Turn compiled macOS, Linux, and Windows executables into readable C and visual c
 
 ### 0. Install `binstudio` and `binstudio-app`
 
+macOS (Apple silicon) or Linux (x86_64):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/JungHoonGhae/binstudio/main/install.sh | sh
+```
+
+Windows (x86_64), in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/JungHoonGhae/binstudio/main/install.ps1 | iex
+```
+
+The script ([`install.sh`](install.sh), [`install.ps1`](install.ps1)) downloads the latest release for your platform, checks it against the release's `SHA256SUMS.txt`, and installs both binaries into `~/.local/bin` (`%LOCALAPPDATA%\Programs\BinStudio` on Windows) without `sudo` or administrator rights. On Linux, `binstudio` needs glibc 2.34 or newer and `binstudio-app` needs glibc 2.39 or newer (for example Ubuntu 24.04 or Debian 13). On other platforms, [build from source](#getting-started).
+
+<details>
+<summary>Manual download</summary>
+
 Download the archive for your platform from the [latest release](https://github.com/JungHoonGhae/binstudio/releases/latest) (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, or `x86_64-pc-windows-msvc`), check it against `SHA256SUMS.txt`, and put both binaries on your `PATH`. On an Apple silicon Mac:
 
 ```sh
@@ -45,7 +62,9 @@ sudo install -m 755 binstudio-aarch64-apple-darwin/binstudio binstudio-aarch64-a
 binstudio --version
 ```
 
-On Linux, check with `sha256sum -c --ignore-missing SHA256SUMS.txt`. The Linux `binstudio-app` needs glibc 2.39 or newer (for example Ubuntu 24.04 or Debian 13), and `binstudio` needs glibc 2.34 or newer. To build from source instead, see [Getting started](#getting-started).
+On Linux, check with `sha256sum -c --ignore-missing SHA256SUMS.txt`.
+
+</details>
 
 ### 1. Install the built-in AI skill
 
