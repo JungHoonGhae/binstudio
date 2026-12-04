@@ -15,11 +15,11 @@ Turn compiled macOS, Linux, and Windows executables into readable C and visual c
 </div>
 
 <p align="center">
-  <img src="assets/studio-mcp-live.gif" alt="BinStudio 3-beat live showcase: open /usr/bin/sqlite3 in milliseconds, ask AI over MCP, and watch all three panels update in 1 frame" width="100%" />
+  <img src="assets/studio-mcp-live.gif" alt="binstudio-app opening /usr/bin/sqlite3 while an MCP client renames functions and variables, with all three panels updating" width="100%" />
 </p>
 
 <p align="center">
-  <sub>Real desktop GPU session opening macOS's built-in <code>/usr/bin/sqlite3</code> (3,321 functions) in milliseconds, receiving live AI updates over MCP, and refreshing every panel in 1 frame with zero reload.</sub>
+  <sub><code>binstudio-app</code> opening macOS's <code>/usr/bin/sqlite3</code> while a scripted MCP client renames functions and variables through the app's local MCP server. The frames are rendered offscreen by the app's own <code>wgpu</code> renderer (<a href="crates/binstudio-app/examples/capture_showcase.rs"><code>crates/binstudio-app/examples/capture_showcase.rs</code></a>).</sub>
 </p>
 
 ## Why developers use BinStudio
