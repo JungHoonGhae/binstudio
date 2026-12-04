@@ -16,7 +16,7 @@ and decompiled with:
 | Issue | Directory | Functions | Bug |
 | :--- | :--- | :--- | :--- |
 | [#54](https://github.com/JungHoonGhae/binstudio/issues/54) | `preindex/` | `ldr_pre`, `str_pre`, `ldp_pre` (`preindex.s`); `keep_next` (`preindex.c`) | arm64 pre-indexed loads and stores access base + 2 * imm |
-| [#55](https://github.com/JungHoonGhae/binstudio/issues/55) | `call-clobber/` | `get_or_trap`, `get_or_default` (`second_return.c`, both arches); `parse_or_minus_one` (`swift_error.c`) | registers a call clobbers keep their values from before the call |
+| [#55](https://github.com/JungHoonGhae/binstudio/issues/55) | `call-clobber/` | `get_or_trap`, `get_or_default` (`second_return.c`, both arches); `parse_or_minus_one` (`swift_error.c`); `big_frame` (`stack_probe.c`, both arches, a call that preserves every register) | registers a call clobbers keep their values from before the call |
 | [#56](https://github.com/JungHoonGhae/binstudio/issues/56) | `chained-fixups/` | `make_array`, `greeting`, `objc_msgSend$count` (`import_data.m`); `get_greeting`, `call_answer` (`rebase.c` with `rebase_table.c`) | arm64 chained fixups are not applied |
 | [#57](https://github.com/JungHoonGhae/binstudio/issues/57) | `swift-registers/` | `ctx_field`, `ctx_pass`, `may_fail`, `async_step` (`swift_registers.c`); `call_super` (`self_store.c`); both arches | Swift's parameter registers are treated as callee-saved |
 | [#58](https://github.com/JungHoonGhae/binstudio/issues/58) | `chained-fixups/` | `greeting` (`import_data.m`) | imported data symbols are never declared |

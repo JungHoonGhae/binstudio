@@ -2267,6 +2267,108 @@ fn test_decompile_x86_64_macho_got_calls_through_bind_opcodes() {
     }
 }
 
+/// A call does not preserve the caller-saved registers (#55). A read of one after the call is
+/// the callee's value, printed as a named unknown with a warning: a second return value in `x1`
+/// or `rdx`, or Swift's error register `x21` when the caller zeroed it for the call. The value
+/// from before the call is neither tested in its place nor passed as an extra argument of the
+/// next call. A stack probe preserves every register, the arguments included.
+#[test]
+fn test_decompile_macho_call_clobbers_caller_saved_registers() {
+    if !cfg!(target_os = "macos") {
+        eprintln!("skipping: the reproducers are linked against the macOS SDK");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let print_c = std::env::var("BINSTUDIO_PRINT_DEC").is_ok();
+    let second_return = macho_sweep_fixture("call-clobber/second_return.c");
+    let stack_probe = macho_sweep_fixture("call-clobber/stack_probe.c");
+    for (arch, reg) in [("arm64", "x1"), ("x86_64", "rdx")] {
+        let build = |out: &str, src: &std::path::Path| {
+            let bin = build_macho_fixture(
+                dir.path(),
+                &format!("{out}_{arch}"),
+                &[
+                    "-O2",
+                    "-arch",
+                    arch,
+                    "-Wl,-undefined,dynamic_lookup",
+                    src.to_str().unwrap(),
+                ],
+            );
+            BinaryIndex::open(&bin, &LoadOptions::default()).unwrap()
+        };
+
+        let idx = build("second_return", &second_return);
+        let dec = decompile_function(&idx, find_func(&idx, "get_or_trap")).unwrap();
+        if print_c {
+            eprintln!("=== get_or_trap {arch} ===\n{}\n", dec.c_code);
+        }
+        assert!(
+            dec.c_code.contains("lookup(arg0);")
+                && dec.c_code.contains(&format!("if ({reg}_after_"))
+                && dec.warnings.iter().any(|w| w.contains(&format!(
+                    "does not preserve {reg}, which can hold a second return value"
+                ))),
+            "{arch}: get_or_trap tests {reg} after the call to lookup:\n{}\n{:?}",
+            dec.c_code,
+            dec.warnings
+        );
+        let dec = decompile_function(&idx, find_func(&idx, "get_or_default")).unwrap();
+        if print_c {
+            eprintln!("=== get_or_default {arch} ===\n{}\n", dec.c_code);
+        }
+        assert!(
+            !dec.c_code.contains("return -1;") && !dec.warnings.is_empty(),
+            "{arch}: get_or_default does not always return -1:\n{}\n{:?}",
+            dec.c_code,
+            dec.warnings
+        );
+
+        let idx = build("stack_probe", &stack_probe);
+        let dec = decompile_function(&idx, find_func(&idx, "big_frame")).unwrap();
+        if print_c {
+            eprintln!("=== big_frame {arch} ===\n{}\n", dec.c_code);
+        }
+        assert!(
+            dec.c_code.contains(", arg0, arg1, arg2)") && dec.warnings.is_empty(),
+            "{arch}: big_frame passes its arguments on after the stack probe:\n{}\n{:?}",
+            dec.c_code,
+            dec.warnings
+        );
+    }
+
+    // Swift's error register: `mov x21, #0` before the call, `cmp x21, #0` after it. The x86_64
+    // build tests r12 with `neg` and `sbb`, which is not lifted, so only arm64 is checked.
+    let src = macho_sweep_fixture("call-clobber/swift_error.c");
+    let bin = build_macho_fixture(
+        dir.path(),
+        "swift_error_arm64",
+        &[
+            "-O2",
+            "-arch",
+            "arm64",
+            "-Wl,-undefined,dynamic_lookup",
+            src.to_str().unwrap(),
+        ],
+    );
+    let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+    let dec = decompile_function(&idx, find_func(&idx, "parse_or_minus_one")).unwrap();
+    if print_c {
+        eprintln!("=== parse_or_minus_one ===\n{}\n", dec.c_code);
+    }
+    assert!(
+        dec.c_code.contains("x21_after_")
+            && dec.c_code.contains("-1")
+            && dec
+                .warnings
+                .iter()
+                .any(|w| w.contains("can set x21, Swift's error register")),
+        "parse_or_minus_one keeps the error path:\n{}\n{:?}",
+        dec.c_code,
+        dec.warnings
+    );
+}
+
 /// arm64 Mach-O chained fixups are applied (#56). A load of a rebased pointer is the pointer's
 /// target, a load of a read-only slot bound to an import is the import (bound by chained fixups
 /// or by opcodes), an `__objc_stubs` entry calls `objc_msgSend` through its bound slot, and a

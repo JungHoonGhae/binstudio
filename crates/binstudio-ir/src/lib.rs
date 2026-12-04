@@ -20,7 +20,7 @@ pub use callgraph::{
 pub use lift_arm64::lift_arm64_function;
 pub use lift_x86_64::lift_x86_64_function;
 pub use low::{LowCond, LowExpr, LowFlagOp, LowFunc, LowInsn, LowInsnKind};
-pub use ssa::{BasicBlock, SsaFunc, SsaOp, Terminator, ValueDef, lower_to_ssa};
+pub use ssa::{BasicBlock, SsaFunc, SsaOp, Terminator, ValueDef, lower_to_ssa, swift_error_reg};
 pub use types::{
     ARM64_ARG_REGS, ARM64_CALLEE_SAVED, ARM64_CALLEE_SAVED_VEC, ARM64_FP, ARM64_FP_ARG_REGS,
     ARM64_LR, ARM64_RESERVED_DARWIN, ARM64_SP, AbiKind, AbiProfile, BinKind, BlockId, CallTarget,
