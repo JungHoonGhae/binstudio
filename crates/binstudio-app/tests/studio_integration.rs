@@ -129,10 +129,13 @@ fn post_mcp_http1(addr: SocketAddr, token: Option<&str>, payload: &Value) -> (u1
         let _ = write!(req, "Authorization: Bearer {tok}\r\n");
     }
     req.push_str("\r\n");
-    stream
-        .write_all(req.as_bytes())
-        .expect("write HTTP headers");
-    stream.write_all(&body).expect("write HTTP body");
+    // One write, so the body arrives with the headers. Sent separately, Nagle holds the body
+    // until the server's ACK, which can come with a 401 the server sends without reading the
+    // body; the server then closes, the late body draws a TCP reset, and `read_to_end` fails
+    // with ECONNRESET after the whole response has arrived.
+    let mut request = req.into_bytes();
+    request.extend_from_slice(&body);
+    stream.write_all(&request).expect("write HTTP request");
     stream.flush().expect("flush HTTP request");
 
     let mut raw = Vec::new();
