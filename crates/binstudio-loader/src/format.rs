@@ -159,6 +159,9 @@ pub(crate) struct ParsedBinary<'data> {
     pub seeds: Vec<FunctionSeed>,
     pub import_stubs: FxHashMap<u64, ImportStub>,
     pub imports_by_got_va: FxHashMap<u64, String>,
+    /// Mach-O chained rebases: the address of each pointer and the address dyld stores there
+    /// (before sliding). In the file, such a pointer holds a chain entry.
+    pub rebases_by_va: FxHashMap<u64, u64>,
     pub pdb_path: Option<String>,
     pub metrics: LoaderMetrics,
 }
@@ -512,6 +515,7 @@ fn parse_macho<'data>(
     }
 
     let mut imports_by_got_va = FxHashMap::default();
+    let mut rebases_by_va = FxHashMap::default();
     if let Some(cf_cmd) = chained_cmd
         && let Ok(fixups) = cf_cmd.chained_fixups(endian, slice_data)
     {
@@ -533,6 +537,10 @@ fn parse_macho<'data>(
                                 if r.auth.is_some() {
                                     metrics.chained_auth_rebase_count += 1;
                                 }
+                                // The target is an offset from `__TEXT`; the top byte is a tag.
+                                let target = text_vmaddr
+                                    .wrapping_add(r.target_offset & 0x00ff_ffff_ffff_ffff);
+                                rebases_by_va.insert(seg_vmaddr + off, target);
                             }
                             Fixup::Bind(b) => {
                                 metrics.chained_bind_count += 1;
@@ -671,6 +679,7 @@ fn parse_macho<'data>(
         seeds,
         import_stubs,
         imports_by_got_va,
+        rebases_by_va,
         pdb_path: None,
         metrics,
     })
@@ -990,6 +999,7 @@ fn parse_elf<'data>(raw: &'data [u8]) -> Result<ParsedBinary<'data>, LoaderError
         seeds,
         import_stubs,
         imports_by_got_va,
+        rebases_by_va: FxHashMap::default(),
         pdb_path: None,
         metrics,
     })
@@ -1295,6 +1305,7 @@ fn parse_pe<'data>(
         seeds,
         import_stubs,
         imports_by_got_va,
+        rebases_by_va: FxHashMap::default(),
         pdb_path,
         metrics,
     })

@@ -1,5 +1,5 @@
 /* Synthetic reproducer: loads of pointers that the dynamic loader fixes up (chained rebases).
- * Compiled apart from table.c so the loads stay in the code. */
+ * Compiled apart from rebase_table.c so the loads stay in the code. */
 extern const char *const greeting_ptr;
 extern int (*const answer_ptr)(void);
 
