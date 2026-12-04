@@ -2219,3 +2219,50 @@ fn test_decompile_arm64_preindexed_access_execute() {
         dec.c_code
     );
 }
+
+/// An x86_64 Mach-O linked for macOS 12 or earlier binds its GOT with `LC_DYLD_INFO_ONLY` opcodes,
+/// not chained fixups. A call and a tail call through the GOT call the import bound there (#62),
+/// whether the GOT is in `__DATA` (macOS 10.13) or in `__DATA_CONST` (macOS 12).
+#[test]
+fn test_decompile_x86_64_macho_got_calls_through_bind_opcodes() {
+    if !cfg!(target_os = "macos") {
+        eprintln!("skipping: the reproducer is linked against the macOS SDK");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let asm = macho_sweep_fixture("dyld-info/got_calls.s");
+    for min_os in ["10.13", "12.0"] {
+        let bin = build_macho_fixture(
+            dir.path(),
+            &format!("got_calls_{min_os}"),
+            &[
+                "-arch",
+                "x86_64",
+                &format!("-mmacosx-version-min={min_os}"),
+                asm.to_str().unwrap(),
+            ],
+        );
+        let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+        assert_eq!(
+            idx.metrics.chained_bind_count, 0,
+            "macOS {min_os}: the reproducer must be bound with opcodes, not chained fixups"
+        );
+        let mut got_names: Vec<&str> = idx.imports_by_got_va.values().map(String::as_str).collect();
+        got_names.sort_unstable();
+        assert_eq!(got_names, ["_free", "_strlen"], "macOS {min_os}");
+
+        let dec = decompile_function(&idx, find_func(&idx, "strlen_plus_one")).unwrap();
+        assert!(
+            dec.c_code.contains("strlen(arg0)") && !dec.c_code.contains("sub_"),
+            "macOS {min_os}: strlen_plus_one calls strlen through the GOT:\n{}",
+            dec.c_code
+        );
+        let dec = decompile_function(&idx, find_func(&idx, "tail_free")).unwrap();
+        assert!(
+            dec.c_code.contains("free(arg0)") && dec.warnings.is_empty(),
+            "macOS {min_os}: tail_free tail-calls free through the GOT:\n{}\n{:?}",
+            dec.c_code,
+            dec.warnings
+        );
+    }
+}
