@@ -1,0 +1,239 @@
+{
+  "schema": "binstudio-comparison-cases/v1",
+  "fixed_before_results": "This file was written and committed before BinStudio, Ghidra, or Kuna was run on any of these addresses. No function was added, dropped, or swapped after outputs were seen.",
+  "selection_rule": [
+    "Binaries: public, optimized, symbol-stripped release builds, one per container, compiler, and language combination that BinStudio v0.1 claims: Mach-O arm64e (Apple clang, C), ELF x86_64 (GCC, C, static), ELF x86_64 (GCC, C++), PE x86_64 (MSVC, C++), ELF x86_64 (rustc, Rust).",
+    "Functions: chosen from the public source by feature. L = loop, S = switch or multi-way branch, P = field access through a struct or class pointer, I = indirect call (function pointer, C++ virtual call, or arm64e authenticated call). Size bucket comes from the compiler-emitted unwind table (__unwind_info / LC_FUNCTION_STARTS, .eh_frame, .pdata), not from any compared tool: small < 256 B, medium 256 B to 2 KiB, large > 2 KiB.",
+    "Constraints: the function must exist out of line in the binary (its own unwind entry), and it must reference a string literal or assert message that lets a reader find it in the stripped binary without trusting any of the compared tools (see locate.py).",
+    "Coverage target: every feature at least 3 times, every size bucket at least 3 times, at least one function per binary.",
+    "Rejected during selection, before any decompiler ran: sqlite3LoadExtension (extension loading is compiled out of Apple's build), sqlite3ErrStr as its own function (inlined into 11 callers; its public wrapper sqlite3_errstr is used instead), ninja Lexer::TokenName (inlined, no out-of-line copy), sqlite3VdbeExec (34 KB, too large to show side by side)."
+  ],
+  "binaries": [
+    {
+      "id": "sqlite3-arm64e",
+      "label": "macOS /usr/bin/sqlite3, arm64e slice",
+      "format": "Mach-O",
+      "arch": "arm64e",
+      "language": "C",
+      "compiler": "Apple clang",
+      "fetch": {
+        "kind": "local",
+        "path": "/usr/bin/sqlite3",
+        "sha256": "96f2e9df7e30cd3ad344c9c1bd06c1e3e0878ac723a181c0b07b7a3941ab3c00",
+        "lipo_thin": "arm64e",
+        "note": "Universal binary shipped with macOS 26.5.2 (25F84). Other macOS builds ship a different file; the addresses below only hold for this hash."
+      },
+      "sha256": "efcf26c5df7676e876c508922623f5f129b1893ccc3a309d355593c4b769c80a",
+      "source": {
+        "project": "SQLite 3.51.0 (Apple build of check-in f0ca7bba1c, 2025-06-12)",
+        "license": "Public domain",
+        "url": "https://github.com/sqlite/sqlite/tree/792d1d1b6d61453c4c4af6813f5877818f51a13c",
+        "note": "Apple's check-in is not on the public trunk; the tree above is the public trunk commit from the same day. Apple patches its build, so small differences from this source are possible."
+      }
+    },
+    {
+      "id": "jq-linux-amd64",
+      "label": "jq 1.8.2 jq-linux-amd64",
+      "format": "ELF",
+      "arch": "x86_64",
+      "language": "C",
+      "compiler": "GCC (static, glibc)",
+      "fetch": {
+        "kind": "url",
+        "url": "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64",
+        "sha256": "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f"
+      },
+      "sha256": "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f",
+      "source": {
+        "project": "jq 1.8.2",
+        "license": "MIT",
+        "url": "https://github.com/jqlang/jq/tree/jq-1.8.2"
+      }
+    },
+    {
+      "id": "ninja-linux",
+      "label": "ninja 1.13.2 ninja-linux.zip",
+      "format": "ELF",
+      "arch": "x86_64",
+      "language": "C++",
+      "compiler": "GCC",
+      "fetch": {
+        "kind": "zip",
+        "url": "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-linux.zip",
+        "sha256": "5749cbc4e668273514150a80e387a957f933c6ed3f5f11e03fb30955e2bbead6",
+        "member": "ninja"
+      },
+      "sha256": "607e668f90dd6cd82e1a42ae572647ad1b1fd43063964295b9547836d8c15d99",
+      "source": {
+        "project": "ninja 1.13.2",
+        "license": "Apache-2.0",
+        "url": "https://github.com/ninja-build/ninja/tree/v1.13.2"
+      }
+    },
+    {
+      "id": "ninja-win",
+      "label": "ninja 1.13.2 ninja-win.zip",
+      "format": "PE",
+      "arch": "x86_64",
+      "language": "C++",
+      "compiler": "MSVC",
+      "fetch": {
+        "kind": "zip",
+        "url": "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip",
+        "sha256": "07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65",
+        "member": "ninja.exe"
+      },
+      "sha256": "e52a7ad9538d9618c67a0bd777964e2eec8a30f68b810a2f6adce1f2daf847b8",
+      "source": {
+        "project": "ninja 1.13.2",
+        "license": "Apache-2.0",
+        "url": "https://github.com/ninja-build/ninja/tree/v1.13.2"
+      }
+    },
+    {
+      "id": "rg-linux-musl",
+      "label": "ripgrep 16.0.0 x86_64-unknown-linux-musl",
+      "format": "ELF",
+      "arch": "x86_64",
+      "language": "Rust",
+      "compiler": "rustc (static-pie, musl)",
+      "fetch": {
+        "kind": "tar.gz",
+        "url": "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz",
+        "sha256": "54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0",
+        "member": "ripgrep-16.0.0-x86_64-unknown-linux-musl/rg"
+      },
+      "sha256": "a60f4ad2206cb0234c077d9789231fd8a0f9895ff2e2dbbb3d2c944dc14b2613",
+      "source": {
+        "project": "ripgrep 16.0.0",
+        "license": "MIT OR Unlicense",
+        "url": "https://github.com/BurntSushi/ripgrep/tree/16.0.0"
+      }
+    }
+  ],
+  "functions": [
+    {
+      "id": "sqlite3-errstr",
+      "binary": "sqlite3-arm64e",
+      "name": "sqlite3_errstr (sqlite3ErrStr inlined)",
+      "address": "0x10004cd58",
+      "unwind_size": 124,
+      "size_bucket": "small",
+      "features": ["S"],
+      "anchor": "another row available",
+      "source": "src/main.c:1639 (sqlite3ErrStr) and src/main.c:2803 (sqlite3_errstr)"
+    },
+    {
+      "id": "sqlite3-unixrandomness",
+      "binary": "sqlite3-arm64e",
+      "name": "unixRandomness",
+      "address": "0x10003bee8",
+      "unwind_size": 224,
+      "size_bucket": "small",
+      "features": ["L", "I"],
+      "anchor": "/dev/urandom",
+      "source": "src/os_unix.c:6801"
+    },
+    {
+      "id": "sqlite3-vappendf",
+      "binary": "sqlite3-arm64e",
+      "name": "sqlite3_str_vappendf",
+      "address": "0x100038588",
+      "unwind_size": 7524,
+      "size_bucket": "large",
+      "features": ["L", "S", "P"],
+      "anchor": "(NULL)",
+      "source": "src/printf.c:176"
+    },
+    {
+      "id": "jq-report-error",
+      "binary": "jq-linux-amd64",
+      "name": "jq_report_error",
+      "address": "0x4053c0",
+      "unwind_size": 93,
+      "size_bucket": "small",
+      "features": ["I", "P"],
+      "anchor": "jq_report_error",
+      "source": "src/execute.c:326"
+    },
+    {
+      "id": "jq-utf8-next",
+      "binary": "jq-linux-amd64",
+      "name": "jvp_utf8_next",
+      "address": "0x420590",
+      "unwind_size": 391,
+      "size_bucket": "medium",
+      "features": ["L"],
+      "anchor": "jvp_utf8_next",
+      "source": "src/jv_unicode.c:30"
+    },
+    {
+      "id": "jq-dump-term",
+      "binary": "jq-linux-amd64",
+      "name": "jv_dump_term",
+      "address": "0x41e690",
+      "unwind_size": 6107,
+      "size_bucket": "large",
+      "features": ["L", "S", "P"],
+      "anchor": "<skipped: too deep>",
+      "source": "src/jv_print.c:219"
+    },
+    {
+      "id": "ninja-fatal",
+      "binary": "ninja-linux",
+      "name": "Fatal(const char*, ...)",
+      "address": "0x417800",
+      "unwind_size": 205,
+      "size_bucket": "small",
+      "features": [],
+      "anchor": "ninja: fatal: ",
+      "source": "src/util.cc:67",
+      "note": "Variadic and does not return (exit)."
+    },
+    {
+      "id": "ninja-format-status",
+      "binary": "ninja-linux",
+      "name": "StatusPrinter::PrintStatus (StatusPrinter::FormatProgressStatus inlined)",
+      "address": "0x41b790",
+      "unwind_size": 3909,
+      "size_bucket": "large",
+      "features": ["L", "S", "P"],
+      "anchor": "unknown placeholder '%%%c' in $NINJA_STATUS",
+      "source": "src/status_printer.cc:408 and :264",
+      "note": "Committed with the label StatusPrinter::FormatProgressStatus. Reading the outputs showed that GCC inlined FormatProgressStatus into PrintStatus, which is the only out-of-line function that references the anchor. Only the label and source line changed; the address, size, bucket, and features are the ones committed before any decompiler ran."
+    },
+    {
+      "id": "ninja-build",
+      "binary": "ninja-linux",
+      "name": "Builder::Build",
+      "address": "0x434120",
+      "unwind_size": 6360,
+      "size_bucket": "large",
+      "features": ["L", "P", "I"],
+      "anchor": "cannot make progress due to previous errors",
+      "source": "src/build.cc:703"
+    },
+    {
+      "id": "ninja-win-build",
+      "binary": "ninja-win",
+      "name": "Builder::Build",
+      "address": "0x140012f80",
+      "unwind_size": 1272,
+      "size_bucket": "medium",
+      "features": ["L", "P", "I"],
+      "anchor": "cannot make progress due to previous errors",
+      "source": "src/build.cc:703"
+    },
+    {
+      "id": "rg-globset-errorkind-fmt",
+      "binary": "rg-linux-musl",
+      "name": "<globset::ErrorKind as core::fmt::Display>::fmt (ErrorKind::description inlined)",
+      "address": "0x1ac770",
+      "unwind_size": 303,
+      "size_bucket": "medium",
+      "features": ["S", "P"],
+      "anchor": "raw:invalid use of **; must be one path component",
+      "source": "crates/globset/src/lib.rs:224 (description) and :264 (fmt)"
+    }
+  ]
+}

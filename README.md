@@ -3,12 +3,14 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
-  <img alt="BinStudio: Understand any compiled binary in seconds" src="assets/banner-light.svg" width="100%" />
+  <img alt="BinStudio: Open large compiled binaries in milliseconds and read them with your AI agent" src="assets/banner-light.svg" width="100%" />
 </picture>
 
-# Understand compiled binaries in milliseconds
+# Open large compiled binaries in milliseconds and read them with your AI agent
 
 Turn compiled macOS, Linux, and Windows executables into readable C and visual control flow right on your desktop, and let Claude Code, Codex, or Cursor rename functions and explain code live on screen in 1 frame.
+
+v0.1 decompiles ARM64 and x86_64 executables in Mach-O, ELF, and PE format. On optimized, stripped C and C++ binaries its C is less accurate than Ghidra's and Kuna's, and types, call arguments, or control flow can be wrong without a warning; on the one Rust function tested it did better than both, and IDA has not been tested ([side-by-side comparison](docs/comparison.md)). It is built for a fast first look at large binaries with AI agents annotating live; check the functions that matter against the disassembly or another decompiler.
 
 > v0.1.0 (`rust-toolchain.toml` = `1.95.0`). Prebuilt binaries for macOS (Apple silicon), Linux (x86_64), and Windows (x86_64) are on the [Releases](https://github.com/JungHoonGhae/binstudio/releases) page.
 
@@ -26,7 +28,7 @@ Turn compiled macOS, Linux, and Windows executables into readable C and visual c
 
 - **"What is this downloaded binary or third-party SDK actually doing?"** Check whether an unfamiliar executable, closed-source CLI, or vendor library makes hidden network calls, reads local files, or touches credentials, while AI explains cryptic functions in plain English.
 - **"Understand or fix a legacy binary when the source code is gone."** Drop a compiled tool in, get readable C and a visual flow chart right away, and ask Claude or Codex where a hardcoded config path, port number, or failing CLI flag lives.
-- **"Inspect compiled libraries without installing Java or paying $2,000+."** No JVM setup friction, no heavy project database import, and no commercial license wall (`MIT OR Apache-2.0`). Opens 100 MB+ binaries in milliseconds.
+- **"Inspect compiled libraries without installing Java or paying $2,000+."** No JVM setup friction, no heavy project database import, and no commercial license wall (`MIT OR Apache-2.0`). Parses and indexes a 135 MiB executable in 0.22 s; each function is decompiled when you open it.
 - **"See what your AI agent is doing instead of trusting a wall of terminal text."** Watch your agent rename functions, infer argument types, and leave concise notes live inside a 60fps desktop app in 1 frame. Your original executable opens read-only and never changes on disk.
 
 ## Try it in 30 seconds
@@ -158,7 +160,7 @@ BinStudio focuses on doing one job fast and cleanly, complementing other tools r
 
 - **Scope in v0.1**: Targets compiled `ARM64` and `x86_64` binaries in Mach-O (macOS), ELF (Linux), and PE (Windows) formats. Heavy obfuscation, packing, and complex C++ virtual class recovery are intentionally outside v0.1 parity goals.
 - **With REA**: REA excels at headless, cross-ecosystem agent workflows spanning JavaScript bundles, Android APKs, web apps, and broad firmware targets. **BinStudio** is the zero-Java, 60fps native desktop workbench for compiled executables where humans and AI agents share the exact same live view and see every rename or note appear in 1 frame.
-- **With Ghidra**: Ghidra brings decades of processor modules, deep C++ class tooling, and mature community plugins. **BinStudio** complements it when you want instant cold startup without a JVM, tiny RAM usage, and live side-by-side collaboration with AI coding agents.
+- **With Ghidra**: Ghidra brings decades of processor modules, deep C++ class tooling, and mature community plugins, and its decompiler output is more accurate than BinStudio's on optimized code ([comparison](docs/comparison.md)). **BinStudio** complements it when you want cold startup in milliseconds without a JVM, less memory than Ghidra for loading and indexing (decompiling the 50 largest functions of a 135 MiB binary still peaks at 1,982 MiB), and live side-by-side collaboration with AI coding agents.
 
 ## Speed and memory
 
@@ -168,23 +170,23 @@ BinStudio focuses on doing one job fast and cleanly, complementing other tools r
   <img alt="BinStudio vs Ghidra 12.2 and radare2 6.1.6 benchmark multipliers on Apple M4 Max" src="assets/benchmarks-light.svg" width="100%" />
 </picture>
 
-Measured on an Apple M4 Max (`16` logical CPUs, `64.0 GiB` RAM, ARM64 Mach-O binaries) across `1` warmup + `5` timed trials with 20 ms process-group RSS sampling including child processes:
+Measured on an Apple M4 Max (`16` logical CPUs, `64.0 GiB` RAM, ARM64 Mach-O binaries) across `1` warmup + `5` timed trials with 20 ms process-group RSS sampling including child processes. The tools do not do the same work in these rows: the "What is timed" column says what each side does, and the ratio is plain wall time and memory, not a speedup on equal work. For the same functions decompiled by BinStudio, Ghidra, and Kuna, with the output side by side, see [docs/comparison.md](docs/comparison.md).
 
-| Workload | `BinStudio` (`binstudio`) | Baseline | Measured gain |
-| :--- | :--- | :--- | :--- |
-| Cold parse (`clang-arm64`, `134.8 MiB`) | `66.1 ms` (`221 MiB`) | `Ghidra 12.2`: `18.85 s` (`r2`: `9.27 s`) | **`285.3x` faster** (`140.2x` vs `r2`) |
-| Full index (`cargo-clippy`, `1.08 MiB`) | `32.2 ms · 6.8 MiB` (`16T`) | `Ghidra 12.2 (2G)`: `6.31 s · 874 MiB` | **`196.1x` faster · `128.9x` less RAM** |
-| Full index (`cargo`, `29.8 MiB`) | `67.0 ms · 125 MiB` (`16T`) | `r2 aaa`: `114.85 s · 1.48 GiB` (`Ghidra`: `>180s` timeout, `16.8 GiB`) | **`1,713.6x` faster · `12.1x` less RAM** (`137.5x` vs `Ghidra`) |
-| Full index (`mise`, `81.0 MiB`) | `172.8 ms · 325 MiB` (`16T`) | `r2 aaa`: `296.35 s · 3.81 GiB` (`Ghidra`: `>300s` timeout, `19.9 GiB`) | **`1,714.7x` faster · `12.0x` less RAM** (`62.7x` vs `Ghidra`) |
-| Full index (`clang-arm64`, `134.8 MiB`) | `220.2 ms · 436 MiB` (`16T`) | `Ghidra 12.2` / `r2`: `>300s` timeout (`16.6` / `4.6 GiB`) | **`>1,362.4x` faster · `39.1x` less RAM** (vs `Ghidra 2G`) |
-| Top-50 decompile (`cargo-clippy`, `1.08 MiB`) | `416.5 ms · 90.4 MiB` (`16T`) | `Ghidra 12.2 (2G)`: `7.69 s · 1,113 MiB` | **`18.5x` faster · `12.3x` less RAM** |
+| Workload | What is timed | `BinStudio` (`binstudio`) | Baseline | Ratio (baseline / BinStudio) |
+| :--- | :--- | :--- | :--- | :--- |
+| Cold parse (`clang-arm64`, `134.8 MiB`) | BinStudio reads the container headers (`bench-load --parse-only`). Ghidra starts the JVM and imports the file into a project without analysis (`-import -noanalysis`). r2 loads the file and lists sections and symbols. | `66.1 ms` (`221 MiB`) | `Ghidra 12.2`: `18.85 s` (`r2`: `9.27 s`) | `285.3x` time (`140.2x` vs `r2`) |
+| Index vs. analysis (`cargo-clippy`, `1.08 MiB`) | BinStudio builds its index: function table, strings, cross-references, and call targets (`index`), with no type or data-flow analysis and no decompiling. Ghidra runs its full default auto-analysis, which does much more. | `32.2 ms · 6.8 MiB` (`16T`) | `Ghidra 12.2 (2G)`: `6.31 s · 874 MiB` | `196.1x` time · `128.9x` RAM |
+| Index vs. analysis (`cargo`, `29.8 MiB`) | As above; r2 runs `aaa`, its full analysis. | `67.0 ms · 125 MiB` (`16T`) | `r2 aaa`: `114.85 s · 1.48 GiB` (`Ghidra`: `>180s` timeout, `16.8 GiB`) | `1,713.6x` time · `12.1x` RAM (`137.5x` RAM vs `Ghidra`) |
+| Index vs. analysis (`mise`, `81.0 MiB`) | As above. | `172.8 ms · 325 MiB` (`16T`) | `r2 aaa`: `296.35 s · 3.81 GiB` (`Ghidra`: `>300s` timeout, `19.9 GiB`) | `1,714.7x` time · `12.0x` RAM (`62.7x` RAM vs `Ghidra`) |
+| Index vs. analysis (`clang-arm64`, `134.8 MiB`) | As above. | `220.2 ms · 436 MiB` (`16T`) | `Ghidra 12.2` / `r2`: `>300s` timeout (`16.6` / `4.6 GiB`) | `>1,362.4x` time · `39.1x` RAM (vs `Ghidra 2G`) |
+| Top-50 decompile (`cargo-clippy`, `1.08 MiB`) | BinStudio starts cold, parses and indexes the file, and decompiles its 50 largest functions. Ghidra starts the JVM, opens a project that was analyzed beforehand (the analysis is not counted), and decompiles the same 50. | `416.5 ms · 90.4 MiB` (`16T`) | `Ghidra 12.2 (2G)`: `7.69 s · 1,113 MiB` | `18.5x` time · `12.3x` RAM |
 
 <details>
 <summary><b>Full macOS, Linux cgroup v2, and automated C quality tables</b></summary>
 
 ### Host macOS raw medians ([benchmarks/bench-manifest.json](benchmarks/bench-manifest.json))
 
-| Target (ARM64 Mach-O) | Tool / Config | B1: Parse Only | B2: Full Analysis | B3: Top-50 Decompile | Peak PGID RSS (Max) |
+| Target (ARM64 Mach-O) | Tool / Config | B1: Parse Only | B2: Index (BinStudio) / Full Analysis (Ghidra, r2) | B3: Top-50 Decompile | Peak PGID RSS (Max) |
 | :--- | :--- | ---: | ---: | ---: | ---: |
 | **`cargo-clippy`** (`1.08 MiB`, 163 fns) | `binstudio` (16T) | 33.45 ms | 32.19 ms | 416.46 ms | 90.39 MiB (B2: 6.78 MiB) |
 | | `binstudio` (1T) | 33.45 ms | 37.13 ms | 1,570.30 ms | 51.38 MiB (B2: 6.30 MiB) |
@@ -204,6 +206,7 @@ Measured on an Apple M4 Max (`16` logical CPUs, `64.0 GiB` RAM, ARM64 Mach-O bin
 | | `radare2 6.1.6` | 9,265.57 ms | `aa`/`aaa` timeout (>300s) | `pdc` timeout (>300s) | 4,727.69 MiB |
 
 Methodology notes:
+- The columns do not time the same work for every tool. B1 is header parsing for `binstudio` (`bench-load --parse-only`), JVM start plus `-import -noanalysis` for Ghidra, and loading plus section and symbol listing for `r2`. B2 is the `binstudio` index (function table, strings, cross-references, call targets; no types, data flow, or decompiling), Ghidra's full default auto-analysis, and `r2` `aa` or `aaa`. B3 includes process start, parsing, and indexing for `binstudio`, and JVM start plus opening a project analyzed beforehand, without the analysis, for Ghidra.
 - `Ghidra 12.2` ran via `analyzeHeadless` with OpenJDK `25.0.5.0.3` and stock default analyzers (no selective analyzer pruning). Universal `clang` was thin-sliced with `lipo -thin arm64`.
 - `radare2 6.1.6` `B3` runs `aa` plus `af; pdc`; `pdc` produces non-SSA pseudo-disassembly rather than SSA C pseudocode.
 - `binstudio` B3 peak RSS on `clang-arm64` reflects materializing `176.67 MiB` (`185,256,846 B`) of C output across its 50 largest functions. See [benchmarks/README.md](benchmarks/README.md) to reproduce locally.
@@ -234,6 +237,8 @@ Scored by `binstudio-oracle` against `42` stripped binaries (`366` functions acr
 | `cyclomatic_ratio_median` | 0.95..1.15 | **1.0000** | <= 1.35 | **1.0000** |
 | `c_syntax_validity_rate` | 1.00 | **1.0000** | 1.00 | **1.0000** |
 | `placeholder_failures` | 0 | **0** | 0 | **0** |
+
+These scores are measured on the project's own corpus of seven small C programs, and third-party optimized binaries show lower accuracy, including output that is wrong without a warning ([docs/comparison.md](docs/comparison.md)).
 
 ```sh
 cargo build --release -p binstudio-oracle -p binstudio-cli --locked

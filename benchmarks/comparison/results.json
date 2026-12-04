@@ -1,0 +1,1531 @@
+{
+  "generated_at": "2026-12-04T07:10:41+00:00",
+  "machine": {
+    "os": "macOS-26.5.2-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpus": 16,
+    "cpu": "Apple M4 Max",
+    "mem_gib": 64.0,
+    "macos": "26.5.2"
+  },
+  "decompile": {
+    "versions": {
+      "binstudio": "binstudio 0.1.0",
+      "kuna": "kuna 1.1014",
+      "ghidra": "Ghidra 12.2",
+      "java": "openjdk version \"25.0.5.0.3\" 2026-10-24"
+    },
+    "functions": {
+      "sqlite3-errstr": {
+        "binstudio": {
+          "status": "ok",
+          "rva": "0x10004cd58",
+          "name": "sub_10004cd58",
+          "warnings": [],
+          "lines": 21
+        },
+        "ghidra": {
+          "status": "function_at_address",
+          "lines": 18
+        },
+        "kuna": {
+          "status": "ok",
+          "name": "sub_10004cd58",
+          "warnings": {},
+          "interior_to": null,
+          "lines": 16
+        }
+      },
+      "sqlite3-unixrandomness": {
+        "binstudio": {
+          "status": "ok",
+          "rva": "0x10003bee8",
+          "name": "sub_10003bee8",
+          "warnings": [],
+          "lines": 41
+        },
+        "ghidra": {
+          "status": "function_at_address",
+          "lines": 28
+        },
+        "kuna": {
+          "status": "ok",
+          "name": "sub_10003bee8",
+          "warnings": {
+            "branchflip: flipped negated guard for linearity (positive condition, if/else arms swapped)": 1
+          },
+          "interior_to": null,
+          "lines": 25
+        }
+      },
+      "sqlite3-vappendf": {
+        "binstudio": {
+          "status": "ok",
+          "rva": "0x100038588",
+          "name": "sub_100038588",
+          "warnings": [],
+          "lines": 3647
+        },
+        "ghidra": {
+          "status": "function_at_address",
+          "lines": 977
+        },
+        "kuna": {
+          "status": "ok",
+          "name": "sub_100038588",
+          "warnings": {
+            "iteregion: rewrote 9 if/else assignment diamond(s) to ?: ternary in sub_100038588": 1,
+            "tailcalljump: recovered tail call -> introduced call to 0x00010003680c": 1,
+            "Subroutine does not return": 1,
+            "taildup: duplicated return-call tail to remove goto": 1,
+            "branchflip: flipped negated guard for linearity (positive condition, if/else arms swapped)": 46,
+            "crossjumprevert: duplicated cross-jump tail to remove goto": 1
+          },
+          "interior_to": null,
+          "lines": 1334
+        }
+      },
+      "jq-report-error": {
+        "binstudio": {
+          "status": "ok",
+          "rva": "0x4053c0",
+          "name": "sub_4053c0",
+          "warnings": [],
+          "lines": 18
+        },
+        "ghidra": {
+          "status": "function_at_address",
+          "lines": 18
+        },
+        "kuna": {
+          "status": "ok",
+          "name": "sub_4053c0",
+          "warnings": {
+            "Treating indirect jump as call": 1,
+            "funcboundflow: fall-through reached the next function entry; truncating flow here": 1
+          },
+          "interior_to": null,
+          "lines": 9
+        }
+      },
+      "jq-utf8-next": {
+        "binstudio": {
+          "status": "ok",
+          "rva": "0x420590",
+          "name": "sub_420590",
+          "warnings": [],
+          "lines": 101
+        },
+        "ghidra": {
+          "status": "function_at_address",
+          "lines": 70
+        },
+        "kuna": {
+          "status": "ok",
+          "name": "sub_420590",
+          "warnings": {
+            "funcboundflow: fall-through reached the next function entry; truncating flow here": 1
+          },
+          "interior_to": null,
+          "lines": 50
+        }
+      },
+      "jq-dump-term": {
+        "binstudio": {
+          "status": "ok",
+          "rva": "0x41e690",
+          "name": "sub_41e690",
+          "warnings": [],
+          "lines": 2174
+        },
+        "ghidra": {
+          "status": "function_at_address",
+          "lines": 709
+        },
+        "kuna": {
+          "status": "ok",
+          "name": "sub_41e690",
+          "warnings": {
+            "returndup: duplicated 4 shared bare-epilogue return(s) for early-return recovery in sub_41e690": 1,
+            "branchflip: flipped negated guard for linearity (positive condition, if/else arms swapped)": 15,
+            "taildup: duplicated return-call tail to remove goto": 3,
+            "tailcalljump: recovered tail call -> introduced call to 0x0040daa0": 1
+          },
+          "interior_to": null,
+          "lines": 723
+        }
+      },
+      "ninja-fatal": {
+        "binstudio": {
+          "status": "ok",
+          "rva": "0x417800",
+          "name": "sub_417800",
+          "warnings": [],
+          "lines": 39
+        },
+        "ghidra": {
+          "status": "function_at_address",
+          "lines": 51
+        },
+        "kuna": {
+          "status": "ok",
+          "name": "sub_417800",
+          "warnings": {
+            "Subroutine does not return": 1
+          },
+          "interior_to": null,
+          "lines": 17
+        }
+      },
+      "ninja-format-status": {
+        "binstudio": {
+          "status": "ok",
+          "rva": "0x41b790",
+          "name": "sub_41b790",
+          "warnings": [],
+          "lines": 1816
+        },
+        "ghidra": {
+          "status": "function_at_address",
+          "lines": 514
+        },
+        "kuna": {
+          "status": "ok",
+          "name": "sub_41b790",
+          "warnings": {
+            "returndup: duplicated 2 shared bare-epilogue return(s) for early-return recovery in sub_41b790": 1,
+            "iteregion: rewrote 1 if/else assignment diamond(s) to ?: ternary in sub_41b790": 1,
+            "crossjumprevert: duplicated cross-jump tail to remove goto": 1,
+            "branchflip: flipped negated guard for linearity (positive condition, if/else arms swapped)": 20,
+            "Subroutine does not return": 3
+          },
+          "interior_to": null,
+          "lines": 481
+        }
+      },
+      "ninja-build": {
+        "binstudio": {
+          "status": "ok",
+          "rva": "0x434120",
+          "name": "sub_434120",
+          "warnings": [],
+          "lines": 2328
+        },
+        "ghidra": {
+          "status": "function_at_address",
+          "lines": 897
+        },
+        "kuna": {
+          "status": "ok",
+          "name": "sub_434120",
+          "warnings": {
+            "earlyreturn: hoisted 2 const-guard early-return(s) in sub_434120": 1,
+            "branchflip: flipped negated guard for linearity (positive condition, if/else arms swapped)": 27,
+            "Subroutine does not return": 5,
+            "taildup: duplicated return-call tail to remove goto": 3
+          },
+          "interior_to": null,
+          "lines": 794
+        }
+      },
+      "ninja-win-build": {
+        "binstudio": {
+          "status": "ok",
+          "rva": "0x140012f80",
+          "name": "sub_140012f80",
+          "warnings": [],
+          "lines": 218
+        },
+        "ghidra": {
+          "status": "function_at_address",
+          "lines": 247
+        },
+        "kuna": {
+          "status": "ok",
+          "name": "sub_140012f80",
+          "warnings": {
+            "iteregion: rewrote 1 if/else assignment diamond(s) to ?: ternary in sub_140012f80": 1,
+            "branchflip: flipped negated guard for linearity (positive condition, if/else arms swapped)": 5,
+            "int3pad: flow enters a debug-trap pad of 9 bytes": 1,
+            "int3pad: flow enters a debug trap": 1,
+            "taildup: duplicated return-call tail to remove goto": 2
+          },
+          "interior_to": null,
+          "lines": 238
+        }
+      },
+      "rg-globset-errorkind-fmt": {
+        "binstudio": {
+          "status": "ok",
+          "rva": "0x1ac770",
+          "name": "sub_1ac770",
+          "warnings": [],
+          "lines": 99
+        },
+        "ghidra": {
+          "status": "created_by_script",
+          "lines": 30
+        },
+        "kuna": {
+          "status": "ok",
+          "name": "sub_1ac770",
+          "warnings": {
+            "Treating indirect jump as call": 1
+          },
+          "interior_to": null,
+          "lines": 27
+        }
+      }
+    },
+    "commands": {
+      "sqlite3-arm64e": {
+        "binstudio": "target/release/binstudio --json decompile target/comparison/bins/sqlite3-arm64e <address> --max-lines 1000000 --no-line-map",
+        "ghidra": "/opt/homebrew/opt/ghidra/libexec/support/analyzeHeadless <tmpdir> Compare -import target/comparison/bins/sqlite3-arm64e -readOnly -deleteProject -scriptPath benchmarks/ghidra_scripts -postScript DecompileAddrs.java target/comparison/addrs/sqlite3-arm64e.txt target/comparison/out/_ghidra/sqlite3-arm64e with-containing",
+        "kuna": "target/comparison/tools/kuna-1.1014/kuna decompile-all target/comparison/bins/sqlite3-arm64e --addr @target/comparison/addrs/sqlite3-arm64e.txt --json"
+      },
+      "jq-linux-amd64": {
+        "binstudio": "target/release/binstudio --json decompile target/comparison/bins/jq-linux-amd64 <address> --max-lines 1000000 --no-line-map",
+        "ghidra": "/opt/homebrew/opt/ghidra/libexec/support/analyzeHeadless <tmpdir> Compare -import target/comparison/bins/jq-linux-amd64 -readOnly -deleteProject -scriptPath benchmarks/ghidra_scripts -postScript DecompileAddrs.java target/comparison/addrs/jq-linux-amd64.txt target/comparison/out/_ghidra/jq-linux-amd64 with-containing",
+        "kuna": "target/comparison/tools/kuna-1.1014/kuna decompile-all target/comparison/bins/jq-linux-amd64 --addr @target/comparison/addrs/jq-linux-amd64.txt --json"
+      },
+      "ninja-linux": {
+        "binstudio": "target/release/binstudio --json decompile target/comparison/bins/ninja-linux <address> --max-lines 1000000 --no-line-map",
+        "ghidra": "/opt/homebrew/opt/ghidra/libexec/support/analyzeHeadless <tmpdir> Compare -import target/comparison/bins/ninja-linux -readOnly -deleteProject -scriptPath benchmarks/ghidra_scripts -postScript DecompileAddrs.java target/comparison/addrs/ninja-linux.txt target/comparison/out/_ghidra/ninja-linux with-containing",
+        "kuna": "target/comparison/tools/kuna-1.1014/kuna decompile-all target/comparison/bins/ninja-linux --addr @target/comparison/addrs/ninja-linux.txt --json"
+      },
+      "ninja-win": {
+        "binstudio": "target/release/binstudio --json decompile target/comparison/bins/ninja-win <address> --max-lines 1000000 --no-line-map",
+        "ghidra": "/opt/homebrew/opt/ghidra/libexec/support/analyzeHeadless <tmpdir> Compare -import target/comparison/bins/ninja-win -readOnly -deleteProject -scriptPath benchmarks/ghidra_scripts -postScript DecompileAddrs.java target/comparison/addrs/ninja-win.txt target/comparison/out/_ghidra/ninja-win with-containing",
+        "kuna": "target/comparison/tools/kuna-1.1014/kuna decompile-all target/comparison/bins/ninja-win --addr @target/comparison/addrs/ninja-win.txt --json"
+      },
+      "rg-linux-musl": {
+        "binstudio": "target/release/binstudio --json decompile target/comparison/bins/rg-linux-musl <address> --max-lines 1000000 --no-line-map",
+        "ghidra": "/opt/homebrew/opt/ghidra/libexec/support/analyzeHeadless <tmpdir> Compare -import target/comparison/bins/rg-linux-musl -loader ElfLoader -loader-imagebase 0 -readOnly -deleteProject -scriptPath benchmarks/ghidra_scripts -postScript DecompileAddrs.java target/comparison/addrs/rg-linux-musl.txt target/comparison/out/_ghidra/rg-linux-musl with-containing",
+        "kuna": "target/comparison/tools/kuna-1.1014/kuna decompile-all target/comparison/bins/rg-linux-musl --addr @target/comparison/addrs/rg-linux-musl.txt --json"
+      }
+    }
+  },
+  "timing": {
+    "generated_at": "2026-12-04T07:53:40+00:00",
+    "machine": {
+      "os": "macOS-26.5.2-arm64-arm-64bit-Mach-O",
+      "machine": "arm64",
+      "cpus": 16,
+      "cpu": "Apple M4 Max",
+      "mem_gib": 64.0,
+      "macos": "26.5.2"
+    },
+    "workload": "cold start, then decompile the listed functions of one binary (whatever analysis each tool runs by default to get there)",
+    "warmup": 1,
+    "runs": 3,
+    "commands": {
+      "binstudio": "binstudio --json decompile <binary> --addrs @<list>",
+      "ghidra": "analyzeHeadless <tmp> Compare -import <binary> -readOnly -deleteProject -postScript DecompileAddrs.java <list> <out>",
+      "ghidra-noanalysis": "the ghidra command plus -noanalysis: JVM start, import, and decompile only (not a normal way to use Ghidra; it shows the floor under the ghidra row)",
+      "kuna": "kuna decompile-all <binary> --addr @<list> --json"
+    },
+    "notes": "PIE ELF files also get -loader ElfLoader -loader-imagebase <lowest PT_LOAD address> so Ghidra uses the same addresses as the other tools.",
+    "rows": [
+      {
+        "binary": "sqlite3-arm64e",
+        "tool": "binstudio",
+        "functions": 3,
+        "median_wall_ms": 83.6,
+        "max_peak_rss_mib": 18.7,
+        "trials": [
+          {
+            "status": "ok",
+            "wall_ms": 83.6,
+            "peak_rss_mib": 18.5,
+            "load_before": [
+              7.51,
+              6.23,
+              6.04
+            ],
+            "load_after": [
+              7.51,
+              6.23,
+              6.04
+            ],
+            "decompiled": "3/3",
+            "load_ms": 4.1,
+            "decompile_only_ms": 52.8
+          },
+          {
+            "status": "ok",
+            "wall_ms": 89.2,
+            "peak_rss_mib": 18.7,
+            "load_before": [
+              7.51,
+              6.23,
+              6.04
+            ],
+            "load_after": [
+              7.51,
+              6.23,
+              6.04
+            ],
+            "decompiled": "3/3",
+            "load_ms": 4.2,
+            "decompile_only_ms": 52.5
+          },
+          {
+            "status": "ok",
+            "wall_ms": 76.6,
+            "peak_rss_mib": 17.8,
+            "load_before": [
+              7.51,
+              6.23,
+              6.04
+            ],
+            "load_after": [
+              7.51,
+              6.23,
+              6.04
+            ],
+            "decompiled": "3/3",
+            "load_ms": 3.8,
+            "decompile_only_ms": 51.8
+          }
+        ]
+      },
+      {
+        "binary": "sqlite3-arm64e",
+        "tool": "ghidra",
+        "functions": 3,
+        "median_wall_ms": 40775.6,
+        "max_peak_rss_mib": 1782.8,
+        "trials": [
+          {
+            "status": "ok",
+            "wall_ms": 40775.6,
+            "peak_rss_mib": 1719.0,
+            "load_before": [
+              6.0,
+              5.98,
+              5.95
+            ],
+            "load_after": [
+              5.92,
+              6.03,
+              5.97
+            ],
+            "decompiled": "3/3",
+            "decompile_only_ms": 185.941
+          },
+          {
+            "status": "ok",
+            "wall_ms": 41462.6,
+            "peak_rss_mib": 1782.8,
+            "load_before": [
+              5.92,
+              6.03,
+              5.97
+            ],
+            "load_after": [
+              6.32,
+              6.08,
+              5.99
+            ],
+            "decompiled": "3/3",
+            "decompile_only_ms": 189.645
+          },
+          {
+            "status": "ok",
+            "wall_ms": 40069.5,
+            "peak_rss_mib": 1695.9,
+            "load_before": [
+              6.32,
+              6.08,
+              5.99
+            ],
+            "load_after": [
+              5.36,
+              5.85,
+              5.91
+            ],
+            "decompiled": "3/3",
+            "decompile_only_ms": 198.478
+          }
+        ]
+      },
+      {
+        "binary": "sqlite3-arm64e",
+        "tool": "ghidra-noanalysis",
+        "functions": 3,
+        "median_wall_ms": 3367.5,
+        "max_peak_rss_mib": 610.9,
+        "trials": [
+          {
+            "status": "ok",
+            "wall_ms": 3318.1,
+            "peak_rss_mib": 608.6,
+            "load_before": [
+              5.09,
+              5.79,
+              5.89
+            ],
+            "load_after": [
+              5.08,
+              5.77,
+              5.88
+            ],
+            "decompiled": "3/3",
+            "decompile_only_ms": 277.712
+          },
+          {
+            "status": "ok",
+            "wall_ms": 3367.5,
+            "peak_rss_mib": 608.2,
+            "load_before": [
+              5.08,
+              5.77,
+              5.88
+            ],
+            "load_after": [
+              5.08,
+              5.77,
+              5.88
+            ],
+            "decompiled": "3/3",
+            "decompile_only_ms": 296.593
+          },
+          {
+            "status": "ok",
+            "wall_ms": 3523.1,
+            "peak_rss_mib": 610.9,
+            "load_before": [
+              5.08,
+              5.77,
+              5.88
+            ],
+            "load_after": [
+              5.0,
+              5.74,
+              5.87
+            ],
+            "decompiled": "3/3",
+            "decompile_only_ms": 271.399
+          }
+        ]
+      },
+      {
+        "binary": "sqlite3-arm64e",
+        "tool": "kuna",
+        "functions": 3,
+        "median_wall_ms": 1131.8,
+        "max_peak_rss_mib": 202.8,
+        "trials": [
+          {
+            "status": "ok",
+            "wall_ms": 1131.8,
+            "peak_rss_mib": 202.8,
+            "load_before": [
+              5.0,
+              5.74,
+              5.87
+            ],
+            "load_after": [
+              4.84,
+              5.7,
+              5.85
+            ],
+            "decompiled": "3/3"
+          },
+          {
+            "status": "ok",
+            "wall_ms": 1099.6,
+            "peak_rss_mib": 202.8,
+            "load_before": [
+              4.84,
+              5.7,
+              5.85
+            ],
+            "load_after": [
+              4.84,
+              5.7,
+              5.85
+            ],
+            "decompiled": "3/3"
+          },
+          {
+            "status": "ok",
+            "wall_ms": 1135.7,
+            "peak_rss_mib": 202.8,
+            "load_before": [
+              4.84,
+              5.7,
+              5.85
+            ],
+            "load_after": [
+              4.84,
+              5.7,
+              5.85
+            ],
+            "decompiled": "3/3"
+          }
+        ]
+      },
+      {
+        "binary": "jq-linux-amd64",
+        "tool": "binstudio",
+        "functions": 3,
+        "median_wall_ms": 67.0,
+        "max_peak_rss_mib": 20.2,
+        "trials": [
+          {
+            "status": "ok",
+            "wall_ms": 67.0,
+            "peak_rss_mib": 19.2,
+            "load_before": [
+              4.84,
+              5.7,
+              5.85
+            ],
+            "load_after": [
+              4.84,
+              5.7,
+              5.85
+            ],
+            "decompiled": "3/3",
+            "load_ms": 6.8,
+            "decompile_only_ms": 44.2
+          },
+          {
+            "status": "ok",
+            "wall_ms": 85.1,
+            "peak_rss_mib": 18.7,
+            "load_before": [
+              4.84,
+              5.7,
+              5.85
+            ],
+            "load_after": [
+              4.84,
+              5.7,
+              5.85
+            ],
+            "decompiled": "3/3",
+            "load_ms": 7.1,
+            "decompile_only_ms": 45.1
+          },
+          {
+            "status": "ok",
+            "wall_ms": 67.0,
+            "peak_rss_mib": 20.2,
+            "load_before": [
+              4.84,
+              5.7,
+              5.85
+            ],
+            "load_after": [
+              4.84,
+              5.7,
+              5.85
+            ],
+            "decompiled": "3/3",
+            "load_ms": 7.1,
+            "decompile_only_ms": 43.3
+          }
+        ]
+      },
+      {
+        "binary": "jq-linux-amd64",
+        "tool": "ghidra",
+        "functions": 3,
+        "median_wall_ms": 47449.0,
+        "max_peak_rss_mib": 2072.3,
+        "trials": [
+          {
+            "status": "ok",
+            "wall_ms": 47449.0,
+            "peak_rss_mib": 2027.0,
+            "load_before": [
+              4.81,
+              5.5,
+              5.77
+            ],
+            "load_after": [
+              5.54,
+              5.56,
+              5.77
+            ],
+            "decompiled": "3/3",
+            "decompile_only_ms": 141.439
+          },
+          {
+            "status": "ok",
+            "wall_ms": 46127.1,
+            "peak_rss_mib": 2072.3,
+            "load_before": [
+              5.54,
+              5.56,
+              5.77
+            ],
+            "load_after": [
+              5.51,
+              5.53,
+              5.75
+            ],
+            "decompiled": "3/3",
+            "decompile_only_ms": 128.246
+          },
+          {
+            "status": "ok",
+            "wall_ms": 47464.3,
+            "peak_rss_mib": 2050.2,
+            "load_before": [
+              5.51,
+              5.53,
+              5.75
+            ],
+            "load_after": [
+              4.52,
+              5.26,
+              5.63
+            ],
+            "decompiled": "3/3",
+            "decompile_only_ms": 139.113
+          }
+        ]
+      },
+      {
+        "binary": "jq-linux-amd64",
+        "tool": "ghidra-noanalysis",
+        "functions": 3,
+        "median_wall_ms": 10732.2,
+        "max_peak_rss_mib": 1968.8,
+        "trials": [
+          {
+            "status": "ok",
+            "wall_ms": 10655.3,
+            "peak_rss_mib": 1924.1,
+            "load_before": [
+              4.27,
+              5.18,
+              5.6
+            ],
+            "load_after": [
+              4.33,
+              5.16,
+              5.59
+            ],
+            "decompiled": "3/3",
+            "decompile_only_ms": 6590.684
+          },
+          {
+            "status": "ok",
+            "wall_ms": 11205.3,
+            "peak_rss_mib": 1968.8,
+            "load_before": [
+              4.33,
+              5.16,
+              5.59
+            ],
+            "load_after": [
+              4.62,
+              5.19,
+              5.59
+            ],
+            "decompiled": "3/3",
+            "decompile_only_ms": 7211.279
+          },
+          {
+            "status": "ok",
+            "wall_ms": 10732.2,
+            "peak_rss_mib": 1907.0,
+            "load_before": [
+              4.62,
+              5.19,
+              5.59
+            ],
+            "load_after": [
+              4.83,
+              5.22,
+              5.6
+            ],
+            "decompiled": "3/3",
+            "decompile_only_ms": 6773.561
+          }
+        ]
+      },
+      {
+        "binary": "jq-linux-amd64",
+        "tool": "kuna",
+        "functions": 3,
+        "median_wall_ms": 227.0,
+        "max_peak_rss_mib": 103.4,
+        "trials": [
+          {
+            "status": "ok",
+            "wall_ms": 223.0,
+            "peak_rss_mib": 102.4,
+            "load_before": [
+              4.83,
+              5.22,
+              5.6
+            ],
+            "load_after": [
+              4.83,
+              5.22,
+              5.6
+            ],
+            "decompiled": "3/3"
+          },
+          {
+            "status": "ok",
+            "wall_ms": 228.9,
+            "peak_rss_mib": 103.4,
+            "load_before": [
+              4.83,
+              5.22,
+              5.6
+            ],
+            "load_after": [
+              4.83,
+              5.22,
+              5.6
+            ],
+            "decompiled": "3/3"
+          },
+          {
+            "status": "ok",
+            "wall_ms": 227.0,
+            "peak_rss_mib": 102.0,
+            "load_before": [
+              4.83,
+              5.22,
+              5.6
+            ],
+            "load_after": [
+              4.83,
+              5.22,
+              5.6
+            ],
+            "decompiled": "3/3"
+          }
+        ]
+      },
+      {
+        "binary": "ninja-linux",
+        "tool": "binstudio",
+        "functions": 3,
+        "median_wall_ms": 83.8,
+        "max_peak_rss_mib": 15.9,
+        "trials": [
+          {
+            "status": "ok",
+            "wall_ms": 67.6,
+            "peak_rss_mib": 15.2,
+            "load_before": [
+              4.83,
+              5.22,
+              5.6
+            ],
+            "load_after": [
+              4.83,
+              5.22,
+              5.6
+            ],
+            "decompiled": "3/3",
+            "load_ms": 3.0,
+            "decompile_only_ms": 59.0
+          },
+          {
+            "status": "ok",
+            "wall_ms": 87.8,
+            "peak_rss_mib": 15.2,
+            "load_before": [
+              4.83,
+              5.22,
+              5.6
+            ],
+            "load_after": [
+              4.83,
+              5.22,
+              5.6
+            ],
+            "decompiled": "3/3",
+            "load_ms": 3.3,
+            "decompile_only_ms": 59.8
+          },
+          {
+            "status": "ok",
+            "wall_ms": 83.8,
+            "peak_rss_mib": 15.9,
+            "load_before": [
+              4.83,
+              5.22,
+              5.6
+            ],
+            "load_after": [
+              4.83,
+              5.22,
+              5.6
+            ],
+            "decompiled": "3/3",
+            "load_ms": 3.0,
+            "decompile_only_ms": 58.7
+          }
+        ]
+      },
+      {
+        "binary": "ninja-linux",
+        "tool": "ghidra",
+        "functions": 3,
+        "median_wall_ms": 13594.3,
+        "max_peak_rss_mib": 1020.1,
+        "trials": [
+          {
+            "status": "ok",
+            "wall_ms": 13749.7,
+            "peak_rss_mib": 1001.3,
+            "load_before": [
+              4.77,
+              5.19,
+              5.58
+            ],
+            "load_after": [
+              4.98,
+              5.21,
+              5.58
+            ],
+            "decompiled": "3/3",
+            "decompile_only_ms": 266.527
+          },
+          {
+            "status": "ok",
+            "wall_ms": 13291.0,
+            "peak_rss_mib": 1015.2,
+            "load_before": [
+              4.98,
+              5.21,
+              5.58
+            ],
+            "load_after": [
+              4.39,
+              5.07,
+              5.52
+            ],
+            "decompiled": "3/3",
+            "decompile_only_ms": 273.38
+          },
+          {
+            "status": "ok",
+            "wall_ms": 13594.3,
+            "peak_rss_mib": 1020.1,
+            "load_before": [
+              4.39,
+              5.07,
+              5.52
+            ],
+            "load_after": [
+              5.43,
+              5.26,
+              5.59
+            ],
+            "decompiled": "3/3",
+            "decompile_only_ms": 295.786
+          }
+        ]
+      },
+      {
+        "binary": "ninja-linux",
+        "tool": "ghidra-noanalysis",
+        "functions": 3,
+        "median_wall_ms": 3474.5,
+        "max_peak_rss_mib": 563.5,
+        "trials": [
+          {
+            "status": "ok",
+            "wall_ms": 3477.9,
+            "peak_rss_mib": 559.2,
+            "load_before": [
+              5.31,
+              5.24,
+              5.58
+            ],
+            "load_after": [
+              4.97,
+              5.17,
+              5.55
+            ],
+            "decompiled": "3/3",
+            "decompile_only_ms": 390.035
+          },
+          {
+            "status": "ok",
+            "wall_ms": 3463.5,
+            "peak_rss_mib": 563.5,
+            "load_before": [
+              4.97,
+              5.17,
+              5.55
+            ],
+            "load_after": [
+              4.97,
+              5.17,
+              5.55
+            ],
+            "decompiled": "3/3",
+            "decompile_only_ms": 362.821
+          },
+          {
+            "status": "ok",
+            "wall_ms": 3474.5,
+            "peak_rss_mib": 561.1,
+            "load_before": [
+              4.97,
+              5.17,
+              5.55
+            ],
+            "load_after": [
+              4.97,
+              5.17,
+              5.55
+            ],
+            "decompiled": "3/3",
+            "decompile_only_ms": 372.242
+          }
+        ]
+      },
+      {
+        "binary": "ninja-linux",
+        "tool": "kuna",
+        "functions": 3,
+        "median_wall_ms": 637.0,
+        "max_peak_rss_mib": 110.9,
+        "trials": [
+          {
+            "status": "ok",
+            "wall_ms": 637.0,
+            "peak_rss_mib": 109.4,
+            "load_before": [
+              4.97,
+              5.17,
+              5.55
+            ],
+            "load_after": [
+              4.97,
+              5.17,
+              5.55
+            ],
+            "decompiled": "3/3"
+          },
+          {
+            "status": "ok",
+            "wall_ms": 625.0,
+            "peak_rss_mib": 110.2,
+            "load_before": [
+              4.97,
+              5.17,
+              5.55
+            ],
+            "load_after": [
+              4.97,
+              5.17,
+              5.55
+            ],
+            "decompiled": "3/3"
+          },
+          {
+            "status": "ok",
+            "wall_ms": 661.5,
+            "peak_rss_mib": 110.9,
+            "load_before": [
+              4.97,
+              5.17,
+              5.55
+            ],
+            "load_after": [
+              4.89,
+              5.15,
+              5.54
+            ],
+            "decompiled": "3/3"
+          }
+        ]
+      },
+      {
+        "binary": "ninja-win",
+        "tool": "binstudio",
+        "functions": 1,
+        "median_wall_ms": 30.6,
+        "max_peak_rss_mib": 11.6,
+        "trials": [
+          {
+            "status": "ok",
+            "wall_ms": 30.6,
+            "peak_rss_mib": 11.6,
+            "load_before": [
+              4.89,
+              5.15,
+              5.54
+            ],
+            "load_after": [
+              4.89,
+              5.15,
+              5.54
+            ],
+            "decompiled": "1/1",
+            "load_ms": 6.0,
+            "decompile_only_ms": 13.5
+          },
+          {
+            "status": "ok",
+            "wall_ms": 34.0,
+            "peak_rss_mib": 11.2,
+            "load_before": [
+              4.89,
+              5.15,
+              5.54
+            ],
+            "load_after": [
+              4.89,
+              5.15,
+              5.54
+            ],
+            "decompiled": "1/1",
+            "load_ms": 5.9,
+            "decompile_only_ms": 13.9
+          },
+          {
+            "status": "ok",
+            "wall_ms": 28.1,
+            "peak_rss_mib": 11.3,
+            "load_before": [
+              4.89,
+              5.15,
+              5.54
+            ],
+            "load_after": [
+              4.89,
+              5.15,
+              5.54
+            ],
+            "decompiled": "1/1",
+            "load_ms": 6.0,
+            "decompile_only_ms": 13.7
+          }
+        ]
+      },
+      {
+        "binary": "ninja-win",
+        "tool": "ghidra",
+        "functions": 1,
+        "median_wall_ms": 19950.0,
+        "max_peak_rss_mib": 1818.9,
+        "trials": [
+          {
+            "status": "ok",
+            "wall_ms": 19950.0,
+            "peak_rss_mib": 1645.8,
+            "load_before": [
+              7.25,
+              5.66,
+              5.71
+            ],
+            "load_after": [
+              6.04,
+              5.49,
+              5.65
+            ],
+            "decompiled": "1/1",
+            "decompile_only_ms": 43.788
+          },
+          {
+            "status": "ok",
+            "wall_ms": 20671.0,
+            "peak_rss_mib": 1558.2,
+            "load_before": [
+              6.04,
+              5.49,
+              5.65
+            ],
+            "load_after": [
+              7.99,
+              5.96,
+              5.81
+            ],
+            "decompiled": "1/1",
+            "decompile_only_ms": 42.059
+          },
+          {
+            "status": "ok",
+            "wall_ms": 19802.7,
+            "peak_rss_mib": 1818.9,
+            "load_before": [
+              7.99,
+              5.96,
+              5.81
+            ],
+            "load_after": [
+              7.36,
+              5.94,
+              5.81
+            ],
+            "decompiled": "1/1",
+            "decompile_only_ms": 45.7
+          }
+        ]
+      },
+      {
+        "binary": "ninja-win",
+        "tool": "ghidra-noanalysis",
+        "functions": 1,
+        "median_wall_ms": 5362.7,
+        "max_peak_rss_mib": 1304.8,
+        "trials": [
+          {
+            "status": "ok",
+            "wall_ms": 5244.1,
+            "peak_rss_mib": 1304.8,
+            "load_before": [
+              7.73,
+              6.04,
+              5.85
+            ],
+            "load_after": [
+              7.43,
+              6.01,
+              5.83
+            ],
+            "decompiled": "1/1",
+            "decompile_only_ms": 76.911
+          },
+          {
+            "status": "ok",
+            "wall_ms": 5425.3,
+            "peak_rss_mib": 1124.7,
+            "load_before": [
+              7.43,
+              6.01,
+              5.83
+            ],
+            "load_after": [
+              7.32,
+              6.01,
+              5.84
+            ],
+            "decompiled": "1/1",
+            "decompile_only_ms": 83.363
+          },
+          {
+            "status": "ok",
+            "wall_ms": 5362.7,
+            "peak_rss_mib": 1115.8,
+            "load_before": [
+              7.32,
+              6.01,
+              5.84
+            ],
+            "load_after": [
+              7.05,
+              5.98,
+              5.82
+            ],
+            "decompiled": "1/1",
+            "decompile_only_ms": 73.641
+          }
+        ]
+      },
+      {
+        "binary": "ninja-win",
+        "tool": "kuna",
+        "functions": 1,
+        "median_wall_ms": 322.7,
+        "max_peak_rss_mib": 97.1,
+        "trials": [
+          {
+            "status": "ok",
+            "wall_ms": 323.6,
+            "peak_rss_mib": 97.0,
+            "load_before": [
+              7.05,
+              5.98,
+              5.82
+            ],
+            "load_after": [
+              7.05,
+              5.98,
+              5.82
+            ],
+            "decompiled": "1/1"
+          },
+          {
+            "status": "ok",
+            "wall_ms": 322.7,
+            "peak_rss_mib": 97.1,
+            "load_before": [
+              7.05,
+              5.98,
+              5.82
+            ],
+            "load_after": [
+              7.05,
+              5.98,
+              5.82
+            ],
+            "decompiled": "1/1"
+          },
+          {
+            "status": "ok",
+            "wall_ms": 322.4,
+            "peak_rss_mib": 97.0,
+            "load_before": [
+              7.05,
+              5.98,
+              5.82
+            ],
+            "load_after": [
+              7.05,
+              5.98,
+              5.82
+            ],
+            "decompiled": "1/1"
+          }
+        ]
+      },
+      {
+        "binary": "rg-linux-musl",
+        "tool": "binstudio",
+        "functions": 1,
+        "median_wall_ms": 64.1,
+        "max_peak_rss_mib": 27.2,
+        "trials": [
+          {
+            "status": "ok",
+            "wall_ms": 31.7,
+            "peak_rss_mib": 27.2,
+            "load_before": [
+              8.2,
+              66.34,
+              86.42
+            ],
+            "load_after": [
+              8.2,
+              66.34,
+              86.42
+            ],
+            "decompiled": "1/1",
+            "load_ms": 14.8,
+            "decompile_only_ms": 0.6
+          },
+          {
+            "status": "ok",
+            "wall_ms": 64.1,
+            "peak_rss_mib": 25.7,
+            "load_before": [
+              8.2,
+              66.34,
+              86.42
+            ],
+            "load_after": [
+              8.2,
+              66.34,
+              86.42
+            ],
+            "decompiled": "1/1",
+            "load_ms": 24.7,
+            "decompile_only_ms": 0.7
+          },
+          {
+            "status": "ok",
+            "wall_ms": 77.5,
+            "peak_rss_mib": 26.9,
+            "load_before": [
+              8.2,
+              66.34,
+              86.42
+            ],
+            "load_after": [
+              7.78,
+              65.29,
+              85.93
+            ],
+            "decompiled": "1/1",
+            "load_ms": 31.5,
+            "decompile_only_ms": 0.6
+          }
+        ]
+      },
+      {
+        "binary": "rg-linux-musl",
+        "tool": "ghidra",
+        "functions": 1,
+        "median_wall_ms": 106861.2,
+        "max_peak_rss_mib": 3379.6,
+        "trials": [
+          {
+            "status": "ok",
+            "wall_ms": 107485.6,
+            "peak_rss_mib": 3302.7,
+            "load_before": [
+              7.69,
+              48.36,
+              76.9
+            ],
+            "load_after": [
+              7.59,
+              36.11,
+              68.64
+            ],
+            "decompiled": "1/1",
+            "decompile_only_ms": 12.8
+          },
+          {
+            "status": "ok",
+            "wall_ms": 106861.2,
+            "peak_rss_mib": 3379.6,
+            "load_before": [
+              7.59,
+              36.11,
+              68.64
+            ],
+            "load_after": [
+              8.2,
+              27.83,
+              61.62
+            ],
+            "decompiled": "1/1",
+            "decompile_only_ms": 13.198
+          },
+          {
+            "status": "ok",
+            "wall_ms": 104772.2,
+            "peak_rss_mib": 3254.0,
+            "load_before": [
+              8.2,
+              27.83,
+              61.62
+            ],
+            "load_after": [
+              7.22,
+              21.95,
+              55.41
+            ],
+            "decompiled": "1/1",
+            "decompile_only_ms": 12.859
+          }
+        ]
+      },
+      {
+        "binary": "rg-linux-musl",
+        "tool": "ghidra-noanalysis",
+        "functions": 1,
+        "median_wall_ms": 3174.4,
+        "max_peak_rss_mib": 677.1,
+        "trials": [
+          {
+            "status": "ok",
+            "wall_ms": 3188.7,
+            "peak_rss_mib": 669.1,
+            "load_before": [
+              7.52,
+              21.77,
+              55.15
+            ],
+            "load_after": [
+              7.52,
+              21.77,
+              55.15
+            ],
+            "decompiled": "1/1",
+            "decompile_only_ms": 30.202
+          },
+          {
+            "status": "ok",
+            "wall_ms": 3174.4,
+            "peak_rss_mib": 677.1,
+            "load_before": [
+              7.52,
+              21.77,
+              55.15
+            ],
+            "load_after": [
+              7.16,
+              21.46,
+              54.85
+            ],
+            "decompiled": "1/1",
+            "decompile_only_ms": 25.523
+          },
+          {
+            "status": "ok",
+            "wall_ms": 3110.4,
+            "peak_rss_mib": 671.9,
+            "load_before": [
+              7.16,
+              21.46,
+              54.85
+            ],
+            "load_after": [
+              6.74,
+              21.14,
+              54.54
+            ],
+            "decompiled": "1/1",
+            "decompile_only_ms": 29.399
+          }
+        ]
+      },
+      {
+        "binary": "rg-linux-musl",
+        "tool": "kuna",
+        "functions": 1,
+        "median_wall_ms": 117.0,
+        "max_peak_rss_mib": 104.8,
+        "trials": [
+          {
+            "status": "ok",
+            "wall_ms": 120.6,
+            "peak_rss_mib": 103.7,
+            "load_before": [
+              6.74,
+              21.14,
+              54.54
+            ],
+            "load_after": [
+              6.74,
+              21.14,
+              54.54
+            ],
+            "decompiled": "1/1"
+          },
+          {
+            "status": "ok",
+            "wall_ms": 99.0,
+            "peak_rss_mib": 103.6,
+            "load_before": [
+              6.74,
+              21.14,
+              54.54
+            ],
+            "load_after": [
+              6.74,
+              21.14,
+              54.54
+            ],
+            "decompiled": "1/1"
+          },
+          {
+            "status": "ok",
+            "wall_ms": 117.0,
+            "peak_rss_mib": 104.8,
+            "load_before": [
+              6.74,
+              21.14,
+              54.54
+            ],
+            "load_after": [
+              6.74,
+              21.14,
+              54.54
+            ],
+            "decompiled": "1/1"
+          }
+        ]
+      }
+    ]
+  }
+}
