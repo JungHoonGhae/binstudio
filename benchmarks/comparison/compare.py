@@ -3,14 +3,16 @@
 
 Subcommands (run from the repository root):
 
-  fetch      download the public binaries listed in cases.json and verify their SHA-256
+  fetch      download the public binaries listed in the cases file and verify their SHA-256
   fetch-kuna download the pinned Kuna release for this host and verify its SHA-256
   locate     check every function address with objdump and the unwind tables only
   decompile  run the three decompilers and write raw outputs to target/comparison/out
   time       measure wall time and peak memory for the same workload on all three tools
   all        fetch, locate, decompile, time
 
-Nothing here downloads or runs anything that is not named in cases.json or below.
+The cases file is benchmarks/comparison/cases.json unless --cases names another one (for example
+heldout-cases.json); results go to --results (default results.json). Nothing here downloads or runs
+anything that is not named in the cases file or below.
 """
 
 from __future__ import annotations
@@ -153,7 +155,7 @@ def cmd_fetch(_args: argparse.Namespace) -> None:
                 continue
             got = sha256_file(src)
             if got != f["sha256"]:
-                print(f"[skip] {b['id']}: {src} has sha256 {got}, cases.json pins {f['sha256']} (different OS build)")
+                print(f"[skip] {b['id']}: {src} has sha256 {got}, the cases file pins {f['sha256']} (different OS build)")
                 continue
             if f.get("lipo_thin"):
                 subprocess.run(["lipo", "-thin", f["lipo_thin"], str(src), "-output", str(dest)], check=True)
@@ -178,7 +180,7 @@ def cmd_fetch(_args: argparse.Namespace) -> None:
                 raise SystemExit(f"unknown fetch kind {f['kind']}")
         got = sha256_file(dest)
         if got != b["sha256"]:
-            raise SystemExit(f"{b['id']}: analyzed file sha256 {got} does not match cases.json {b['sha256']}")
+            raise SystemExit(f"{b['id']}: analyzed file sha256 {got} does not match the cases file ({b['sha256']})")
         dest.chmod(0o755)
         print(f"[ok] {b['id']}: {portable(dest)} sha256={got}")
 
@@ -257,6 +259,43 @@ def string_vas(data: bytes, secs: list[tuple[int, int, int]], anchor: str) -> li
     return out
 
 
+def pe_chain_roots(data: bytes, secs: list[tuple[int, int, int]], base: int) -> dict[int, int]:
+    """Map the start of each chained .pdata entry (UNW_FLAG_CHAININFO) to the start of the function it belongs to.
+
+    MSVC splits one function into several RUNTIME_FUNCTION entries; a chained entry's UNWIND_INFO ends with
+    the RUNTIME_FUNCTION it continues. objdump prints the flag but not that parent, so .pdata is read here.
+    """
+    def off(rva: int) -> int:
+        va = base + rva
+        for sva, soff, ssize in secs:
+            if sva <= va < sva + ssize:
+                return soff + va - sva
+        raise SystemExit(f"RVA {rva:#x} is not inside a section")
+
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    rva, size = struct.unpack_from("<II", data, pe + 24 + 112 + 3 * 8)  # PE32+ data directory 3: exception table
+    unwind = {}
+    for i in range(size // 12):
+        begin, _end, info = struct.unpack_from("<III", data, off(rva) + 12 * i)
+        unwind[begin] = info
+
+    def parent(begin: int) -> int | None:
+        o = off(unwind[begin])
+        if not (data[o] >> 3) & 0x4:  # UNW_FLAG_CHAININFO
+            return None
+        codes = data[o + 2]
+        return struct.unpack_from("<I", data, o + 4 + 2 * (codes + (codes & 1)))[0]
+
+    roots: dict[int, int] = {}
+    for begin in unwind:
+        root, hops = begin, 0
+        while (up := parent(root)) is not None and up in unwind and hops < 64:
+            root, hops = up, hops + 1
+        if root != begin:
+            roots[base + begin] = base + root
+    return roots
+
+
 def unwind_ranges(path: Path, fmt: str, base: int) -> list[tuple[int, int]]:
     if fmt == "elf":
         txt = subprocess.run(["dwarfdump", "--eh-frame", str(path)], capture_output=True, text=True).stdout
@@ -286,9 +325,17 @@ def code_refs(path: Path, fmt: str, targets: set[int]) -> list[int]:
         if fmt == "macho":  # arm64: adrp page + add offset
             if mnem == "adrp" and (mm := re.match(r"(x\d+),\s*0x([0-9a-f]+)", ops)):
                 adrp[mm.group(1)] = int(mm.group(2), 16)
-            elif mnem == "add" and (mm := re.match(r"(x\d+),\s*(x\d+),\s*#0x([0-9a-f]+)", ops)):
+                continue
+            if mnem == "add" and (mm := re.match(r"(x\d+),\s*(x\d+),\s*#0x([0-9a-f]+)", ops)):
                 if mm.group(2) in adrp and adrp[mm.group(2)] + int(mm.group(3), 16) in targets:
                     hits.append(addr)
+            # Forget a page once its register is overwritten, so a later `add` on it is not counted.
+            if mnem.startswith("bl"):  # bl, blr, blraa...: a call clobbers x0-x18
+                for r in range(19):
+                    adrp.pop(f"x{r}", None)
+            elif not re.fullmatch(r"b(\.\w+)?|br\w*|bti|cbn?z|tbn?z|ret\w*|st\w*|cmp|cmn|tst|ccm[np]|fcmp\w*|prfm\w*",
+                                  mnem) and (mm := re.match(r"[xw](\d+)\b", ops)):
+                adrp.pop(f"x{mm.group(1)}", None)
         elif any(int(v, 16) in targets for v in re.findall(r"0x([0-9a-f]+)", ops)):
             hits.append(addr)
     return hits
@@ -307,6 +354,11 @@ def cmd_locate(_args: argparse.Namespace) -> None:
         fmt, secs, base = parse_sections(data)
         ranges = unwind_ranges(path, fmt, base)
         starts = [a for a, _ in ranges]
+        primary = dict(ranges)
+        roots = pe_chain_roots(data, secs, base) if fmt == "pe" else {}
+        extent: dict[int, int] = {}  # function start -> bytes covered by its own entry plus its chained entries
+        for a, b in ranges:
+            extent[roots.get(a, a)] = extent.get(roots.get(a, a), 0) + b - a
         for fn in (f for f in cases["functions"] if f["binary"] == bid):
             want = int(fn["address"], 16)
             vas = string_vas(data, secs, fn["anchor"])
@@ -315,15 +367,22 @@ def cmd_locate(_args: argparse.Namespace) -> None:
             for h in hits:
                 i = bisect.bisect_right(starts, h) - 1
                 if i >= 0 and ranges[i][0] <= h < ranges[i][1]:
-                    owners.add(ranges[i])
-            match = [r for r in owners if r[0] == want]
-            ok = bool(match) and match[0][1] - match[0][0] == fn["unwind_size"]
+                    owners.add(roots.get(ranges[i][0], ranges[i][0]))  # a chained entry counts for its function
+            # unwind_size is the function's own (first) entry, as in round 1; function_size, when a cases file
+            # gives it, also counts the chained entries that continue the function.
+            ok = (want in owners and primary[want] - want == fn["unwind_size"]
+                  and extent[want] == fn.get("function_size", extent[want]))
             failures += 0 if ok else 1
-            sizes = ", ".join(f"{a:#x}+{b - a}" for a, b in sorted(owners))
-            print(f"[{'ok' if ok else 'MISMATCH'}] {fn['id']}: {fn['address']} size {fn['unwind_size']}; "
-                  f"anchor {fn['anchor']!r} is referenced from {sizes or 'nothing'}")
+
+            def show(a: int) -> str:
+                chained = f" (+chained = {extent[a]})" if extent[a] != primary[a] - a else ""
+                return f"{a:#x}+{primary[a] - a}{chained}"
+
+            print(f"[{'ok' if ok else 'MISMATCH'}] {fn['id']}: {fn['address']} size {fn['unwind_size']}"
+                  f"{' function ' + str(fn['function_size']) if 'function_size' in fn else ''}; "
+                  f"anchor {fn['anchor']!r} is referenced from {', '.join(map(show, sorted(owners))) or 'nothing'}")
     if failures:
-        raise SystemExit(f"{failures} function(s) did not match cases.json")
+        raise SystemExit(f"{failures} function(s) did not match {portable(CASES_PATH)}")
 
 
 # ---------------------------------------------------------------- decompile
@@ -558,6 +617,7 @@ def cmd_time(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    global CASES_PATH, RESULTS_PATH
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("command", choices=["fetch", "fetch-kuna", "locate", "decompile", "time", "all"])
     p.add_argument("--binstudio", type=Path, default=DEFAULT_BINSTUDIO)
@@ -568,8 +628,11 @@ def main() -> None:
     p.add_argument("--warmup", type=int, default=1)
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--timeout", type=float, default=900.0)
-    p.add_argument("--only", nargs="*", default=[], help="binary ids from cases.json (default: all)")
+    p.add_argument("--only", nargs="*", default=[], help="binary ids from the cases file (default: all)")
+    p.add_argument("--cases", type=Path, default=CASES_PATH, help="cases file (default: %(default)s)")
+    p.add_argument("--results", type=Path, default=RESULTS_PATH, help="results file to update (default: %(default)s)")
     args = p.parse_args()
+    CASES_PATH, RESULTS_PATH = args.cases.resolve(), args.results.resolve()
     steps = {
         "fetch": [cmd_fetch], "fetch-kuna": [cmd_fetch_kuna], "locate": [cmd_locate],
         "decompile": [cmd_decompile], "time": [cmd_time],
