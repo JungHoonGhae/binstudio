@@ -10,8 +10,8 @@ use rustc_hash::FxHashSet;
 use crate::abi::is_known_noreturn_symbol;
 use crate::low::{LowCond, LowExpr, LowFlagOp, LowFunc, LowInsn, LowInsnKind};
 use crate::types::{
-    BinKind, CallTarget, CmpPred, REG_VEC_BASE, UnKind, Width, X64_RAX, X64_RBP, X64_RCX, X64_RDI,
-    X64_RDX, X64_RSI, X64_RSP,
+    BinKind, CallTarget, CmpPred, REG_CALL_TARGET, REG_VEC_BASE, UnKind, Width, X64_RAX, X64_RBP,
+    X64_RCX, X64_RDI, X64_RDX, X64_RSI, X64_RSP,
 };
 
 /// Lifts an x86_64 function byte slice `[start_va, end_va)` into `LowFunc`.
@@ -953,6 +953,13 @@ fn lift_one_x64(
                 let got_va = insn.ip_rel_memory_address();
                 (CallTarget::Direct(got_va), check_noreturn(index, got_va))
             } else {
+                insns.push(LowInsn {
+                    addr: va,
+                    kind: LowInsnKind::Assign {
+                        dst: REG_CALL_TARGET,
+                        expr: read_op(insn, 0, Width::B64),
+                    },
+                });
                 (CallTarget::Indirect, false)
             };
             insns.push(LowInsn {

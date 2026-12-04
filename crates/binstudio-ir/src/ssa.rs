@@ -12,8 +12,8 @@ use crate::jump_table;
 use crate::low::{LowCond, LowExpr, LowFlagOp, LowFunc, LowInsnKind};
 use crate::simplify;
 use crate::types::{
-    AbiProfile, BinKind, BlockId, CallTarget, CmpPred, FlagOpKind, REG_FLAGS, REG_VEC_BASE, UnKind,
-    ValueId, Width,
+    AbiProfile, BinKind, BlockId, CallTarget, CmpPred, FlagOpKind, REG_CALL_TARGET, REG_FLAGS,
+    REG_VEC_BASE, UnKind, ValueId, Width,
 };
 
 #[derive(Clone, Debug)]
@@ -149,6 +149,8 @@ pub enum SsaOp {
     },
     Call {
         target: CallTarget,
+        /// What an indirect call calls (`CallTarget::Indirect`), as a value; `None` for direct calls.
+        callee: Option<ValueId>,
         args: Vec<ValueId>,
         ret_width: Option<Width>,
     },
@@ -890,12 +892,15 @@ fn braun_lift_blocks(
                         fp_args.push(builder.read_var(freg as u32, bb, ssa, Width::B256));
                     }
                     let resolved_target = resolve_call_target(target, index);
+                    let callee = matches!(target, CallTarget::Indirect)
+                        .then(|| builder.read_var(REG_CALL_TARGET as u32, bb, ssa, Width::B64));
                     let call_val = ssa.emit_stmt(
                         bb,
                         insn.addr,
                         Width::B64,
                         SsaOp::Call {
                             target: resolved_target,
+                            callee,
                             args,
                             ret_width: Some(Width::B64),
                         },
@@ -950,12 +955,15 @@ fn braun_lift_blocks(
                             fp_args.push(builder.read_var(freg as u32, bb, ssa, Width::B256));
                         }
                         let resolved_target = resolve_call_target(target, index);
+                        let callee = matches!(target, CallTarget::Indirect)
+                            .then(|| builder.read_var(REG_CALL_TARGET as u32, bb, ssa, Width::B64));
                         let call_v = ssa.emit_stmt(
                             bb,
                             term.addr,
                             Width::B64,
                             SsaOp::Call {
                                 target: resolved_target,
+                                callee,
                                 args,
                                 ret_width: Some(Width::B64),
                             },
@@ -2075,8 +2083,8 @@ fn promote_stack_slots(
                         touched_stack_slots.push((off, width.bytes() as usize));
                     }
                 }
-                SsaOp::Call { args, .. } => {
-                    for arg in args {
+                SsaOp::Call { callee, args, .. } => {
+                    for arg in args.into_iter().chain(callee) {
                         let a = ssa.resolve(arg);
                         if let SsaOp::StackAddr(off) = ssa.values[a.0 as usize].op {
                             escaping_bases.insert(off);
@@ -2664,8 +2672,8 @@ fn recover_calls_and_abi(
                     non_store_addr_uses.insert(ssa.resolve(*val));
                     stored_vals.insert(ssa.resolve(*val));
                 }
-                SsaOp::Call { args, .. } => {
-                    for &a in args {
+                SsaOp::Call { callee, args, .. } => {
+                    for &a in args.iter().chain(callee) {
                         let ar = ssa.resolve(a);
                         non_ret_uses.insert(ar);
                         non_store_addr_uses.insert(ar);
@@ -3042,8 +3050,8 @@ fn mark_live_values(ssa: &mut SsaFunc) {
                 push_dep(addr);
                 push_dep(val);
             }
-            SsaOp::Call { args, .. } => {
-                for a in args {
+            SsaOp::Call { callee, args, .. } => {
+                for a in args.into_iter().chain(callee) {
                     push_dep(a);
                 }
             }
