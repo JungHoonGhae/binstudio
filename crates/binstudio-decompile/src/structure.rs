@@ -13,7 +13,9 @@ use crate::c_ast::{
     collect_referenced_vars, emit_parallel_phi_copies, enforce_complexity_budgets_with_types,
     render_stmts,
 };
-use crate::types_infer::{Pointee, SignHint, TypeEnv, TypeLat, is_likely_cstring, type_lat_to_c};
+use crate::types_infer::{
+    Pointee, SignHint, TypeEnv, TypeLat, int_c_str, is_likely_cstring, type_lat_to_c,
+};
 use crate::{DecompiledFunction, DecompiledLine, RecoveredVar, SymbolOverlay};
 
 #[derive(Clone, Debug)]
@@ -641,7 +643,8 @@ impl<'a> StructCtx<'a> {
                     op: CUnOp::BitNot,
                     inner: Box::new(self.val_expr(*val)),
                 },
-                UnKind::Sext | UnKind::Zext | UnKind::Trunc => self.op_expr(*val, depth + 1),
+                UnKind::Sext | UnKind::Zext => self.extension_expr(*kind, *val, depth),
+                UnKind::Trunc => self.op_expr(*val, depth + 1),
                 UnKind::FAbs => CExpr::Call {
                     func: if *width == Width::B32 {
                         "__builtin_fabsf"
@@ -1038,6 +1041,68 @@ impl<'a> StructCtx<'a> {
             op,
             lhs: Box::new(l_expr),
             rhs: Box::new(r_expr),
+        }
+    }
+
+    /// A zero (`Zext`) or sign (`Sext`) extension of `val` from its own width. C extends a
+    /// value by the signedness of its type and does arithmetic on 8- and 16-bit values in
+    /// `int`, so an 8- or 16-bit operand is cast to the unsigned or signed type of its width
+    /// unless it is a variable whose type already extends it that way. Without the cast, a
+    /// byte the binary zero-extends and that is typed `int8_t` is sign-extended. A 32-bit
+    /// operand is cast only when it is sign-extended and its type is unsigned: x86-64 and
+    /// arm64 zero-extend every 32-bit register write, so most zero extensions from 32 bits
+    /// are of registers whose upper half the code does not read, while a sign extension
+    /// from 32 bits is always an instruction of its own.
+    fn extension_expr(&self, kind: UnKind, val: ValueId, depth: usize) -> CExpr {
+        let inner = self.op_expr(val, depth + 1);
+        let r = self.ssa.resolve(val);
+        let src_bits = self.ssa.values[r.0 as usize].width.bits();
+        if !matches!(src_bits, 8 | 16 | 32) {
+            return inner;
+        }
+        let zext = kind == UnKind::Zext;
+        let mask = (1u64 << src_bits) - 1;
+        // A literal is printed as the value the extension gives.
+        match inner {
+            CExpr::IntLit(n) if zext => return CExpr::IntLit((n as u64 & mask) as i64),
+            CExpr::UintLit(n) if zext => return CExpr::UintLit(n & mask),
+            CExpr::IntLit(n) => return CExpr::IntLit(sign_ext_i64(n as u64 & mask, src_bits)),
+            CExpr::UintLit(n) => return CExpr::IntLit(sign_ext_i64(n & mask, src_bits)),
+            _ => {}
+        }
+        let sign = if zext {
+            SignHint::Unsigned
+        } else {
+            SignHint::Signed
+        };
+        let needs_cast = match self.types.value_types.get(r.0 as usize) {
+            // A comparison is 0 or 1, which both extensions keep.
+            _ if is_zero_or_one(&inner) => false,
+            // Pointers and floats keep their own types, and a boolean is 0 or 1.
+            Some(
+                TypeLat::Ptr(_)
+                | TypeLat::CStr
+                | TypeLat::FuncPtr
+                | TypeLat::Float(_)
+                | TypeLat::Bool,
+            ) => false,
+            // `c_type_str` prints an unknown sign as signed.
+            Some(TypeLat::Int(bits, have)) => {
+                let same_sign = *have == sign || (!zext && *have == SignHint::Unknown);
+                if src_bits == 32 {
+                    !zext && *have == SignHint::Unsigned
+                } else {
+                    !(same_sign && *bits <= src_bits && matches!(inner, CExpr::Var(_)))
+                }
+            }
+            _ => src_bits < 32,
+        };
+        if !needs_cast {
+            return inner;
+        }
+        CExpr::Cast {
+            c_type: int_c_str(src_bits, sign),
+            inner: Box::new(inner),
         }
     }
 
@@ -4400,6 +4465,31 @@ fn extract_scaled_index(ssa: &SsaFunc, v: ValueId) -> Option<(ValueId, u64)> {
             ..
         } => extract_scaled_index(ssa, *val),
         _ => None,
+    }
+}
+
+/// Whether `e` is a comparison or a logical or bitwise combination of comparisons, which C
+/// evaluates to 0 or 1.
+fn is_zero_or_one(e: &CExpr) -> bool {
+    match e {
+        CExpr::Binary { op, lhs, rhs } => match op {
+            CBinOp::Lt
+            | CBinOp::Le
+            | CBinOp::Gt
+            | CBinOp::Ge
+            | CBinOp::Eq
+            | CBinOp::Ne
+            | CBinOp::LogAnd
+            | CBinOp::LogOr => true,
+            CBinOp::BitAnd | CBinOp::BitOr | CBinOp::BitXor => {
+                is_zero_or_one(lhs) && is_zero_or_one(rhs)
+            }
+            _ => false,
+        },
+        CExpr::Unary {
+            op: CUnOp::LogNot, ..
+        } => true,
+        _ => false,
     }
 }
 

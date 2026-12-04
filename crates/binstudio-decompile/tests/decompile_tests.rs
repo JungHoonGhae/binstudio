@@ -2009,3 +2009,124 @@ fn test_decompile_call_into_truncated_callee_returns() {
         dec.c_code
     );
 }
+
+const EXTENSIONS_C: &str = r#"
+#include <stdint.h>
+#define NI __attribute__((noinline))
+
+NI long byte_diff(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+NI int byte_class(const unsigned char *table, const char *s) { return table[(unsigned char)*s] * 3; }
+NI long half_mix(const unsigned short *u, const short *s) { return (long)*u * 3 + *s; }
+NI long signed_byte(const unsigned char *p) { return (signed char)*p * 5; }
+NI int field_b(uint32_t x) { return (int32_t)(x << 20) >> 25; }
+NI long scaled(int i) { return (long)i << 4; }
+NI long count_if(const long *a, long n, long lo, long hi) {
+    long c = 0;
+    for (long i = 0; i < n; i++)
+        if (a[i] >= lo && a[i] <= hi) c++;
+        else if (a[i] < lo && c > 0) c--;
+    return c;
+}
+
+int main(int argc, char **argv) {
+    (void)argv;
+    unsigned char t[256] = {0};
+    long xs[2] = {argc, 2};
+    unsigned short u = argc;
+    short s = -argc;
+    return (int)(byte_diff("a", "b") + byte_class(t, "ab") + half_mix(&u, &s) + signed_byte(t) +
+                 field_b(argc) + scaled(argc) + count_if(xs, 2, 0, 1));
+}
+"#;
+
+/// A value is zero- or sign-extended as the binary extends it, whatever the type the decompiler
+/// gives it: a byte the binary zero-extends but types `int8_t` (`movzbl`, arm64 `ldrb`) is not
+/// sign-extended, when it is compared, subtracted, or used as an index, and a halfword likewise.
+/// arm64 `sbfx` and `sbfiz` sign-extend the field they take. The decompiled functions are compiled
+/// and run against bytes and fields with the top bit set.
+#[test]
+fn test_decompile_zero_and_sign_extension_execute() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("extensions.c");
+    std::fs::write(&src, EXTENSIONS_C).unwrap();
+    let print_c = std::env::var("BINSTUDIO_PRINT_DEC").is_ok();
+
+    let mut configs: Vec<(&str, String, &str)> = vec![
+        ("native_o1", "clang".to_string(), "-O1"),
+        ("native_o2", "clang".to_string(), "-O2"),
+    ];
+    if let Some(cc) = find_x86_64_compiler() {
+        configs.push(("x64_o1", cc.clone(), "-O1"));
+        configs.push(("x64_o2", cc, "-O2"));
+    }
+
+    for (tag, cc, opt) in configs {
+        let bin = dir.path().join(format!("extensions_{tag}"));
+        let st = Command::new(&cc)
+            .arg(opt)
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .status()
+            .expect("compile extension fixture");
+        assert!(st.success(), "{cc} {tag} failed");
+        let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+        // `scaled` and `count_if` cover arm64 `sbfiz` and `sbfx`. On x86-64 they compute in 64
+        // bits what the decompiler types as 32 bits, and `count_if` gets an extra argument,
+        // which this test does not cover.
+        let arm64 = idx.arch == BinaryArch::Arm64;
+        let mut funcs = vec![
+            "byte_diff",
+            "byte_class",
+            "half_mix",
+            "signed_byte",
+            "field_b",
+        ];
+        if arm64 {
+            funcs.extend(["scaled", "count_if"]);
+        }
+
+        let mut code = String::new();
+        for name in funcs {
+            let dec = decompile_function(&idx, find_func(&idx, name)).unwrap();
+            if print_c {
+                eprintln!("=== {tag} {name} ===\n{}\n", dec.c_code);
+            }
+            assert!(dec.warnings.is_empty(), "{tag} {name}: {:?}", dec.warnings);
+            code.push_str(&dec.c_code);
+            code.push('\n');
+        }
+
+        let mut main_body = "assert(byte_diff(\"abc\", \"abd\") == -1);\n\
+             assert(byte_diff(\"a\\xe9\", \"a\\x41\") == 0xe9 - 0x41);\n\
+             assert(byte_diff(\"\\x80\", \"\") == 0x80);\n\
+             assert(byte_diff(\"\", \"\\xff\") == -0xff);\n\
+             unsigned char t[256];\n\
+             for (int i = 0; i < 256; i++) t[i] = (unsigned char)(i * 7 + 1);\n\
+             assert(byte_class((void *)t, (void *)\"\\xc3\") == t[0xc3] * 3);\n\
+             assert(byte_class((void *)t, (void *)\"\\x10\") == t[0x10] * 3);\n\
+             unsigned short u = 0xfff0;\n\
+             short s = -2;\n\
+             assert(half_mix((void *)&u, (void *)&s) == 0xfff0L * 3 - 2);\n\
+             unsigned char p[1] = {0x9c};\n\
+             assert(signed_byte((void *)p) == -100 * 5);\n\
+             assert(field_b(0xfe0u) == -1);\n\
+             assert(field_b(0x800u) == -64);\n\
+             assert(field_b(0x7e0u) == 63);\n"
+            .to_string();
+        if arm64 {
+            main_body.push_str(
+                "assert(scaled(-3) == -48);\n\
+                 assert(scaled(0x7fffffff) == 0x7fffffffL << 4);\n\
+                 long xs[] = {1, 2, -1, 3, -1, -1, -1, 4};\n\
+                 assert(count_if((void *)xs, 8, 0, 5) == 1);\n\
+                 long ys[] = {1, 2, 3, -1};\n\
+                 assert(count_if((void *)ys, 4, 0, 5) == 2);\n",
+            );
+        }
+        execute_decompiled_fn(dir.path(), &format!("extensions_{tag}"), &code, &main_body);
+    }
+}

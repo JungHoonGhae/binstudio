@@ -338,6 +338,60 @@ fn cond_to_pred(c: Cond) -> CmpPred {
     }
 }
 
+/// The value of a signed bitfield move (`sbfx`, `sbfiz`, `sbfm`): the `field` bits of `src`
+/// from bit `pos` (`sbfx`) or from bit 0 (`sbfiz`), sign-extended, at bit 0 (`sbfx`) or at bit
+/// `pos` (`sbfiz`). Shifting the field's top bit up to the sign bit and back down with an
+/// arithmetic shift sign-extends a field of any width. A single bit extracted (`sbfx #pos, #1`,
+/// how compilers turn a condition into a mask of all ones) is its negation, which reads the same
+/// at any width.
+fn signed_bitfield(src: LowExpr, pos: i64, field: i64, insert: bool, w: Width) -> LowExpr {
+    let w_bits = w.bits() as i64;
+    if field == 1 && !insert {
+        let at_bit0 = if pos > 0 {
+            LowExpr::BinOp(
+                BinKind::Lshr,
+                Box::new(src),
+                Box::new(LowExpr::Const(pos as u64, w)),
+                w,
+            )
+        } else {
+            src
+        };
+        let bit = LowExpr::BinOp(
+            BinKind::And,
+            Box::new(at_bit0),
+            Box::new(LowExpr::Const(1, w)),
+            w,
+        );
+        return LowExpr::UnaryOp(UnKind::Neg, Box::new(bit), w);
+    }
+    let (up, down) = if insert {
+        (w_bits - field, w_bits - field - pos)
+    } else {
+        (w_bits - pos - field, w_bits - field)
+    };
+    let shifted_up = if up > 0 {
+        LowExpr::BinOp(
+            BinKind::Shl,
+            Box::new(src),
+            Box::new(LowExpr::Const(up as u64, w)),
+            w,
+        )
+    } else {
+        src
+    };
+    if down > 0 {
+        LowExpr::BinOp(
+            BinKind::Ashr,
+            Box::new(shifted_up),
+            Box::new(LowExpr::Const(down as u64, w)),
+            w,
+        )
+    } else {
+        shifted_up
+    }
+}
+
 fn emit_assign(
     dst_op: Option<&Operand>,
     expr: LowExpr,
@@ -1467,6 +1521,21 @@ fn lift_one_arm64(
                 let is_signed = matches!(mn, Mnemonic::Sbfiz | Mnemonic::Sbfm | Mnemonic::Sbfx);
                 let src_base = read_op_expr(src, dst_w);
                 let w_bits = dst_w.bits() as i64;
+                // The signed forms: where the field lands in the result, its width, and whether
+                // it is inserted there (`sbfiz`) or extracted to bit 0 (`sbfx`).
+                let signed_field = match mn {
+                    Mnemonic::Sbfiz => Some((*imm1, *imm2, true)),
+                    Mnemonic::Sbfx => Some((*imm1, *imm2, false)),
+                    Mnemonic::Sbfm if *imm2 >= *imm1 => Some((*imm1, *imm2 - *imm1 + 1, false)),
+                    Mnemonic::Sbfm => Some((w_bits - *imm1, *imm2 + 1, true)),
+                    _ => None,
+                }
+                .filter(|&(pos, field, _)| field > 0 && pos >= 0 && pos + field <= w_bits);
+                if let Some((pos, field, insert)) = signed_field {
+                    let expr = signed_bitfield(src_base, pos, field, insert, dst_w);
+                    emit_assign(ops.first(), expr, va, adrp_pages, insns);
+                    return;
+                }
                 let expr = match mn {
                     Mnemonic::Ubfiz | Mnemonic::Sbfiz => {
                         let lsb = *imm1 as u64;
