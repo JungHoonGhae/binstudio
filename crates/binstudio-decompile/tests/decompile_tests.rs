@@ -909,3 +909,127 @@ fn test_decompile_switch_on_index_not_jump_target() {
         }
     }
 }
+
+const INCOMING_VALUES_C: &str = r#"
+#include <stdarg.h>
+#include <stdio.h>
+
+struct big { long v[5]; };
+
+__attribute__((noinline)) void log_to(FILE *f, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+}
+
+__attribute__((noinline)) long many(long a, long b, long c, long d, long e, long f, long g,
+                                    long h, long *p) {
+    if (p != 0)
+        return *p + a + h;
+    return b - g;
+}
+
+__attribute__((noinline)) struct big make(long a) {
+    struct big r = {{a, a + 1, a * 3, a ^ 5, a - 9}};
+    return r;
+}
+
+int main(int argc, char **argv) {
+    long x = argc;
+    log_to(stderr, "%s %f\n", argv[0], 1.5);
+    struct big b = make(x);
+    return (int)(many(x, 2, 3, 4, 5, 6, 7, 8, argc > 1 ? &x : 0) + b.v[2]);
+}
+"#;
+
+/// Values a function receives outside its register parameters keep their source. Arguments the
+/// caller passed on the stack are parameters (they printed as `0`, so `if (p != 0)` became
+/// `if (0 != 0)` with reads through a null pointer). A register read before it is written that
+/// the calling convention gives no meaning (`al` in a SysV variadic function, the arm64 indirect
+/// result register `x8`) prints as `in_<reg>`, declared with a warning (it printed as `0`).
+#[test]
+fn test_decompile_incoming_stack_args_and_entry_registers() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("incoming_values.c");
+    std::fs::write(&src, INCOMING_VALUES_C).unwrap();
+    let print_c = std::env::var("BINSTUDIO_PRINT_DEC").is_ok();
+
+    let mut configs: Vec<(&str, String, Vec<&str>)> =
+        vec![("native_o2", "clang".to_string(), vec!["-O2"])];
+    if let Some(cc) = find_x86_64_compiler() {
+        // `-fcf-protection` starts each function with `endbr64`, as Ubuntu's GCC does by default.
+        configs.push(("x64_o2", cc, vec!["-O2", "-fcf-protection"]));
+    }
+
+    for (tag, cc, flags) in configs {
+        let bin = dir.path().join(format!("incoming_{tag}"));
+        let st = Command::new(&cc)
+            .args(&flags)
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .status()
+            .expect("compile incoming values fixture");
+        assert!(st.success(), "{cc} {tag} failed");
+        let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+        let x86 = idx.arch == BinaryArch::X86_64;
+
+        let dec = decompile_function(&idx, find_func(&idx, "many")).unwrap();
+        if print_c {
+            eprintln!("=== {tag} many ===\n{}\n", dec.c_code);
+        }
+        let sig = dec.c_code.lines().find(|l| l.contains("many(")).unwrap();
+        assert!(
+            sig.contains("arg8)"),
+            "{tag} many: nine parameters, the last three on the stack on x86-64 and the last one on arm64: {sig}\n{}",
+            dec.c_code
+        );
+        assert!(
+            dec.c_code.contains("arg8 != 0") || dec.c_code.contains("arg8 == 0"),
+            "{tag} many: the null test is on the stack argument:\n{}",
+            dec.c_code
+        );
+        assert!(
+            !dec.c_code.contains("0 != 0") && !dec.c_code.contains("*)0"),
+            "{tag} many: no constant test and no read through a null pointer:\n{}",
+            dec.c_code
+        );
+        assert!(dec.warnings.is_empty(), "{tag} many: {:?}", dec.warnings);
+        check_clang_syntax(dir.path(), tag, &dec.c_code, "many");
+
+        if x86 {
+            let dec = decompile_function(&idx, find_func(&idx, "log_to")).unwrap();
+            if print_c {
+                eprintln!("=== {tag} log_to ===\n{}\n", dec.c_code);
+            }
+            assert!(
+                dec.c_code.contains(
+                    " in_rax; /* WARNING: reads rax before writing it, and it is not a parameter"
+                ) && dec.c_code.contains("(in_rax & 255"),
+                "{tag} log_to: the variadic `al` test reads rax on entry:\n{}",
+                dec.c_code
+            );
+            assert!(
+                !dec.c_code.contains("(0 & 255"),
+                "{tag} log_to: `al` is not 0:\n{}",
+                dec.c_code
+            );
+            assert_eq!(dec.warnings.len(), 1, "{tag} log_to: {:?}", dec.warnings);
+        } else {
+            let dec = decompile_function(&idx, find_func(&idx, "make")).unwrap();
+            if print_c {
+                eprintln!("=== {tag} make ===\n{}\n", dec.c_code);
+            }
+            assert!(
+                dec.c_code.contains(
+                    " in_x8; /* WARNING: reads x8 before writing it, and it is not a parameter"
+                ),
+                "{tag} make: the result is stored through x8 as it was on entry:\n{}",
+                dec.c_code
+            );
+            assert_eq!(dec.warnings.len(), 1, "{tag} make: {:?}", dec.warnings);
+            check_clang_syntax(dir.path(), tag, &dec.c_code, "make");
+        }
+    }
+}

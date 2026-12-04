@@ -346,6 +346,23 @@ impl AbiProfile {
     pub fn is_reserved(&self, reg: u16) -> bool {
         self.reserved_reg == Some(reg)
     }
+
+    /// The parameter index of the argument the caller passed on the stack at `off` bytes above the
+    /// stack pointer on entry, when `off` starts one of the first 32 eight-byte argument slots.
+    /// Stack arguments follow the register arguments; on x86-64 they sit above the return address
+    /// and, on Win64, the four-slot home area. Darwin packs arguments smaller than eight bytes
+    /// more tightly than this; those are not mapped.
+    pub fn stack_param_index(&self, off: i64) -> Option<u16> {
+        let base = match self.kind {
+            AbiKind::SysVAmd64 | AbiKind::Win64 => 8 + i64::from(self.shadow_space_bytes),
+            AbiKind::Aapcs64 | AbiKind::DarwinArm64 => 0,
+        };
+        let rel = off.checked_sub(base)?;
+        if rel < 0 || rel % 8 != 0 || rel / 8 >= 32 {
+            return None;
+        }
+        Some(self.arg_regs.len() as u16 + (rel / 8) as u16)
+    }
 }
 
 #[cfg(test)]
@@ -356,6 +373,8 @@ mod tests {
     fn test_four_abi_profiles() {
         let darwin = AbiProfile::for_binary(BinaryArch::Arm64, BinaryFormat::MachO);
         assert_eq!(darwin.kind, AbiKind::DarwinArm64);
+        assert_eq!(darwin.stack_param_index(0), Some(8));
+        assert_eq!(darwin.stack_param_index(4), None);
         assert!(darwin.variadic_on_stack);
         assert_eq!(darwin.reserved_reg, Some(18));
         assert_eq!(darwin.fp_arg_regs.len(), 8);

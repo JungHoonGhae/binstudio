@@ -21,6 +21,11 @@ pub enum SsaOp {
     Param(u16),
     FpParam(u16),
     InitialSaved(u16),
+    /// The value a general-purpose register has on entry when the calling convention gives it no
+    /// meaning (it is not a parameter and not callee-saved), read before the function writes it:
+    /// for example `al` in a SysV variadic function, or `x8`, the indirect result pointer on
+    /// arm64. Unknown, but not undefined.
+    EntryValue(u16),
     Const(u64, Width),
     Const128 {
         lo: u64,
@@ -543,7 +548,14 @@ impl BraunBuilder {
                 let preds = &ssa.blocks[cur_bb.0 as usize].preds;
                 if preds.is_empty() {
                     let addr = ssa.blocks[cur_bb.0 as usize].start_va;
-                    let undef = ssa.new_value(cur_bb, addr, width, SsaOp::Undef);
+                    // Read before any write on the way from the function's entry: the register's
+                    // value on entry. Parameters and callee-saved registers are bound there already.
+                    let op = if cur_bb == BlockId(0) && var < REG_FLAGS as u32 {
+                        SsaOp::EntryValue(var as u16)
+                    } else {
+                        SsaOp::Undef
+                    };
+                    let undef = ssa.new_value(cur_bb, addr, width, op);
                     self.write_var(var, cur_bb, undef);
                     break undef;
                 }
@@ -2523,6 +2535,15 @@ fn promote_stack_slots(
     let rpo = ssa.rpo.clone();
     let mut visited = FxHashSet::default();
 
+    // A slot in the caller's argument area holds, until this function writes it, an argument
+    // passed on the stack.
+    let mut stack_params: FxHashMap<i64, ValueId> = FxHashMap::default();
+    for (&off, &var) in &off_to_var {
+        if let Some(p) = incoming_stack_param(ssa, abi, &mut stack_params, off) {
+            builder.write_var(var, BlockId(0), p);
+        }
+    }
+
     for &bb in &rpo {
         if !off_to_var.is_empty() {
             let preds = ssa.blocks[bb.0 as usize].preds.clone();
@@ -2565,18 +2586,25 @@ fn promote_stack_slots(
                             ssa.values[sid.0 as usize].op = SsaOp::Copy(loaded_val);
                             continue;
                         }
-                        if local_only_offs.contains(&off) {
-                            let loaded = local_vals.get(&off).copied().unwrap_or_else(|| {
-                                let insn_addr = ssa.values[sid.0 as usize].addr;
-                                ssa.new_value(bb, insn_addr, width, SsaOp::Undef)
-                            });
+                        let local = local_only_offs.contains(&off);
+                        if local || never_stored_offs.contains(&off) {
+                            let loaded = match local_vals.get(&off) {
+                                Some(&v) => v,
+                                None => {
+                                    // Not written yet: the caller's value, if this is the entry
+                                    // block or the function never writes the slot.
+                                    let from_caller = (!local || bb == BlockId(0))
+                                        .then(|| {
+                                            incoming_stack_param(ssa, abi, &mut stack_params, off)
+                                        })
+                                        .flatten();
+                                    from_caller.unwrap_or_else(|| {
+                                        let insn_addr = ssa.values[sid.0 as usize].addr;
+                                        ssa.new_value(bb, insn_addr, width, SsaOp::Undef)
+                                    })
+                                }
+                            };
                             ssa.values[sid.0 as usize].op = SsaOp::Copy(loaded);
-                            continue;
-                        }
-                        if never_stored_offs.contains(&off) {
-                            let insn_addr = ssa.values[sid.0 as usize].addr;
-                            let undef = ssa.new_value(bb, insn_addr, width, SsaOp::Undef);
-                            ssa.values[sid.0 as usize].op = SsaOp::Copy(undef);
                             continue;
                         }
                     }
@@ -2594,6 +2622,22 @@ fn promote_stack_slots(
             builder.seal_block(bb, ssa);
         }
     }
+}
+
+/// The `Param` for the stack argument at `off`, created once per slot in the entry block.
+fn incoming_stack_param(
+    ssa: &mut SsaFunc,
+    abi: &AbiProfile,
+    made: &mut FxHashMap<i64, ValueId>,
+    off: i64,
+) -> Option<ValueId> {
+    let idx = abi.stack_param_index(off)?;
+    let start = ssa.start_va;
+    Some(
+        *made
+            .entry(off)
+            .or_insert_with(|| ssa.new_value(BlockId(0), start, Width::B64, SsaOp::Param(idx))),
+    )
 }
 
 fn collect_pre_call_stack_args(
@@ -2784,7 +2828,7 @@ fn recover_calls_and_abi(
                     let r = ssa.resolve(a);
                     let is_passthrough = matches!(
                         ssa.values[r.0 as usize].op,
-                        SsaOp::Undef | SsaOp::InitialSaved(_)
+                        SsaOp::Undef | SsaOp::EntryValue(_) | SsaOp::InitialSaved(_)
                     ) || matches!(ssa.values[r.0 as usize].op, SsaOp::Param(p) if p as usize == i && i > 0);
                     if is_passthrough && i >= 1 {
                         break;
@@ -2795,7 +2839,7 @@ fn recover_calls_and_abi(
                     let idx = recovered_args.len() - 1;
                     let uninit = matches!(
                         ssa.values[last.0 as usize].op,
-                        SsaOp::Undef | SsaOp::InitialSaved(_)
+                        SsaOp::Undef | SsaOp::EntryValue(_) | SsaOp::InitialSaved(_)
                     ) || matches!(ssa.values[last.0 as usize].op, SsaOp::Param(p) if p as usize == idx && idx >= 1);
                     if uninit {
                         recovered_args.pop();
@@ -2930,7 +2974,7 @@ fn recover_calls_and_abi(
         let gp_is_explicit = !void_calls.contains(&gp_r)
             && !matches!(
                 ssa.values[gp_r.0 as usize].op,
-                SsaOp::Undef | SsaOp::InitialSaved(_) | SsaOp::Param(_)
+                SsaOp::Undef | SsaOp::EntryValue(_) | SsaOp::InitialSaved(_) | SsaOp::Param(_)
             )
             && (!non_ret_uses.contains(&gp_r) || non_store_addr_uses.contains(&gp_r))
             && !is_undef_plus_stored_phi(ssa, gp_r, &stored_vals);
@@ -2944,7 +2988,7 @@ fn recover_calls_and_abi(
             let fp_is_explicit = !void_calls.contains(&fp_r)
                 && !matches!(
                     ssa.values[fp_r.0 as usize].op,
-                    SsaOp::Undef | SsaOp::InitialSaved(_)
+                    SsaOp::Undef | SsaOp::EntryValue(_) | SsaOp::InitialSaved(_)
                 )
                 && (!matches!(ssa.values[fp_r.0 as usize].op, SsaOp::FpParam(0))
                     || fp_caller_ok == Some(true))
@@ -3028,12 +3072,18 @@ fn recover_calls_and_abi(
 
 fn is_undef_plus_stored_phi(ssa: &SsaFunc, v: ValueId, stored_vals: &FxHashSet<ValueId>) -> bool {
     if let SsaOp::Phi { incoming, .. } = &ssa.values[v.0 as usize].op {
-        let has_undef = incoming
-            .iter()
-            .any(|&(_, iv)| matches!(ssa.values[ssa.resolve(iv).0 as usize].op, SsaOp::Undef));
+        let has_undef = incoming.iter().any(|&(_, iv)| {
+            matches!(
+                ssa.values[ssa.resolve(iv).0 as usize].op,
+                SsaOp::Undef | SsaOp::EntryValue(_)
+            )
+        });
         let all_def_stored = incoming.iter().all(|&(_, iv)| {
             let r = ssa.resolve(iv);
-            matches!(ssa.values[r.0 as usize].op, SsaOp::Undef) || stored_vals.contains(&r)
+            matches!(
+                ssa.values[r.0 as usize].op,
+                SsaOp::Undef | SsaOp::EntryValue(_)
+            ) || stored_vals.contains(&r)
         });
         return has_undef && all_def_stored;
     }
@@ -3252,7 +3302,8 @@ fn mark_live_values(ssa: &mut SsaFunc) {
             | SsaOp::StackAddr(_)
             | SsaOp::GlobalAddr(_)
             | SsaOp::Intrinsic(_)
-            | SsaOp::Undef => {}
+            | SsaOp::Undef
+            | SsaOp::EntryValue(_) => {}
         }
     }
 
