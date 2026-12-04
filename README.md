@@ -3,14 +3,14 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
-  <img alt="BinStudio: Understand any compiled binary in seconds" src="assets/banner-light.svg" width="100%" />
+  <img alt="BinStudio: Open large compiled binaries in milliseconds and read them with your AI agent" src="assets/banner-light.svg" width="100%" />
 </picture>
 
-# Understand compiled binaries in milliseconds
+# Open large compiled binaries in milliseconds and read them with your AI agent
 
 Turn compiled macOS, Linux, and Windows executables into readable C and visual control flow right on your desktop, and let Claude Code, Codex, or Cursor rename functions and explain code live on screen in 1 frame.
 
-v0.1 decompiles ARM64 and x86_64 executables in Mach-O, ELF, and PE format, but on optimized code, C++, and Rust its C is less accurate than Ghidra's, IDA's, or Kuna's, and types, call arguments, or control flow can be wrong ([side-by-side comparison](docs/comparison.md)). It is built for a fast first look at large binaries with AI agents annotating live; check the functions that matter against the disassembly or another decompiler.
+v0.1 decompiles ARM64 and x86_64 executables in Mach-O, ELF, and PE format. On optimized, stripped C and C++ binaries its C is less accurate than Ghidra's and Kuna's, and types, call arguments, or control flow can be wrong without a warning; on the one Rust function tested it did better than both, and IDA has not been tested ([side-by-side comparison](docs/comparison.md)). It is built for a fast first look at large binaries with AI agents annotating live; check the functions that matter against the disassembly or another decompiler.
 
 > v0.1.0 (`rust-toolchain.toml` = `1.95.0`). Prebuilt binaries for macOS (Apple silicon), Linux (x86_64), and Windows (x86_64) are on the [Releases](https://github.com/JungHoonGhae/binstudio/releases) page.
 
@@ -160,7 +160,7 @@ BinStudio focuses on doing one job fast and cleanly, complementing other tools r
 
 - **Scope in v0.1**: Targets compiled `ARM64` and `x86_64` binaries in Mach-O (macOS), ELF (Linux), and PE (Windows) formats. Heavy obfuscation, packing, and complex C++ virtual class recovery are intentionally outside v0.1 parity goals.
 - **With REA**: REA excels at headless, cross-ecosystem agent workflows spanning JavaScript bundles, Android APKs, web apps, and broad firmware targets. **BinStudio** is the zero-Java, 60fps native desktop workbench for compiled executables where humans and AI agents share the exact same live view and see every rename or note appear in 1 frame.
-- **With Ghidra**: Ghidra brings decades of processor modules, deep C++ class tooling, and mature community plugins, and its decompiler output is more accurate than BinStudio's on optimized code ([comparison](docs/comparison.md)). **BinStudio** complements it when you want instant cold startup without a JVM, tiny RAM usage, and live side-by-side collaboration with AI coding agents.
+- **With Ghidra**: Ghidra brings decades of processor modules, deep C++ class tooling, and mature community plugins, and its decompiler output is more accurate than BinStudio's on optimized code ([comparison](docs/comparison.md)). **BinStudio** complements it when you want cold startup in milliseconds without a JVM, less memory than Ghidra for loading and indexing (decompiling the 50 largest functions of a 135 MiB binary still peaks at 1,982 MiB), and live side-by-side collaboration with AI coding agents.
 
 ## Speed and memory
 
@@ -237,6 +237,8 @@ Scored by `binstudio-oracle` against `42` stripped binaries (`366` functions acr
 | `cyclomatic_ratio_median` | 0.95..1.15 | **1.0000** | <= 1.35 | **1.0000** |
 | `c_syntax_validity_rate` | 1.00 | **1.0000** | 1.00 | **1.0000** |
 | `placeholder_failures` | 0 | **0** | 0 | **0** |
+
+These scores are measured on the project's own corpus of seven small C programs, and third-party optimized binaries show lower accuracy, including output that is wrong without a warning ([docs/comparison.md](docs/comparison.md)).
 
 ```sh
 cargo build --release -p binstudio-oracle -p binstudio-cli --locked

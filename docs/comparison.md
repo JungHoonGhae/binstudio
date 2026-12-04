@@ -72,7 +72,7 @@ Where the time goes, medians of the same runs (Kuna does not report a split):
 
 **The machine was not idle.** Other work running on this machine, not part of this comparison, kept the 1-minute load average between 4.3 and 8.2 on 16 logical CPUs during the runs (recorded before and after every run in `results.json`). For the same tool and binary, the slowest of the three timed runs was up to 18% slower than the fastest for Ghidra and Kuna, and up to 71% for BinStudio, whose runs take less than 0.1 s, so that scheduling noise from the other work is a large share of each run.
 
-**The ripgrep row was measured twice.** From about 07:25 to 07:38 UTC, a load generator started by other work on this machine held all 16 cores. It overlapped the last ripgrep Ghidra run of the first pass and all of the ripgrep `-noanalysis` and Kuna runs, which ran with the load average between 88 and 99. That whole row was discarded and measured again from about 07:46 UTC, after the load generator had stopped; the first pass is in the history of `results.json` (commit `8bc958f`). The other four binaries were measured between about 07:10 and 07:20 UTC, before the load generator started.
+**The ripgrep row was measured twice.** From about 07:25 to 07:38 UTC, a load generator started by other work on this machine held all 16 cores. It overlapped the last ripgrep Ghidra run of the first pass and all of the ripgrep `-noanalysis` and Kuna runs, which ran with the load average between 88 and 99. That whole row was discarded and measured again from about 07:46 UTC, after the load generator had stopped; the first pass is in the history of `results.json` (commit [`8bc958f`](https://github.com/JungHoonGhae/binstudio/commit/8bc958f977cb37d21c885ee5c2e1296bfe681af2)). The other four binaries were measured between about 07:10 and 07:20 UTC, before the load generator started.
 
 What each column does, which is not the same amount of work:
 
@@ -83,7 +83,7 @@ What each column does, which is not the same amount of work:
 
 ## How the functions were chosen
 
-The selection was committed in [`benchmarks/comparison/cases.json`](../benchmarks/comparison/cases.json) (commit `5f25275`) before BinStudio, Ghidra, or Kuna was run on any of these addresses. No function was added, dropped, or swapped after the outputs were seen. The only record of this order is the commit history: the branch was first pushed after the runs, so there is no public timestamp from before them. The rule, as committed:
+The selection was committed in [`benchmarks/comparison/cases.json`](../benchmarks/comparison/cases.json) (commit [`5f25275`](https://github.com/JungHoonGhae/binstudio/commit/5f25275b6c1ab00f78a8363535ca1a28c2586aa0)) before BinStudio, Ghidra, or Kuna was run on any of these addresses. No function was added, dropped, or swapped after the outputs were seen. The only record of this order is the commit history: the branch was first pushed after the runs, so there is no public timestamp from before them. The rule, as committed:
 
 > Binaries: public, optimized, symbol-stripped release builds, one per container, compiler, and language combination that BinStudio v0.1 claims: Mach-O arm64e (Apple clang, C), ELF x86_64 (GCC, C, static), ELF x86_64 (GCC, C++), PE x86_64 (MSVC, C++), ELF x86_64 (rustc, Rust).
 >
@@ -97,7 +97,7 @@ The selection was committed in [`benchmarks/comparison/cases.json`](../benchmark
 
 `locate.py` in the rule is now the `locate` step of `compare.py`; nothing else in the rule changed.
 
-One label was wrong in that commit and was corrected afterwards in its own commit (`8f59e5e`): the function at `0x41b790` in ninja is `StatusPrinter::PrintStatus` with `StatusPrinter::FormatProgressStatus` inlined into it, not `FormatProgressStatus` itself. Only the label and the source line changed; the address, size, and features are the ones that were committed first.
+One label was wrong in that commit and was corrected afterwards in its own commit ([`8f59e5e`](https://github.com/JungHoonGhae/binstudio/commit/8f59e5e512b2a21b91bf191c46b891cd23426dd5)): the function at `0x41b790` in ninja is `StatusPrinter::PrintStatus` with `StatusPrinter::FormatProgressStatus` inlined into it, not `FormatProgressStatus` itself. Only the label and the source line changed; the address, size, and features are the ones that were committed first.
 
 The `locate` step of `compare.py` checks every address without trusting any of the compared tools: it finds the anchor string in the file, finds the instructions that reference it with `objdump -d`, and checks that they fall in an unwind-table entry (`.eh_frame`, `.pdata`, or `LC_FUNCTION_STARTS`) that starts at the listed address and has the listed size.
 
@@ -1455,7 +1455,7 @@ These are reported, not fixed, in this change. Each one is visible in the output
 
 ## What this comparison does not show
 
-- **IDA (Hex-Rays) was not tested.** We have no license on this machine. The README calls BinStudio's output weaker than IDA's as well; that is our expectation, not a measurement.
+- **IDA (Hex-Rays) was not tested.** We have no license on this machine, so this page says nothing about how BinStudio compares with it.
 - **Eleven functions are a small sample.** They were chosen by a fixed rule to cover common shapes, not to be representative of all code. A different set could change the totals, though not, we expect, the ordering.
 - **The verdicts are one reviewer's reading.** For the large functions only the named parts were checked line by line. The raw outputs are regenerated by the script so anyone can check the rest.
 - **The macOS binary depends on the macOS build.** Other macOS versions ship a different `/usr/bin/sqlite3`; the script refuses to use a file with a different hash.
