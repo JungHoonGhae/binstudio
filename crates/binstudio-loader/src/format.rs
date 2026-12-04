@@ -950,6 +950,72 @@ fn parse_elf<'data>(raw: &'data [u8]) -> Result<ParsedBinary<'data>, LoaderError
     })
 }
 
+/// One x64 `RUNTIME_FUNCTION`: code range and `UNWIND_INFO` location, all as RVAs.
+#[derive(Clone, Copy, Debug)]
+struct PdataEntry {
+    begin: u32,
+    end: u32,
+    unwind: u32,
+}
+
+/// `UNWIND_INFO` flag of an entry that continues another function's code.
+const UNW_FLAG_CHAININFO: u8 = 0x4;
+
+/// Returns the begin RVA of the entry that `unwind_info` continues, when it has `UNW_FLAG_CHAININFO`.
+fn chained_parent(unwind_info: &[u8]) -> Option<u32> {
+    let (&ver_flags, rest) = unwind_info.split_first()?;
+    if (ver_flags >> 3) & UNW_FLAG_CHAININFO == 0 {
+        return None;
+    }
+    // The parent RUNTIME_FUNCTION follows the unwind codes, padded to an even number of 2-byte slots.
+    let codes = usize::from(*rest.get(1)?);
+    let at = 4 + 2 * (codes + (codes & 1));
+    let begin = unwind_info.get(at..at + 4)?;
+    Some(u32::from_le_bytes([begin[0], begin[1], begin[2], begin[3]]))
+}
+
+/// Folds chained `.pdata` entries into the function they continue; returns one `(begin, end)` RVA range per function.
+///
+/// MSVC describes one function with several entries (for example when it shrink-wraps the prologue); every entry
+/// after the first carries `UNW_FLAG_CHAININFO` and names the entry it continues. Seeding each entry as its own
+/// function cut the real function short and made it look as if it never returned. A chained entry that does not
+/// start where its function's code so far ends stays its own range, because a function record holds one range.
+fn fold_chained_pdata<'a>(
+    entries: &[PdataEntry],
+    unwind_at: impl Fn(u32) -> Option<&'a [u8]>,
+) -> Vec<(u32, u32)> {
+    let by_begin: FxHashMap<u32, PdataEntry> = entries.iter().map(|e| (e.begin, *e)).collect();
+    let root_of = |entry: &PdataEntry| {
+        let mut cur = *entry;
+        for _ in 0..32 {
+            match unwind_at(cur.unwind)
+                .and_then(chained_parent)
+                .and_then(|p| by_begin.get(&p))
+            {
+                Some(parent) if parent.begin != cur.begin => cur = *parent,
+                _ => break,
+            }
+        }
+        cur.begin
+    };
+
+    let mut sorted = entries.to_vec();
+    sorted.sort_unstable_by_key(|e| e.begin);
+    let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(sorted.len());
+    let mut range_of_root: FxHashMap<u32, usize> = FxHashMap::default();
+    for e in &sorted {
+        let root = root_of(e);
+        match range_of_root.get(&root) {
+            Some(&i) if root != e.begin && ranges[i].1 == e.begin => ranges[i].1 = e.end,
+            _ => {
+                range_of_root.entry(e.begin).or_insert(ranges.len());
+                ranges.push((e.begin, e.end));
+            }
+        }
+    }
+    ranges
+}
+
 fn parse_pe<'data>(
     raw: &'data [u8],
     pdb_override: Option<&Path>,
@@ -1015,20 +1081,28 @@ fn parse_pe<'data>(
         if let Some(exc_bytes) = section_table.pe_data_at(raw, rva) {
             let slice = &exc_bytes[..dir_size.min(exc_bytes.len())];
             let entry_size = std::mem::size_of::<pe::ImageRuntimeFunctionEntry>();
+            let mut entries = Vec::with_capacity(slice.len() / entry_size);
             for chunk in slice.chunks_exact(entry_size) {
                 let begin = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 let end = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                let unwind = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
                 if begin == 0 || end <= begin {
                     continue;
                 }
-                let start_va = image_base + u64::from(begin);
-                let end_va = image_base + u64::from(end);
                 metrics.pdata_entry_count += 1;
+                entries.push(PdataEntry { begin, end, unwind });
+            }
+            let ranges = if arch == BinaryArch::X86_64 {
+                fold_chained_pdata(&entries, |rva| section_table.pe_data_at(raw, rva))
+            } else {
+                entries.iter().map(|e| (e.begin, e.end)).collect()
+            };
+            for (begin, end) in ranges {
                 upsert_seed(
                     &mut seeds,
                     &mut seed_idx,
-                    start_va,
-                    Some(end_va),
+                    image_base + u64::from(begin),
+                    Some(image_base + u64::from(end)),
                     None,
                     SeedSource::Pdata,
                 );

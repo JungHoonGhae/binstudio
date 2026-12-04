@@ -364,6 +364,49 @@ fn test_pe_x86_64_pdata_iat_eat_loader() {
 }
 
 #[test]
+fn test_pe_chained_pdata_entry_continues_its_function() {
+    let mut img = build_synthetic_pe64();
+    // One function in two .pdata entries, as MSVC emits when it splits a function's unwind description:
+    // 0x1000: push rbx; mov eax, ecx; nop | 0x1004: add eax, edx; pop rbx; ret
+    img[0x1000..0x1008].copy_from_slice(&[0x53, 0x89, 0xc8, 0x90, 0x01, 0xd0, 0x5b, 0xc3]);
+    // Exception directory: three RUNTIME_FUNCTION entries.
+    let pe_off = 0x80usize;
+    let exc_dir = pe_off + 4 + 20 + 112 + 3 * 8;
+    img[exc_dir + 4..exc_dir + 8].copy_from_slice(&36u32.to_le_bytes());
+    let entries: [(u32, u32, u32); 3] = [
+        (0x1000, 0x1004, 0x2500),
+        (0x1004, 0x1008, 0x2520),
+        (0x1010, 0x1026, 0x2510),
+    ];
+    for (i, (begin, end, unwind)) in entries.iter().enumerate() {
+        let at = 0x2400 + i * 12;
+        img[at..at + 4].copy_from_slice(&begin.to_le_bytes());
+        img[at + 4..at + 8].copy_from_slice(&end.to_le_bytes());
+        img[at + 8..at + 12].copy_from_slice(&unwind.to_le_bytes());
+    }
+    // 0x2500: version 1, no flags, prolog 1, one code: UWOP_PUSH_NONVOL rbx at offset 1.
+    img[0x2500..0x2506].copy_from_slice(&[0x01, 0x01, 0x01, 0x00, 0x01, 0x30]);
+    // 0x2520: version 1 with UNW_FLAG_CHAININFO, no codes, then the RUNTIME_FUNCTION it continues.
+    img[0x2520..0x2524].copy_from_slice(&[0x21, 0x00, 0x00, 0x00]);
+    img[0x2524..0x2528].copy_from_slice(&0x1000u32.to_le_bytes());
+    img[0x2528..0x252c].copy_from_slice(&0x1004u32.to_le_bytes());
+    img[0x252c..0x2530].copy_from_slice(&0x2500u32.to_le_bytes());
+
+    let idx = BinaryIndex::from_bytes(img).unwrap();
+    assert_eq!(idx.metrics.pdata_entry_count, 3);
+    let (fid, rec) = idx.function_by_va(0x0001_4000_1000).unwrap();
+    assert_eq!(
+        rec.end_va, 0x0001_4000_1008,
+        "the chained entry must extend the function it continues"
+    );
+    assert!(
+        idx.function_by_va(0x0001_4000_1004).is_none(),
+        "a chained entry is not a function of its own"
+    );
+    assert_eq!(idx.find_function(0x0001_4000_1006), Some(fid));
+}
+
+#[test]
 fn test_lazy_demangling_toolchains_and_swift_tag() {
     assert_eq!(detect_symbol_lang("main"), SymbolLang::Plain);
 
