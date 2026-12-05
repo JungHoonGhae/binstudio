@@ -307,16 +307,20 @@ fn is_readonly_pool_va(index: &BinaryIndex, va: u64) -> bool {
 
 /// The import a Mach-O slot is bound to, when the program does not write the slot: it is in
 /// read-only data or in a GOT (`__got`, `__auth_got`), so dyld's write of the import's address
-/// is the slot's value for good. A slot in other writable data (a table of function pointers in
-/// `__DATA`) can be changed later, like any other writable data.
+/// is the slot's value for good. An Objective-C class reference (`__objc_classrefs`,
+/// `__objc_superrefs`) is writable, but the runtime only points it at the class it names. A slot
+/// in other writable data (a table of function pointers in `__DATA`) can be changed later, like
+/// any other writable data.
 pub fn readonly_bound_import(index: &BinaryIndex, va: u64) -> Option<&str> {
     if index.format != BinaryFormat::MachO {
         return None;
     }
     let name = index.imports_by_got_va.get(&va)?;
     let in_got = index.sections.iter().any(|s| {
-        (s.name == "__got" || s.name == "__auth_got")
-            && va >= s.va
+        matches!(
+            s.name.as_str(),
+            "__got" | "__auth_got" | "__objc_classrefs" | "__objc_superrefs"
+        ) && va >= s.va
             && va < s.va.saturating_add(s.file_size as u64)
     });
     (in_got || is_readonly_pool_va(index, va)).then_some(name.as_str())
