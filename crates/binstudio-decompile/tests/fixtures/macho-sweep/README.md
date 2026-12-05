@@ -19,7 +19,7 @@ and decompiled with:
 | [#55](https://github.com/JungHoonGhae/binstudio/issues/55) | `call-clobber/` | `get_or_trap`, `get_or_default` (`second_return.c`, both arches); `parse_or_minus_one` (`swift_error.c`); `big_frame` (`stack_probe.c`, both arches, a call that preserves every register) | registers a call clobbers keep their values from before the call |
 | [#56](https://github.com/JungHoonGhae/binstudio/issues/56) | `chained-fixups/` | `make_array`, `greeting`, `objc_msgSend$count` (`import_data.m`); `get_greeting`, `call_answer` (`rebase.c` with `rebase_table.c`) | arm64 chained fixups are not applied |
 | [#57](https://github.com/JungHoonGhae/binstudio/issues/57) | `swift-registers/` | `ctx_field`, `ctx_pass`, `may_fail`, `async_step` (`swift_registers.c`); `call_super` (`self_store.c`); both arches | Swift's parameter registers are treated as callee-saved |
-| [#58](https://github.com/JungHoonGhae/binstudio/issues/58) | `chained-fixups/` | `greeting` (`import_data.m`) | imported data symbols are never declared |
+| [#58](https://github.com/JungHoonGhae/binstudio/issues/58) | `chained-fixups/`, `import-names/` | `greeting`, `make_array` (`import_data.m`); `release_with`, `err_stream` (`import_values.c`); `make_list` (`class_ref.m`, both arches) | imported data symbols are never declared |
 | [#59](https://github.com/JungHoonGhae/binstudio/issues/59) | `export-struct/` | `export-c` of the binary | the export-c header uses each function's own `struct struct_0` |
 | [#60](https://github.com/JungHoonGhae/binstudio/issues/60) | `swift-name/` | `export-c` of the binary | the `[swift] ` tag is kept in C names |
 | [#61](https://github.com/JungHoonGhae/binstudio/issues/61) | `landing-pad/` | `guarded` | exception landing pads are dropped without a warning |
@@ -33,5 +33,8 @@ Builds that differ from the default:
 - `chained-fixups/`: `clang -O2 -arch arm64 -fobjc-arc -framework Foundation import_data.m -o import_data`
   and `clang -O2 -arch arm64 rebase.c rebase_table.c -o rebase`. Both are linked without
   `-Wl,-undefined,dynamic_lookup`, which makes ld use bind opcodes instead of chained fixups.
+- `import-names/`: `import_values.c` is linked without `-Wl,-undefined,dynamic_lookup`, and
+  `clang -O2 -arch arm64 -mmacosx-version-min=11.0 -fobjc-arc -fno-objc-msgsend-selector-stubs
+  -framework Foundation class_ref.m -o class_ref` keeps the class reference in `__DATA`.
 - `landing-pad/`: `clang++` instead of `clang`.
 - `dyld-info/`: `clang -arch x86_64 -mmacosx-version-min=10.13 got_calls.s -o got_calls`.

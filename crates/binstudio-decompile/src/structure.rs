@@ -3422,6 +3422,41 @@ impl<'a> StructCtx<'a> {
             });
         }
 
+        // An import printed by name as a value is its address, read from the slot dyld binds to
+        // it. Declare it as an array of bytes, whose name is its address, or as a function where
+        // this function also calls it by name (#58).
+        let called: FxHashSet<String> = self
+            .ssa
+            .values
+            .iter()
+            .filter_map(|v| match &v.op {
+                SsaOp::Call {
+                    target,
+                    callee: None,
+                    ..
+                } => Some(self.call_name(target)),
+                _ => None,
+            })
+            .collect();
+        let imports: BTreeSet<String> = self
+            .ssa
+            .values
+            .iter()
+            .filter_map(|v| match v.op {
+                SsaOp::Load { addr, width } => self.bound_import_name(addr, width),
+                _ => None,
+            })
+            .filter(|name| used_vars.contains(name))
+            .collect();
+        for name in imports {
+            let text = if called.contains(&name) {
+                format!("int {name}();")
+            } else {
+                format!("extern uint8_t {name}[];")
+            };
+            out_lines.push(DecompiledLine { text, rva: None });
+        }
+
         if let Some(plate) = self.overlay.comment(self.ssa.start_va) {
             out_lines.push(DecompiledLine {
                 text: format!("// {plate}"),

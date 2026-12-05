@@ -2517,6 +2517,90 @@ fn test_decompile_arm64_fp_callee_saves_are_not_locals() {
     );
 }
 
+/// An import printed by name as a value is its address, and the C must declare the name (#58):
+/// as an array of bytes, whose name is its address, or as a function where the same function
+/// also calls it. A class read from a writable `__objc_classrefs` slot is the class. Each output
+/// is checked with the flags of the sweep, which accept calls without a prototype and integer
+/// conversions but not undeclared names.
+#[test]
+fn test_decompile_imported_names_used_as_values_are_declared() {
+    if !cfg!(target_os = "macos") {
+        eprintln!("skipping: the reproducers are linked against the macOS SDK");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let print_c = std::env::var("BINSTUDIO_PRINT_DEC").is_ok();
+    let values_src = macho_sweep_fixture("import-names/import_values.c");
+    let class_src = macho_sweep_fixture("import-names/class_ref.m");
+    let mut cases = vec![(
+        build_macho_fixture(
+            dir.path(),
+            "import_values",
+            &["-O2", "-arch", "arm64", values_src.to_str().unwrap()],
+        ),
+        vec![
+            ("release_with", "int free();"),
+            ("err_stream", "extern uint8_t __stderrp[];"),
+        ],
+    )];
+    for arch in ["arm64", "x86_64"] {
+        let bin = build_macho_fixture(
+            dir.path(),
+            &format!("class_ref_{arch}"),
+            &[
+                "-O2",
+                "-arch",
+                arch,
+                "-mmacosx-version-min=11.0",
+                "-fobjc-arc",
+                "-fno-objc-msgsend-selector-stubs",
+                "-framework",
+                "Foundation",
+                class_src.to_str().unwrap(),
+            ],
+        );
+        cases.push((
+            bin,
+            vec![("make_list", "extern uint8_t OBJC_CLASS_$_NSMutableArray[];")],
+        ));
+    }
+
+    for (bin, funcs) in cases {
+        let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+        for (name, decl) in funcs {
+            let dec = decompile_function(&idx, find_func(&idx, name)).unwrap();
+            if print_c {
+                eprintln!("=== {} {name} ===\n{}\n", bin.display(), dec.c_code);
+            }
+            assert!(
+                dec.c_code.contains(decl) && !dec.c_code.contains("*(const uint64_t *)OBJC"),
+                "{name} declares `{decl}` and uses it by value:\n{}",
+                dec.c_code
+            );
+            let path = dir.path().join(format!("{name}.c"));
+            std::fs::write(&path, format!("#include <stdint.h>\n{}\n", dec.c_code)).unwrap();
+            let out = Command::new("clang")
+                .args([
+                    "-x",
+                    "c",
+                    "-std=gnu11",
+                    "-fsyntax-only",
+                    "-Wno-implicit-function-declaration",
+                    "-Wno-int-conversion",
+                ])
+                .arg(&path)
+                .output()
+                .expect("run clang -fsyntax-only");
+            assert!(
+                out.status.success(),
+                "{name} does not compile:\n{}\n{}",
+                String::from_utf8_lossy(&out.stderr),
+                dec.c_code
+            );
+        }
+    }
+}
+
 /// The reproducer of #76: `lib_<n>.c` defines `n` functions, and `calls_<n>.c` has `n / 10`
 /// functions `get<i>`, each calling ten of them, so the program has `n` imports.
 fn write_import_calls_sources(
