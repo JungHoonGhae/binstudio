@@ -1007,7 +1007,8 @@ fn is_fp_abs_mem_op(index: &BinaryIndex, insn: &Instruction) -> bool {
 fn is_cold_split_of(index: &BinaryIndex, parent_name: &str, target: u64) -> bool {
     if let Some((fid, _)) = index.function_by_va(target) {
         let tname = index.raw_function_name(fid);
-        let p_clean = parent_name.strip_prefix('_').unwrap_or(parent_name);
+        let p_raw = parent_name.strip_prefix("[swift] ").unwrap_or(parent_name);
+        let p_clean = p_raw.strip_prefix('_').unwrap_or(p_raw);
         let t_clean = tname.strip_prefix('_').unwrap_or(tname);
         return t_clean.contains(".cold")
             || t_clean.contains(".unlikely")

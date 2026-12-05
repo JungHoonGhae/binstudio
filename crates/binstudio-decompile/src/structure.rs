@@ -228,7 +228,12 @@ impl<'a> StructCtx<'a> {
         if let Some(ov) = self.overlay.function_name(self.ssa.start_va) {
             return ov.to_string();
         }
-        self.strip_macho_prefix(&self.ssa.name).to_string()
+        let raw = self
+            .ssa
+            .name
+            .strip_prefix("[swift] ")
+            .unwrap_or(&self.ssa.name);
+        self.strip_macho_prefix(raw).to_string()
     }
 
     fn effective_var_name(&self, canonical_id: &str) -> String {
@@ -4927,6 +4932,58 @@ mod tests {
             dec_macho.c_code.contains("caller(") && dec_macho.c_code.contains("printf("),
             "Mach-O must strip single leading underscore on _caller and _printf:\n{}",
             dec_macho.c_code
+        );
+    }
+
+    #[test]
+    fn test_swift_display_tag_stripped_from_c_func_name() {
+        let mut macho_index = dummy_elf();
+        macho_index.format = BinaryFormat::MachO;
+        let low_macho = LowFunc {
+            arch: BinaryArch::Arm64,
+            format: BinaryFormat::MachO,
+            name: "[swift] _$s4demo5twiceyS2iF".to_string(),
+            start_va: 0x401000,
+            end_va: 0x401008,
+            insns: vec![LowInsn {
+                addr: 0x401000,
+                kind: LowInsnKind::Ret,
+            }],
+        };
+        let ssa_macho = lower_to_ssa(low_macho, &macho_index);
+        let dec_macho = decompile_ssa_to_c(0, &ssa_macho, &macho_index, &EmptyOverlay);
+        assert_eq!(dec_macho.name, "$s4demo5twiceyS2iF");
+        assert!(
+            !dec_macho.signature.contains("[swift]")
+                && !dec_macho.c_code.contains("[swift]")
+                && dec_macho.signature.contains("$s4demo5twiceyS2iF("),
+            "Mach-O C output must strip `[swift] _`:\nsig={}\n{}",
+            dec_macho.signature,
+            dec_macho.c_code
+        );
+
+        let elf_index = dummy_elf();
+        let low_elf = LowFunc {
+            arch: BinaryArch::X86_64,
+            format: BinaryFormat::Elf,
+            name: "[swift] $s4demo5twiceyS2iF".to_string(),
+            start_va: 0x401000,
+            end_va: 0x401008,
+            insns: vec![LowInsn {
+                addr: 0x401000,
+                kind: LowInsnKind::Ret,
+            }],
+        };
+        let ssa_elf = lower_to_ssa(low_elf, &elf_index);
+        let dec_elf = decompile_ssa_to_c(0, &ssa_elf, &elf_index, &EmptyOverlay);
+        assert_eq!(dec_elf.name, "$s4demo5twiceyS2iF");
+        assert!(
+            !dec_elf.signature.contains("[swift]")
+                && !dec_elf.c_code.contains("[swift]")
+                && dec_elf.signature.contains("$s4demo5twiceyS2iF("),
+            "ELF C output must strip `[swift] `:\nsig={}\n{}",
+            dec_elf.signature,
+            dec_elf.c_code
         );
     }
 }
