@@ -29,6 +29,7 @@ and decompiled with:
 | [#65](https://github.com/JungHoonGhae/binstudio/issues/65) | `fp-args/` | `second`, `twice`, `keep_two`, `add2` | doubles that go through a call of unknown signature are lost |
 | [#75](https://github.com/JungHoonGhae/binstudio/issues/75) | `call-clobber/` | `pass_second`, `pass_both`, `pass_self` (`forward.c`, both arches) | a second return value passed on to a call of unknown signature is dropped |
 | [#81](https://github.com/JungHoonGhae/binstudio/issues/81) | `objc-stubs/` | `count_plus_one`, `make_list`, `object_at`, `set_kv`, `call_one_char` (`objc_stub_call.m`) | calls to `objc_msgSend$<selector>` stubs drop receiver and arguments |
+| [#86](https://github.com/JungHoonGhae/binstudio/issues/86) | `vec-phi/` | `store_twice` (`lane_phi.c`, `x86_64`) | a `double` zeroed with `xorpd` on one path and stored twice splits into float + undeclared `phi_N` |
 
 Builds that differ from the default:
 
