@@ -216,6 +216,28 @@ impl<'a> StructCtx<'a> {
         self.index.resolve_symbol(va)
     }
 
+    /// The imported symbol name printed by value for `SsaOp::GlobalAddr(va)` when `va` is a
+    /// writable non-classref bound slot (such as a Mach-O TLV descriptor referencing
+    /// `_tlv_bootstrap`) or an import stub whose address is taken rather than loaded through a
+    /// read-only GOT/classref slot. Returns `(c_name, is_function_stub)`.
+    fn global_addr_import_name(&self, va: u64) -> Option<(String, bool)> {
+        if self.overlay.function_name(va).is_some()
+            || binstudio_ir::simplify::readonly_bound_import(self.index, va).is_some()
+        {
+            return None;
+        }
+        if let Some(stub) = self.index.import_stubs.get(&va) {
+            return Some((self.strip_macho_prefix(&stub.symbol_name).to_string(), true));
+        }
+        if self.index.function_by_va(va).is_some() {
+            return None;
+        }
+        self.index
+            .imports_by_got_va
+            .get(&va)
+            .map(|raw| (self.strip_macho_prefix(raw).to_string(), false))
+    }
+
     fn strip_macho_prefix<'b>(&self, name: &'b str) -> &'b str {
         if self.index.format == BinaryFormat::MachO {
             name.strip_prefix('_').unwrap_or(name)
@@ -3443,18 +3465,29 @@ impl<'a> StructCtx<'a> {
                 _ => None,
             })
             .collect();
-        let imports: BTreeSet<String> = self
-            .ssa
-            .values
-            .iter()
-            .filter_map(|v| match v.op {
-                SsaOp::Load { addr, width } => self.bound_import_name(addr, width),
+        let mut imports: BTreeMap<String, bool> = BTreeMap::new();
+        for v in &self.ssa.values {
+            let entry = match v.op {
+                SsaOp::Load { addr, width } => self
+                    .bound_import_name(addr, width)
+                    .map(|name| (name.clone(), called.contains(&name))),
+                SsaOp::GlobalAddr(va) => self
+                    .global_addr_import_name(va)
+                    .map(|(name, is_stub)| (name.clone(), is_stub || called.contains(&name))),
                 _ => None,
-            })
-            .filter(|name| used_vars.contains(name))
-            .collect();
-        for name in imports {
-            let text = if called.contains(&name) {
+            };
+            if let Some((name, is_fn)) = entry
+                && name != fn_name
+                && used_vars.contains(&name)
+            {
+                imports
+                    .entry(name)
+                    .and_modify(|prev| *prev |= is_fn)
+                    .or_insert(is_fn);
+            }
+        }
+        for (name, is_fn) in imports {
+            let text = if is_fn {
                 format!("int {name}();")
             } else {
                 format!("extern uint8_t {name}[];")
@@ -4984,6 +5017,45 @@ mod tests {
             "ELF C output must strip `[swift] `:\nsig={}\n{}",
             dec_elf.signature,
             dec_elf.c_code
+        );
+    }
+
+    #[test]
+    fn test_writable_bound_slot_import_is_declared() {
+        let mut macho_index = dummy_elf();
+        macho_index.format = BinaryFormat::MachO;
+        let slot_va = 0x402000u64;
+        macho_index
+            .imports_by_got_va
+            .insert(slot_va, "__tlv_bootstrap".to_string());
+
+        let low = LowFunc {
+            arch: BinaryArch::Arm64,
+            format: BinaryFormat::MachO,
+            name: "_read_tlv".to_string(),
+            start_va: 0x401000,
+            end_va: 0x401010,
+            insns: vec![
+                LowInsn {
+                    addr: 0x401000,
+                    kind: LowInsnKind::Assign {
+                        dst: 0,
+                        expr: LowExpr::GlobalAddr(slot_va),
+                    },
+                },
+                LowInsn {
+                    addr: 0x401004,
+                    kind: LowInsnKind::Ret,
+                },
+            ],
+        };
+        let ssa = lower_to_ssa(low, &macho_index);
+        let dec = decompile_ssa_to_c(0, &ssa, &macho_index, &EmptyOverlay);
+        assert!(
+            dec.c_code.contains("_tlv_bootstrap")
+                && dec.c_code.contains("extern uint8_t _tlv_bootstrap[];"),
+            "writable bound slot symbol resolved via GlobalAddr must be declared:\n{}",
+            dec.c_code
         );
     }
 }
