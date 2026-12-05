@@ -2958,6 +2958,7 @@ fn recover_calls_and_abi(
     noreturn_vas: &FxHashSet<u64>,
 ) {
     let mut callee_cache: FxHashMap<u64, Option<CalleeSummary>> = FxHashMap::default();
+    let mut objc_stub_cache: FxHashMap<u64, Option<ObjcMsgStub>> = FxHashMap::default();
     let mut void_calls: FxHashSet<ValueId> = FxHashSet::default();
     let mut fp_calls: FxHashSet<ValueId> = FxHashSet::default();
 
@@ -2975,8 +2976,49 @@ fn recover_calls_and_abi(
             let mut recovered_args = Vec::new();
             let mut returns_value = true;
             let mut returns_fp = false;
+            let mut rewritten_target: Option<CallTarget> = None;
 
-            if let Some(sig) = lookup_stdlib_sig(&cname) {
+            if let CallTarget::Direct(va) = target
+                && let Some(stub) = objc_stub_cache
+                    .entry(va)
+                    .or_insert_with(|| resolve_objc_msg_stub(index, va))
+                    .clone()
+            {
+                let n_sel_args = stub.selector.bytes().filter(|&b| b == b':').count();
+                if let Some(&recv) = args.first() {
+                    recovered_args.push(ssa.resolve(recv));
+                }
+                let call_addr = ssa.values[sid.0 as usize].addr;
+                let sel_v = ssa.new_value(
+                    BlockId(bb_idx as u32),
+                    call_addr,
+                    Width::B64,
+                    SsaOp::GlobalAddr(stub.sel_str_va),
+                );
+                recovered_args.push(sel_v);
+                let reg_avail = abi.arg_regs.len().saturating_sub(2);
+                let from_regs = n_sel_args.min(reg_avail);
+                for &arg in args.iter().skip(2).take(from_regs) {
+                    recovered_args.push(ssa.resolve(arg));
+                }
+                let on_stack = n_sel_args.saturating_sub(reg_avail);
+                if on_stack > 0
+                    && let Some(sp) = sp_call
+                {
+                    collect_pre_call_stack_args(
+                        ssa,
+                        &stmts,
+                        pos,
+                        sp + abi.shadow_space_bytes as i64,
+                        on_stack,
+                        &mut recovered_args,
+                        &mut consumed_store_ids,
+                    );
+                }
+                returns_value = true;
+                returns_fp = false;
+                rewritten_target = Some(CallTarget::Named(stub.target_name));
+            } else if let Some(sig) = lookup_stdlib_sig(&cname) {
                 returns_value =
                     sig.ret_type != crate::abi::StdlibTypeHint::Void && !sig.is_noreturn;
                 if sig.is_variadic {
@@ -3124,11 +3166,15 @@ fn recover_calls_and_abi(
                 fp_calls.insert(sid);
             }
             if let SsaOp::Call {
+                target: ref mut old_target,
                 args: ref mut old_args,
                 ret_width: ref mut rw,
                 ..
             } = ssa.values[sid.0 as usize].op
             {
+                if let Some(new_t) = rewritten_target {
+                    *old_target = new_t;
+                }
                 *old_args = recovered_args;
                 *rw = returns_value.then_some(Width::B64);
             }
@@ -3336,6 +3382,164 @@ fn recover_calls_and_abi(
     ssa.fp_param_count = fp_live.iter().max().map_or(0, |&m| m as usize + 1);
     ssa.max_param_used = (!param_slots.is_empty()).then(|| (param_slots.len() - 1) as u16);
     ssa.param_slots = param_slots;
+}
+
+#[derive(Clone, Debug)]
+struct ObjcMsgStub {
+    target_name: String,
+    selector: String,
+    sel_str_va: u64,
+}
+
+/// Resolves an arm64 Mach-O `__objc_stubs` entry (`_objc_msgSend$<selector>` or its stripped
+/// `sub_<va>` form) into the target `objc_msgSend*` symbol and the selector string VA loaded into
+/// `x1` (#81).
+fn resolve_objc_msg_stub(index: &BinaryIndex, va: u64) -> Option<ObjcMsgStub> {
+    if index.format != BinaryFormat::MachO || index.arch != BinaryArch::Arm64 {
+        return None;
+    }
+    let in_objc_stubs = index.sections.iter().any(|s| {
+        s.name == "__objc_stubs"
+            && va >= s.va
+            && va < s.va.saturating_add(s.virtual_size.max(s.file_size as u64))
+    });
+    let has_stub_name = index.function_by_va(va).is_some_and(|(fid, _)| {
+        let raw = index.raw_function_name(fid);
+        raw.starts_with("_objc_msgSend$") || raw.starts_with("objc_msgSend$")
+    });
+    if !in_objc_stubs && !has_stub_name {
+        return None;
+    }
+
+    let bytes = index.read_bytes_at_va(va, 32)?;
+    let mut pages = [None::<u64>; 31];
+    let mut loaded_va = [None::<u64>; 31];
+    let mut direct_target: Option<u64> = None;
+    let mut indirect_reg: Option<usize> = None;
+
+    for (i, w) in bytes.chunks_exact(4).take(8).enumerate() {
+        let insn_va = va + (i * 4) as u64;
+        let word = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        let Ok(insn) = exarmo_aarch64::decode_word(word) else {
+            break;
+        };
+        let br = insn.at(insn_va).branch();
+        let ops = insn.operands();
+        match br.kind {
+            exarmo_aarch64::BranchKind::Indirect => {
+                if let Some(exarmo_aarch64::Operand::Reg(r)) = ops.first() {
+                    let idx = r.reg.num() as usize;
+                    if idx < 31 {
+                        indirect_reg = Some(idx);
+                    }
+                }
+                break;
+            }
+            exarmo_aarch64::BranchKind::Direct if !br.conditional => {
+                direct_target = br.target;
+                break;
+            }
+            exarmo_aarch64::BranchKind::Direct
+            | exarmo_aarch64::BranchKind::DirectCall
+            | exarmo_aarch64::BranchKind::IndirectCall
+            | exarmo_aarch64::BranchKind::Return
+            | exarmo_aarch64::BranchKind::Exception
+            | exarmo_aarch64::BranchKind::Halt => break,
+            _ => {}
+        }
+
+        match insn.mnemonic() {
+            exarmo_aarch64::Mnemonic::Adrp | exarmo_aarch64::Mnemonic::Adr => {
+                if let (
+                    Some(exarmo_aarch64::Operand::Reg(rd)),
+                    Some(exarmo_aarch64::Operand::Label { offset, pc }),
+                ) = (ops.first(), ops.get(1))
+                {
+                    let idx = rd.reg.num() as usize;
+                    if idx < 31 {
+                        pages[idx] = Some(pc.target(insn_va, *offset, 64));
+                    }
+                }
+            }
+            exarmo_aarch64::Mnemonic::Add => {
+                if let (
+                    Some(exarmo_aarch64::Operand::Reg(rd)),
+                    Some(exarmo_aarch64::Operand::Reg(rn)),
+                    Some(exarmo_aarch64::Operand::Imm { value, .. }),
+                ) = (ops.first(), ops.get(1), ops.get(2))
+                {
+                    let rni = rn.reg.num() as usize;
+                    let rdi = rd.reg.num() as usize;
+                    if rni < 31
+                        && rdi < 31
+                        && let Some(base) = pages[rni]
+                    {
+                        pages[rdi] = Some(base.wrapping_add_signed(*value));
+                    }
+                }
+            }
+            exarmo_aarch64::Mnemonic::Ldr => {
+                if let Some(exarmo_aarch64::Operand::Reg(rd)) = ops.first() {
+                    let rdi = rd.reg.num() as usize;
+                    if rdi < 31 {
+                        match ops.get(1) {
+                            Some(exarmo_aarch64::Operand::Mem(m)) => {
+                                let bi = m.base.num() as usize;
+                                if bi < 31
+                                    && let Some(base) = pages[bi]
+                                {
+                                    let off = match m.offset {
+                                        exarmo_aarch64::Offset::Imm { value, .. } => value,
+                                        exarmo_aarch64::Offset::None => 0,
+                                        _ => continue,
+                                    };
+                                    loaded_va[rdi] = Some(base.wrapping_add_signed(off));
+                                }
+                            }
+                            Some(exarmo_aarch64::Operand::Label { offset, pc }) => {
+                                loaded_va[rdi] = Some(pc.target(insn_va, *offset, 64));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let target_name = if let Some(reg_idx) = indirect_reg {
+        loaded_va[reg_idx]
+            .and_then(|g| index.imports_by_got_va.get(&g))
+            .cloned()?
+    } else if let Some(tva) = direct_target {
+        index
+            .import_stubs
+            .get(&tva)
+            .map(|s| s.symbol_name.clone())?
+    } else {
+        return None;
+    };
+    let bare = target_name.strip_prefix('_').unwrap_or(&target_name);
+    if !bare.starts_with("objc_msgSend") || bare.contains('$') {
+        return None;
+    }
+
+    let selref_va = loaded_va[1]?;
+    let sel_str_va = index.rebases_by_va.get(&selref_va).copied().or_else(|| {
+        let raw = index.read_bytes_at_va(selref_va, 8)?;
+        (raw.len() == 8).then(|| u64::from_le_bytes(raw.try_into().unwrap()))
+    })?;
+    let selector = index.read_cstring_at_va(sel_str_va)?;
+    if selector.is_empty() {
+        return None;
+    }
+
+    Some(ObjcMsgStub {
+        target_name,
+        selector,
+        sel_str_va,
+    })
 }
 
 /// Whether the value an argument register holds at a call of unknown signature is one the

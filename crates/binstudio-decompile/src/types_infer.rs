@@ -292,6 +292,7 @@ pub(crate) fn is_likely_cstring(index: &BinaryIndex, va: u64) -> Option<String> 
         va >= sec.va
             && va < end
             && (sec.name.contains("cstring")
+                || sec.name == "__objc_methname"
                 || sec.name.contains(".rodata.str")
                 || sec.name.contains("str1"))
     });
