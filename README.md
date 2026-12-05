@@ -12,7 +12,7 @@ Turn compiled macOS, Linux, and Windows executables into readable C and visual c
 
 v0.1 decompiles ARM64 and x86_64 executables in Mach-O, ELF, and PE format. On optimized, stripped C and C++ binaries its C is less accurate than Ghidra's and Kuna's, and types, call arguments, or control flow can be wrong without a warning; on the one Rust function tested it did better than both, and IDA has not been tested ([side-by-side comparison](docs/comparison.md)). It is built for a fast first look at large binaries with AI agents annotating live; check the functions that matter against the disassembly or another decompiler.
 
-> v0.1.3 (`rust-toolchain.toml` = `1.95.0`). Prebuilt binaries for macOS (Apple silicon), Linux (x86_64), and Windows (x86_64) are on the [Releases](https://github.com/JungHoonGhae/binstudio/releases) page.
+> v0.1.4 (`rust-toolchain.toml` = `1.95.0`). Prebuilt binaries for macOS (Apple silicon), Linux (x86_64), and Windows (x86_64) are on the [Releases](https://github.com/JungHoonGhae/binstudio/releases) page.
 
 </div>
 
