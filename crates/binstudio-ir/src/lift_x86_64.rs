@@ -170,14 +170,19 @@ fn try_lift_x64_vector(
             };
             if same_reg {
                 let c = if is_all_ones { 0xffff_ffff } else { 0 };
-                let lanes = if !is_all_ones && is_vex {
-                    8
+                let elem = if matches!(mn, Mnemonic::Xorpd | Mnemonic::Vxorpd) {
+                    Width::B64
                 } else {
-                    lanes_for(op0_w, Width::B32)
+                    Width::B32
+                };
+                let lanes = if !is_all_ones && is_vex {
+                    if elem == Width::B64 { 4 } else { 8 }
+                } else {
+                    lanes_for(op0_w, elem)
                 };
                 let splat = LowExpr::VecSplat {
-                    val: Box::new(LowExpr::Const(c, Width::B32)),
-                    elem: Width::B32,
+                    val: Box::new(LowExpr::Const(c, elem)),
+                    elem,
                     lanes,
                 };
                 if let Some((id, _, _)) = reg_to_id_width(insn.op0_register()) {

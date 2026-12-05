@@ -3028,3 +3028,73 @@ fn test_decompile_arm64_objc_selector_stub_calls() {
         }
     }
 }
+
+/// A `double` zeroed with `xorpd` on one path and computed on another, then stored through two
+/// pointers, must remain two 64-bit stores rather than splitting into float + undeclared `phi_N` (#86).
+#[test]
+fn test_decompile_x86_64_double_store_phi_not_split() {
+    if !cfg!(target_os = "macos") {
+        eprintln!("skipping: the reproducer is built as an x86_64 Mach-O dylib");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = macho_sweep_fixture("vec-phi/lane_phi.c");
+    let bin = build_macho_fixture(
+        dir.path(),
+        "lane_phi.dylib",
+        &["-O2", "-arch", "x86_64", "-shared", src.to_str().unwrap()],
+    );
+    let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+    let fid = find_func(&idx, "store_twice");
+    let dec = decompile_function(&idx, fid).unwrap();
+    if std::env::var("BINSTUDIO_PRINT_DEC").is_ok() {
+        eprintln!("=== store_twice ===\n{}\n", dec.c_code);
+    }
+    assert!(
+        !dec.c_code.contains("phi_"),
+        "store_twice must not emit undeclared phi_N:\n{}",
+        dec.c_code
+    );
+    assert!(
+        !dec.c_code.contains("struct struct_0"),
+        "store_twice must not split double stores into field_0/field_4:\n{}",
+        dec.c_code
+    );
+    assert!(
+        dec.c_code.contains("*arg0 =") && dec.c_code.contains("*arg1 ="),
+        "store_twice must emit full 64-bit stores to both pointers:\n{}",
+        dec.c_code
+    );
+    assert!(
+        dec.warnings.is_empty(),
+        "store_twice warnings must be empty: {:?}",
+        dec.warnings
+    );
+
+    let c_path = dir.path().join("store_twice.c");
+    std::fs::write(&c_path, format!("#include <stdint.h>\n{}\n", dec.c_code)).unwrap();
+    let clang = Command::new("clang")
+        .args(["-x", "c", "-std=gnu11", "-fsyntax-only"])
+        .arg(&c_path)
+        .output()
+        .expect("run clang -fsyntax-only");
+    assert!(
+        clang.status.success(),
+        "store_twice failed clang -fsyntax-only:\n{}\n{}",
+        String::from_utf8_lossy(&clang.stderr),
+        dec.c_code
+    );
+
+    execute_decompiled_fn(
+        dir.path(),
+        "store_twice",
+        &dec.c_code,
+        r#"
+            double p = -1.0, q = -1.0;
+            store_twice(&p, &q, 0, 5.5, 2.0);
+            assert(p == 0.0 && q == 0.0);
+            store_twice(&p, &q, 1, 5.5, 2.0);
+            assert(p == 3.5 && q == 3.5);
+        "#,
+    );
+}

@@ -1,9 +1,9 @@
 use binstudio_ir::cfg_pass::{LowBlock, recompute_cfg_links, split_irreducible_loops};
 use binstudio_ir::{
-    ARM64_SP, AbiKind, AbiProfile, BinKind, CallTarget, CmpPred, LowCond, LowExpr, LowFlagOp,
-    LowFunc, LowInsn, LowInsnKind, REG_VEC_BASE, SsaOp, Terminator, UnKind, Width, X64_RAX,
-    X64_RBP, X64_RCX, X64_RDI, X64_RDX, X64_RSP, compute_noreturn_set, lift_arm64_function,
-    lift_x86_64_function, lookup_stdlib_sig, lower_to_ssa,
+    ARM64_SP, AbiKind, AbiProfile, BasicBlock, BinKind, BlockId, CallTarget, CmpPred, LowCond,
+    LowExpr, LowFlagOp, LowFunc, LowInsn, LowInsnKind, REG_VEC_BASE, SsaFunc, SsaOp, Terminator,
+    UnKind, Width, X64_RAX, X64_RBP, X64_RCX, X64_RDI, X64_RDX, X64_RSP, compute_noreturn_set,
+    lift_arm64_function, lift_x86_64_function, lookup_stdlib_sig, lower_to_ssa,
 };
 use binstudio_loader::{BinaryArch, BinaryFormat, BinaryIndex};
 
@@ -1733,4 +1733,229 @@ fn test_arm64_constant_moved_into_fp_register_reaches_its_use() {
         cmps.iter().all(|(_, r)| !matches!(r, SsaOp::Param(_))),
         "the bits of x1 read as a double are not x1: {cmps:?}"
     );
+}
+
+#[test]
+fn test_x86_64_xorpd_lifts_as_64bit_lanes() {
+    // xorpd xmm0, xmm0 ; vxorpd xmm1, xmm1, xmm1 ; xorps xmm2, xmm2 ; ret
+    let code: &[u8] = &[
+        0x66, 0x0f, 0x57, 0xc0, // xorpd xmm0, xmm0
+        0xc5, 0xf1, 0x57, 0xc9, // vxorpd xmm1, xmm1, xmm1
+        0x0f, 0x57, 0xd2, // xorps xmm2, xmm2
+        0xc3, // ret
+    ];
+    let index = make_elf64(0x3e, 0, code, &[]);
+    let low = lift_x86_64_function(
+        &index,
+        "xor_zero",
+        0x401000,
+        0x401000 + code.len() as u64,
+        code,
+    );
+    let splats: Vec<(Width, u8)> = low
+        .insns
+        .iter()
+        .filter_map(|insn| match &insn.kind {
+            LowInsnKind::Assign {
+                expr: LowExpr::VecSplat { elem, lanes, .. },
+                ..
+            } => Some((*elem, *lanes)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        splats,
+        vec![(Width::B64, 2), (Width::B64, 4), (Width::B32, 4)],
+        "xorpd/vxorpd must use 64-bit lanes while xorps keeps 32-bit lanes"
+    );
+}
+
+#[test]
+fn test_scalarize_vectors_phi_rollback_and_mixed_scalar_double() {
+    let index = make_elf64(0x3e, 0, &[0xc3], &[]);
+
+    let build_ssa = |use_scalar_arm: bool| {
+        let mut ssa = SsaFunc {
+            arch: BinaryArch::X86_64,
+            format: BinaryFormat::Elf,
+            name: "phi_store".to_string(),
+            start_va: 0x401000,
+            end_va: 0x401040,
+            blocks: (0..4)
+                .map(|i| BasicBlock {
+                    id: BlockId(i),
+                    start_va: 0x401000 + u64::from(i) * 0x10,
+                    end_va: 0x401010 + u64::from(i) * 0x10,
+                    stmts: Vec::new(),
+                    phis: Vec::new(),
+                    term: Terminator::Trap,
+                    preds: Vec::new(),
+                    succs: Vec::new(),
+                })
+                .collect(),
+            values: Vec::new(),
+            rpo: vec![BlockId(0), BlockId(1), BlockId(2), BlockId(3)],
+            idom: vec![None, Some(BlockId(0)), Some(BlockId(0)), Some(BlockId(0))],
+            ipdom: vec![Some(BlockId(3)), Some(BlockId(3)), Some(BlockId(3)), None],
+            escaping_stack_bases: Vec::new(),
+            stack_array_sizes: Default::default(),
+            max_param_used: Some(2),
+            fp_param_count: 2,
+            param_slots: Vec::new(),
+            has_return_value: false,
+            return_is_fp: false,
+            live_values: Default::default(),
+            adrp_total: 0,
+            adrp_resolved: 0,
+        };
+
+        let p0 = ssa.emit_stmt(BlockId(0), 0x401000, Width::B64, SsaOp::Param(0));
+        let p1 = ssa.emit_stmt(BlockId(0), 0x401002, Width::B64, SsaOp::Param(1));
+        let cond = ssa.emit_stmt(BlockId(0), 0x401004, Width::B8, SsaOp::Param(2));
+        ssa.blocks[0].term = Terminator::Branch {
+            cond,
+            t_bb: BlockId(1),
+            f_bb: BlockId(2),
+        };
+        ssa.blocks[0].succs = vec![BlockId(1), BlockId(2)];
+
+        // Branch 1: a pxor-style zero vector splat (`VecSplat(0, B32, 4)`).
+        let z = ssa.emit_stmt(
+            BlockId(1),
+            0x401010,
+            Width::B32,
+            SsaOp::Const(0, Width::B32),
+        );
+        let splat = ssa.emit_stmt(
+            BlockId(1),
+            0x401012,
+            Width::B128,
+            SsaOp::VecSplat {
+                val: z,
+                elem: Width::B32,
+                lanes: 4,
+            },
+        );
+        ssa.blocks[1].preds = vec![BlockId(0)];
+        ssa.blocks[1].succs = vec![BlockId(3)];
+        ssa.blocks[1].term = Terminator::Jump(BlockId(3));
+
+        // Branch 2: either a 64-bit scalar `FSub` (Case A: double) or an unscalarizable
+        // 128-bit `Param` where lane 0 would only fail if extracted, or an unknown 128-bit value
+        // that triggers rollback when lane 1 (or branch 2) fails (Case B).
+        let rhs_branch = if use_scalar_arm {
+            let a = ssa.emit_stmt(BlockId(2), 0x401020, Width::B64, SsaOp::FpParam(0));
+            let b = ssa.emit_stmt(BlockId(2), 0x401022, Width::B64, SsaOp::FpParam(1));
+            ssa.emit_stmt(
+                BlockId(2),
+                0x401024,
+                Width::B64,
+                SsaOp::BinOp {
+                    kind: BinKind::FSub,
+                    lhs: a,
+                    rhs: b,
+                    width: Width::B64,
+                },
+            )
+        } else {
+            // An opaque 128-bit value fails lane extraction after lane 0 succeeds on the outer
+            // `VecInsertLane`, forcing `VecScalarizer` to roll back its provisional Phi/cache state.
+            ssa.emit_stmt(BlockId(2), 0x401020, Width::B128, SsaOp::Param(3))
+        };
+        ssa.blocks[2].preds = vec![BlockId(0)];
+        ssa.blocks[2].succs = vec![BlockId(3)];
+        ssa.blocks[2].term = Terminator::Jump(BlockId(3));
+
+        // Merge block: Phi + two 64-bit stores.
+        let phi = ssa.new_value(
+            BlockId(3),
+            0x401030,
+            Width::B64,
+            SsaOp::Phi {
+                var_hint: 100,
+                incoming: vec![(BlockId(1), splat), (BlockId(2), rhs_branch)],
+            },
+        );
+        ssa.blocks[3].preds = vec![BlockId(1), BlockId(2)];
+        ssa.blocks[3].phis.push(phi);
+        let stored_val = if use_scalar_arm {
+            phi
+        } else {
+            // Outer Phi triggers scalarize Attempt on lane 0 & rollback on lane 1.
+            let one = ssa.emit_stmt(
+                BlockId(3),
+                0x401032,
+                Width::B32,
+                SsaOp::Const(1, Width::B32),
+            );
+            ssa.emit_stmt(
+                BlockId(3),
+                0x401034,
+                Width::B128,
+                SsaOp::VecInsertLane {
+                    vec: phi,
+                    val: one,
+                    lane: 0,
+                    elem: Width::B32,
+                    lanes: 4,
+                },
+            )
+        };
+        let st1 = ssa.emit_stmt(
+            BlockId(3),
+            0x401036,
+            Width::B64,
+            SsaOp::Store {
+                addr: p0,
+                val: stored_val,
+                width: Width::B64,
+            },
+        );
+        let st2 = ssa.emit_stmt(
+            BlockId(3),
+            0x401038,
+            Width::B64,
+            SsaOp::Store {
+                addr: p1,
+                val: stored_val,
+                width: Width::B64,
+            },
+        );
+        ssa.blocks[3].term = Terminator::Ret(None);
+        (ssa, st1, st2)
+    };
+
+    for use_scalar_arm in [true, false] {
+        let (mut ssa, _, _) = build_ssa(use_scalar_arm);
+        let initial_phi_count = ssa.blocks[3].phis.len();
+        binstudio_ir::simplify::scalarize_vectors(&mut ssa, &index);
+
+        let store_widths: Vec<Width> = ssa.blocks[3]
+            .stmts
+            .iter()
+            .filter_map(|&sid| match ssa.values[sid.0 as usize].op {
+                SsaOp::Store { width, .. } => Some(width),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            store_widths,
+            vec![Width::B64, Width::B64],
+            "case use_scalar_arm={use_scalar_arm}: both 64-bit stores must remain B64 (no partial split)"
+        );
+        assert_eq!(
+            ssa.blocks[3].phis.len(),
+            initial_phi_count,
+            "case use_scalar_arm={use_scalar_arm}: failed lane extraction must not commit extra Phis"
+        );
+        let empty_phis: Vec<_> = ssa
+            .values
+            .iter()
+            .filter(|v| matches!(&v.op, SsaOp::Phi { incoming, .. } if incoming.is_empty()))
+            .collect();
+        assert!(
+            empty_phis.is_empty(),
+            "case use_scalar_arm={use_scalar_arm}: rollback must leave zero empty Phi values: {empty_phis:?}"
+        );
+    }
 }
