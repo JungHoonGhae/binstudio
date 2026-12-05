@@ -3098,3 +3098,65 @@ fn test_decompile_x86_64_double_store_phi_not_split() {
         "#,
     );
 }
+
+/// A Mach-O thread-local variable descriptor lives in writable `__thread_vars` and binds its
+/// thunk slot to `_tlv_bootstrap`. When `GlobalAddr` resolves that slot to `_tlv_bootstrap`, the
+/// decompiled output must declare it so `clang -fsyntax-only` accepts the function (#58).
+#[test]
+fn test_decompile_macho_tlv_bootstrap_declared() {
+    if !cfg!(target_os = "macos") {
+        eprintln!("skipping: Mach-O __thread_vars is specific to macOS binaries");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = macho_sweep_fixture("import-names/tlv_var.c");
+    let print_c = std::env::var("BINSTUDIO_PRINT_DEC").is_ok();
+
+    for arch in ["arm64", "x86_64"] {
+        let bin = build_macho_fixture(
+            dir.path(),
+            &format!("tlv_var_{arch}"),
+            &["-O2", "-arch", arch, src.to_str().unwrap()],
+        );
+        let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+        let dec = decompile_function(&idx, find_func(&idx, "bump_tls")).unwrap();
+        if print_c {
+            eprintln!("=== tlv_var {arch} ===\n{}\n", dec.c_code);
+        }
+        assert!(
+            idx.imports_by_got_va
+                .values()
+                .any(|n| n.contains("tlv_bootstrap")),
+            "{arch}: fixture should contain a _tlv_bootstrap bind slot: {:?}",
+            idx.imports_by_got_va
+        );
+        if dec.c_code.contains("_tlv_bootstrap") {
+            assert!(
+                dec.c_code.contains("extern uint8_t _tlv_bootstrap[];")
+                    || dec.c_code.contains("int _tlv_bootstrap();"),
+                "{arch}: bump_tls references _tlv_bootstrap without declaring it:\n{}",
+                dec.c_code
+            );
+        }
+        let path = dir.path().join(format!("bump_tls_{arch}.c"));
+        std::fs::write(&path, format!("#include <stdint.h>\n{}\n", dec.c_code)).unwrap();
+        let clang = Command::new("clang")
+            .args([
+                "-x",
+                "c",
+                "-std=gnu11",
+                "-fsyntax-only",
+                "-Wno-implicit-function-declaration",
+                "-Wno-int-conversion",
+            ])
+            .arg(&path)
+            .output()
+            .expect("run clang -fsyntax-only");
+        assert!(
+            clang.status.success(),
+            "{arch}: bump_tls failed clang -fsyntax-only:\n{}\n{}",
+            String::from_utf8_lossy(&clang.stderr),
+            dec.c_code
+        );
+    }
+}
