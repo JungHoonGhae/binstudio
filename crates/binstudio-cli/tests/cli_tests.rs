@@ -1124,3 +1124,112 @@ fn test_cli_export_c_struct_parameters_compile_with_the_header() {
         );
     }
 }
+
+/// Swift-mangled functions carry a `[swift] ` display tag for UI/CLI listings, but C definitions,
+/// callers, and `binstudio_types.h` emitted by `export-c` must strip `[swift] ` so every file
+/// compiles with the shared header (#60).
+#[test]
+fn test_cli_export_c_swift_mangled_name_compiles_with_header() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../binstudio-decompile/tests/fixtures/macho-sweep/swift-name/swift_name.c");
+    let compiler = ["clang", "cc"]
+        .into_iter()
+        .find(|cc| Command::new(cc).arg("--version").output().is_ok())
+        .expect("clang or cc available");
+
+    let arches: &[&str] = if cfg!(target_os = "macos") {
+        &["arm64", "x86_64"]
+    } else {
+        &["native"]
+    };
+
+    for arch in arches {
+        let bin_path = dir.path().join(format!("swift_name_{arch}"));
+        let mut cmd = Command::new(compiler);
+        cmd.arg("-O2");
+        if *arch != "native" {
+            cmd.args(["-arch", arch]);
+        }
+        cmd.arg(&src).arg("-o").arg(&bin_path);
+        let built = cmd.output().expect("compile swift-name fixture");
+        assert!(
+            built.status.success(),
+            "C compiler failed ({arch}): {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+
+        let funcs_json = run_binstudio_json(&["--json", "funcs", bin_path.to_str().unwrap()]);
+        let funcs = funcs_json["functions"]
+            .as_array()
+            .expect("funcs JSON array");
+        let mut target_rvas: Vec<String> = Vec::new();
+        let mut saw_swift_display = false;
+        for f in funcs {
+            let name = f["name"].as_str().unwrap_or("");
+            if name.contains("$s4demo5twiceyS2iF") {
+                assert!(
+                    name.starts_with("[swift] "),
+                    "display name keeps [swift] tag ({arch}): {name}"
+                );
+                saw_swift_display = true;
+                target_rvas.push(f["rva"].as_str().unwrap().to_string());
+            } else if name.ends_with("call_twice") {
+                target_rvas.push(f["rva"].as_str().unwrap().to_string());
+            }
+        }
+        assert!(
+            saw_swift_display && target_rvas.len() == 2,
+            "expected Swift twice + call_twice in {arch} funcs: {funcs_json}"
+        );
+
+        let out_dir = dir.path().join(format!("exp_{arch}"));
+        let mut export_args = vec![
+            "--json".to_string(),
+            "export-c".to_string(),
+            bin_path.to_str().unwrap().to_string(),
+            "-o".to_string(),
+            out_dir.to_str().unwrap().to_string(),
+        ];
+        for rva in &target_rvas {
+            export_args.push("--filter-rva".to_string());
+            export_args.push(rva.clone());
+        }
+        let arg_refs: Vec<&str> = export_args.iter().map(String::as_str).collect();
+        let exported = run_binstudio_json(&arg_refs);
+        assert_eq!(exported["exported_count"], 2);
+
+        let header = std::fs::read_to_string(out_dir.join("binstudio_types.h")).unwrap();
+        assert!(
+            !header.contains("[swift]") && header.contains("$s4demo5twiceyS2iF("),
+            "header must declare clean Swift identifier without [swift] ({arch}):\n{header}"
+        );
+
+        let c_files: Vec<&str> = exported["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .filter(|p| p.ends_with(".c"))
+            .collect();
+        assert_eq!(c_files.len(), 2, "{c_files:?}");
+        for file in c_files {
+            let body = std::fs::read_to_string(file).unwrap();
+            assert!(
+                !body.contains("[swift]"),
+                "{file} must not contain `[swift]` tag ({arch}):\n{body}"
+            );
+            let checked = Command::new(compiler)
+                .args(["-fsyntax-only", "-x", "c", "-std=gnu11", "-I"])
+                .arg(&out_dir)
+                .arg(file)
+                .output()
+                .expect("run C compiler syntax check");
+            assert!(
+                checked.status.success(),
+                "{file} ({arch}) does not compile with binstudio_types.h:\n{}\n{header}\n{body}",
+                String::from_utf8_lossy(&checked.stderr)
+            );
+        }
+    }
+}
