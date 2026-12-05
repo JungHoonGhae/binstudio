@@ -2869,3 +2869,162 @@ fn test_decompile_time_does_not_grow_with_import_count() {
         );
     }
 }
+
+/// Calls to arm64 Objective-C selector stubs (`objc_msgSend$<selector>` in `__objc_stubs`, or
+/// their stripped `sub_<va>` form) resolve to `objc_msgSend(receiver, "selector", ...)` (#81):
+/// receiver and arguments stay intact, tail calls return the result instead of `void`, plain calls
+/// whose result is used print once, and 1-character selector names stay strings.
+#[test]
+fn test_decompile_arm64_objc_selector_stub_calls() {
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        eprintln!("skipping: the reproducer is arm64 Mach-O Objective-C code");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let print_c = std::env::var("BINSTUDIO_PRINT_DEC").is_ok();
+    let src = macho_sweep_fixture("objc-stubs/objc_stub_call.m");
+
+    let check_clang = |tag: &str, name: &str, c_code: &str| {
+        let path = dir.path().join(format!("{tag}_{name}.c"));
+        std::fs::write(&path, format!("#include <stdint.h>\n{c_code}\n")).unwrap();
+        let out = Command::new("clang")
+            .args([
+                "-x",
+                "c",
+                "-std=gnu11",
+                "-fsyntax-only",
+                "-Wno-implicit-function-declaration",
+                "-Wno-int-conversion",
+            ])
+            .arg(&path)
+            .output()
+            .expect("run clang -fsyntax-only");
+        assert!(
+            out.status.success(),
+            "{tag} {name} does not compile:\n{}\n{c_code}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    for (tag, extra) in [
+        ("chained", None),
+        ("opcodes", Some("-Wl,-undefined,dynamic_lookup")),
+    ] {
+        let mut args = vec![
+            "-O2",
+            "-arch",
+            "arm64",
+            "-fobjc-arc",
+            "-framework",
+            "Foundation",
+            src.to_str().unwrap(),
+        ];
+        args.extend(extra);
+        let bin = build_macho_fixture(dir.path(), &format!("objc_stub_{tag}"), &args);
+        let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+
+        let stripped_bin = dir.path().join(format!("objc_stub_{tag}_stripped"));
+        std::fs::copy(&bin, &stripped_bin).unwrap();
+        let st = Command::new("strip")
+            .arg(&stripped_bin)
+            .status()
+            .expect("run strip");
+        assert!(st.success(), "strip failed on {}", stripped_bin.display());
+        let stripped_idx = BinaryIndex::open(&stripped_bin, &LoadOptions::default()).unwrap();
+
+        for name in [
+            "count_plus_one",
+            "make_list",
+            "object_at",
+            "set_kv",
+            "call_one_char",
+        ] {
+            let fid = find_func(&idx, name);
+            let va = idx.function_by_id(fid).unwrap().start_va;
+            let stripped_fid = stripped_idx.function_by_va(va).unwrap().0;
+
+            for (kind, dec) in [
+                (tag, decompile_function(&idx, fid).unwrap()),
+                (
+                    &format!("{tag}_stripped"),
+                    decompile_function(&stripped_idx, stripped_fid).unwrap(),
+                ),
+            ] {
+                if print_c {
+                    eprintln!("=== {kind} {name} ===\n{}\n", dec.c_code);
+                }
+                assert!(
+                    !dec.c_code.contains("objc_msgSend$"),
+                    "{kind} {name} must resolve selector stub:\n{}",
+                    dec.c_code
+                );
+                match name {
+                    "count_plus_one" => {
+                        assert_eq!(
+                            dec.c_code.matches("objc_msgSend(").count(),
+                            1,
+                            "{kind} count_plus_one should call objc_msgSend once:\n{}",
+                            dec.c_code
+                        );
+                        assert!(
+                            dec.signature.contains("(void * arg0)")
+                                || dec.signature.contains("(int64_t arg0)")
+                                || dec.signature.contains("(int32_t arg0)"),
+                            "{kind} count_plus_one keeps receiver param:\n{}",
+                            dec.c_code
+                        );
+                        assert!(
+                            dec.c_code.contains("objc_msgSend(arg0, \"count\")"),
+                            "{kind} count_plus_one passes receiver and selector:\n{}",
+                            dec.c_code
+                        );
+                        assert!(
+                            dec.warnings.is_empty(),
+                            "{kind} warnings: {:?}",
+                            dec.warnings
+                        );
+                    }
+                    "make_list" => {
+                        assert!(
+                            dec.c_code
+                                .contains("extern uint8_t OBJC_CLASS_$_NSMutableArray[];")
+                                && dec.c_code.contains("objc_msgSend(")
+                                && dec.c_code.contains("\"arrayWithCapacity:\", 4)")
+                                && !dec.signature.starts_with("void "),
+                            "{kind} make_list passes class receiver, selector, 4 and returns value:\n{}",
+                            dec.c_code
+                        );
+                    }
+                    "object_at" => {
+                        assert!(
+                            dec.c_code
+                                .contains("objc_msgSend(arg0, \"objectAtIndex:\", arg1)")
+                                && dec.signature.contains("arg1)")
+                                && !dec.signature.starts_with("void "),
+                            "{kind} object_at passes arg0, selector, arg1 and returns value:\n{}",
+                            dec.c_code
+                        );
+                    }
+                    "set_kv" => {
+                        assert!(
+                            dec.c_code
+                                .contains("objc_msgSend(arg0, \"setObject:forKey:\", arg1, arg2)")
+                                && dec.signature.contains("arg2)"),
+                            "{kind} set_kv passes receiver, selector, arg1, arg2:\n{}",
+                            dec.c_code
+                        );
+                    }
+                    "call_one_char" => {
+                        assert!(
+                            dec.c_code.contains("objc_msgSend(arg0, \"x\")"),
+                            "{kind} call_one_char prints 1-char selector as string literal:\n{}",
+                            dec.c_code
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+                check_clang(kind, name, &dec.c_code);
+            }
+        }
+    }
+}

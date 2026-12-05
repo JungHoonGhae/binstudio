@@ -28,6 +28,7 @@ and decompiled with:
 | [#64](https://github.com/JungHoonGhae/binstudio/issues/64) | `fp-saves/` | `fp_and_buf` | saves of `d8` to `d15` print as undeclared `saved_r136` to `saved_r143` |
 | [#65](https://github.com/JungHoonGhae/binstudio/issues/65) | `fp-args/` | `second`, `twice`, `keep_two`, `add2` | doubles that go through a call of unknown signature are lost |
 | [#75](https://github.com/JungHoonGhae/binstudio/issues/75) | `call-clobber/` | `pass_second`, `pass_both`, `pass_self` (`forward.c`, both arches) | a second return value passed on to a call of unknown signature is dropped |
+| [#81](https://github.com/JungHoonGhae/binstudio/issues/81) | `objc-stubs/` | `count_plus_one`, `make_list`, `object_at`, `set_kv`, `call_one_char` (`objc_stub_call.m`) | calls to `objc_msgSend$<selector>` stubs drop receiver and arguments |
 
 Builds that differ from the default:
 
