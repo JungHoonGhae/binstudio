@@ -2601,6 +2601,89 @@ fn test_decompile_imported_names_used_as_values_are_declared() {
     }
 }
 
+/// Swift passes `self` and the async context in registers the platform ABI preserves (`x20` and
+/// `x22` on arm64, `r13` and `r14` on x86_64). A read of one before any write is its value on
+/// entry, which the C declares with a warning, and a store of `self` into the struct a method
+/// passes to its superclass is kept (#57). Each output is checked with the flags of the sweep.
+#[test]
+fn test_decompile_swift_parameter_registers_are_declared_and_stored() {
+    if !cfg!(target_os = "macos") {
+        eprintln!("skipping: the reproducers are Mach-O built with the host clang");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let print_c = std::env::var("BINSTUDIO_PRINT_DEC").is_ok();
+    let regs_src = macho_sweep_fixture("swift-registers/swift_registers.c");
+    let store_src = macho_sweep_fixture("swift-registers/self_store.c");
+    for (arch, self_reg, async_reg) in [("arm64", 20, 22), ("x86_64", 13, 14)] {
+        let build = |out: &str, src: &std::path::Path| {
+            build_macho_fixture(
+                dir.path(),
+                &format!("{out}_{arch}"),
+                &[
+                    "-O2",
+                    "-arch",
+                    arch,
+                    "-Wl,-undefined,dynamic_lookup",
+                    src.to_str().unwrap(),
+                ],
+            )
+        };
+        let regs = build("swift_registers", &regs_src);
+        let store = build("self_store", &store_src);
+        let self_saved = format!("saved_r{self_reg}");
+        let cases = [
+            (&regs, "ctx_field", self_saved.clone(), "+ 16)"),
+            (&regs, "ctx_pass", self_saved.clone(), "+ 16)"),
+            (&regs, "async_step", format!("saved_r{async_reg}"), "+ 40)"),
+            (&store, "call_super", self_saved.clone(), "buf_0 = "),
+        ];
+        for (bin, name, saved, used) in cases {
+            let idx = BinaryIndex::open(bin, &LoadOptions::default()).unwrap();
+            let dec = decompile_function(&idx, find_func(&idx, name)).unwrap();
+            if print_c {
+                eprintln!("=== {arch} {name} ===\n{}\n", dec.c_code);
+            }
+            assert!(
+                dec.c_code.contains(&format!(" {saved}; /* WARNING: "))
+                    && dec
+                        .warnings
+                        .iter()
+                        .any(|w| w.contains(&format!("{saved} is its value on entry"))),
+                "{arch} {name} declares {saved} with a warning:\n{}",
+                dec.c_code
+            );
+            assert!(
+                dec.c_code
+                    .lines()
+                    .any(|l| l.contains(used) && l.contains(saved.as_str())),
+                "{arch} {name} uses {saved} where it reads or stores the register:\n{}",
+                dec.c_code
+            );
+            let path = dir.path().join(format!("{name}_{arch}.c"));
+            std::fs::write(&path, format!("#include <stdint.h>\n{}\n", dec.c_code)).unwrap();
+            let out = Command::new("clang")
+                .args([
+                    "-x",
+                    "c",
+                    "-std=gnu11",
+                    "-fsyntax-only",
+                    "-Wno-implicit-function-declaration",
+                    "-Wno-int-conversion",
+                ])
+                .arg(&path)
+                .output()
+                .expect("run clang -fsyntax-only");
+            assert!(
+                out.status.success(),
+                "{arch} {name} does not compile:\n{}\n{}",
+                String::from_utf8_lossy(&out.stderr),
+                dec.c_code
+            );
+        }
+    }
+}
+
 /// The reproducer of #76: `lib_<n>.c` defines `n` functions, and `calls_<n>.c` has `n / 10`
 /// functions `get<i>`, each calling ten of them, so the program has `n` imports.
 fn write_import_calls_sources(

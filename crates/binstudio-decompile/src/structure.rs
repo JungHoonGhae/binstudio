@@ -581,7 +581,7 @@ impl<'a> StructCtx<'a> {
                 let c_idx = self.param_c_index(true, *idx);
                 CExpr::Var(self.effective_var_name(&format!("arg{c_idx}")))
             }
-            SsaOp::InitialSaved(reg) => CExpr::Var(format!("saved_r{reg}")),
+            SsaOp::InitialSaved(reg) => CExpr::Var(saved_value_name(*reg)),
             SsaOp::EntryValue(reg) => CExpr::Var(entry_value_name(self.index.arch, *reg)),
             SsaOp::AfterCall(reg) => CExpr::Var(after_call_value_name(
                 self.index.arch,
@@ -3611,6 +3611,8 @@ impl<'a> StructCtx<'a> {
     /// The values the C output has no expression for, each to be declared once, uninitialized, with
     /// a warning, as (address, name, declared type, warning):
     /// - a register read on entry that is not a parameter (`SsaOp::EntryValue`): `in_rax`;
+    /// - a register the calling convention preserves, read on entry (`SsaOp::InitialSaved`):
+    ///   `saved_r20`. Swift passes `self`, the error and the async context in such registers;
     /// - a register read after a call that does not preserve it (`SsaOp::AfterCall`):
     ///   `x1_after_<call address>`;
     /// - the result of an instruction that is not lifted, or of an operation with no C form
@@ -3627,6 +3629,17 @@ impl<'a> StructCtx<'a> {
                     let warning = format!(
                         "reads {} before writing it, and it is not a parameter; {name} is its unknown value on entry",
                         gpr_name(arch, *reg)
+                    );
+                    (self.ssa.start_va, name, warning)
+                }
+                SsaOp::InitialSaved(reg) => {
+                    let name = saved_value_name(*reg);
+                    let reg_s = reg_name(arch, *reg);
+                    let role = swift_parameter_role(arch, *reg)
+                        .map(|role| format!(" (Swift passes {role} in {reg_s})"))
+                        .unwrap_or_default();
+                    let warning = format!(
+                        "reads {reg_s}, which the calling convention preserves, before writing it{role}; {name} is its value on entry"
                     );
                     (self.ssa.start_va, name, warning)
                 }
@@ -3734,6 +3747,24 @@ fn undef_value_name(addr: u64) -> String {
 /// that is not a parameter: `in_rax`, `in_x8`.
 fn entry_value_name(arch: BinaryArch, reg: u16) -> String {
     format!("in_{}", gpr_name(arch, reg))
+}
+
+/// The name the C output gives the value a register the calling convention preserves holds when
+/// the function starts: `saved_r20` for `x20`.
+fn saved_value_name(reg: u16) -> String {
+    format!("saved_r{reg}")
+}
+
+/// What Swift passes in a register that the C calling convention preserves: `self` (or a
+/// closure's context) in `x20` and `r13`, the error in `x21` and `r12`, and the async context in
+/// `x22` and `r14`.
+fn swift_parameter_role(arch: BinaryArch, reg: u16) -> Option<&'static str> {
+    match (arch, reg) {
+        (BinaryArch::Arm64, 20) | (BinaryArch::X86_64, 13) => Some("self"),
+        (BinaryArch::Arm64, 21) | (BinaryArch::X86_64, 12) => Some("the error"),
+        (BinaryArch::Arm64, 22) | (BinaryArch::X86_64, 14) => Some("the async context"),
+        _ => None,
+    }
 }
 
 /// The name the C output gives the value a register holds after a call that does not preserve it:

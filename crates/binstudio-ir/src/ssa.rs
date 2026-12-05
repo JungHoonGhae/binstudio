@@ -2500,6 +2500,7 @@ fn promote_stack_slots(
     call_sp_offsets: &FxHashMap<ValueId, i64>,
 ) {
     let mut callee_spill_stores = FxHashSet::default();
+    let mut entry_value_stores = Vec::new();
     let mut escaping_bases = FxHashSet::default();
     let mut loaded_stack_offs = FxHashSet::default();
     let mut touched_stack_slots: Vec<(i64, usize)> = Vec::new();
@@ -2523,7 +2524,7 @@ fn promote_stack_slots(
                             _ => false,
                         };
                         if saves_entry_value {
-                            callee_spill_stores.insert((sid, off));
+                            entry_value_stores.push((sid, off, width.bytes() as usize));
                         } else {
                             touched_stack_slots.push((off, width.bytes() as usize));
                         }
@@ -2583,6 +2584,19 @@ fn promote_stack_slots(
             {
                 escaping_bases.insert(off);
             }
+        }
+    }
+
+    // A register the calling convention preserves is saved to a slot whose address the function
+    // never passes on. A store of such a register's entry value to the start of a buffer whose
+    // address it passes on, and that it never loads back to restore the register, stores the
+    // value itself: Swift passes `self`, the error and the async context in these registers,
+    // and a method stores `self` into the `objc_super` of a call to its superclass (#57).
+    for (sid, off, bytes) in entry_value_stores {
+        if escaping_bases.contains(&off) && !loaded_stack_offs.contains(&off) {
+            touched_stack_slots.push((off, bytes));
+        } else {
+            callee_spill_stores.insert((sid, off));
         }
     }
 
