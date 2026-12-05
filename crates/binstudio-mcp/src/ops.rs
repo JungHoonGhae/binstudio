@@ -805,4 +805,21 @@ mod tests {
             "aes_gcm_decrypt"
         );
     }
+
+    #[test]
+    fn export_struct_names_renames_only_recovered_struct_tags() {
+        assert_eq!(
+            export_struct_names(
+                "struct struct_0 {\n};\nint32_t f(struct struct_12 * a, struct struct_x * b, mystruct struct_1 c, struct struct_2b d)",
+                0x1000
+            ),
+            "struct struct_1000_0 {\n};\nint32_t f(struct struct_1000_12 * a, struct struct_x * b, mystruct struct_1 c, struct struct_2b d)"
+        );
+        assert_eq!(
+            struct_tags("int32_t f(struct struct_1000_0 * a, mystruct b, struct tm *c)")
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["struct_1000_0", "tm"]
+        );
+    }
 }
