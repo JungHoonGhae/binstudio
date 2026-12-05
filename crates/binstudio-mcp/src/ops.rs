@@ -308,10 +308,21 @@ pub fn export_c_project(
     let mut files: Vec<String> = Vec::new();
     let mut manifest_entries = Vec::with_capacity(decompiled.len());
 
+    // Every function numbers the structs it recovers from `struct_0`, but one header declares all
+    // the prototypes, so each struct gets a name unique across the export (#59).
+    for func in &mut decompiled {
+        func.signature = export_struct_names(&func.signature, func.rva);
+        func.c_code = export_struct_names(&func.c_code, func.rva);
+    }
+
     let header_path = out_dir.join("binstudio_types.h");
     for func in &decompiled {
         let sig = func.signature.trim();
         if !sig.is_empty() {
+            // A struct first named in a prototype would be visible only in that prototype.
+            for tag in struct_tags(sig) {
+                let _ = writeln!(header_src, "struct {tag};");
+            }
             let _ = writeln!(header_src, "{sig};");
         }
     }
@@ -391,6 +402,48 @@ fn sanitize_c_filename_stem(raw: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+fn is_c_ident_char(ch: char) -> bool {
+    ch == '_' || ch.is_ascii_alphanumeric()
+}
+
+/// Renames the structs the decompiler recovered for the function at `rva`, `struct struct_<n>`,
+/// to `struct struct_<rva>_<n>`.
+fn export_struct_names(c: &str, rva: u64) -> String {
+    const RECOVERED: &str = "struct struct_";
+    let mut out = String::with_capacity(c.len());
+    let mut rest = c;
+    while let Some(pos) = rest.find(RECOVERED) {
+        let (before, tag) = (&rest[..pos], &rest[pos + RECOVERED.len()..]);
+        let digits = tag.bytes().take_while(u8::is_ascii_digit).count();
+        out.push_str(before);
+        out.push_str(RECOVERED);
+        if digits > 0
+            && !before.ends_with(is_c_ident_char)
+            && !tag[digits..].starts_with(is_c_ident_char)
+        {
+            let _ = write!(out, "{rva:x}_");
+        }
+        rest = tag;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The struct tags a prototype names, such as `struct_100000348_0` in
+/// `int32_t sum_ab(struct struct_100000348_0 * arg0)`.
+fn struct_tags(sig: &str) -> BTreeSet<&str> {
+    sig.match_indices("struct ")
+        .filter(|&(pos, _)| !sig[..pos].ends_with(is_c_ident_char))
+        .filter_map(|(pos, kw)| {
+            let tag = &sig[pos + kw.len()..];
+            let len = tag
+                .find(|ch: char| !is_c_ident_char(ch))
+                .unwrap_or(tag.len());
+            (len > 0).then(|| &tag[..len])
+        })
+        .collect()
 }
 
 /// Resolves a function target (hex/decimal RVA, overlay/raw/demangled name, or numeric `func_id`).

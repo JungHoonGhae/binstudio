@@ -1056,3 +1056,71 @@ fn test_cli_exits_quietly_when_stdout_is_closed() {
         failures.join("\n")
     );
 }
+
+/// Every function numbers the structs it recovers from `struct_0`, and `export-c` declares all
+/// the prototypes in one header. In the reproducer of #59 the parameters of `sum_ab` and `sum_cd`
+/// are recovered as two different structs; each exported file must compile with the header.
+#[test]
+fn test_cli_export_c_struct_parameters_compile_with_the_header() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../binstudio-decompile/tests/fixtures/macho-sweep/export-struct/export_struct.c");
+    let bin_path = dir.path().join("export_struct");
+    let compiler = ["clang", "cc"]
+        .into_iter()
+        .find(|cc| Command::new(cc).arg("--version").output().is_ok())
+        .expect("clang or cc available");
+    let built = Command::new(compiler)
+        .arg("-O2")
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("compile the export-struct reproducer");
+    assert!(
+        built.status.success(),
+        "C compiler failed: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let out_dir = dir.path().join("exp");
+    let exported = run_binstudio_json(&[
+        "--json",
+        "export-c",
+        bin_path.to_str().expect("utf8 path"),
+        "-o",
+        out_dir.to_str().expect("utf8 path"),
+        "--filter-rva",
+        "sum_ab",
+        "--filter-rva",
+        "sum_cd",
+    ]);
+    assert_eq!(exported["exported_count"], 2);
+    let header = std::fs::read_to_string(out_dir.join("binstudio_types.h")).unwrap();
+    let c_files: Vec<&str> = exported["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .filter(|p| p.ends_with(".c"))
+        .collect();
+    assert_eq!(c_files.len(), 2, "{c_files:?}");
+    for file in c_files {
+        let body = std::fs::read_to_string(file).unwrap();
+        assert!(
+            body.contains("struct struct_"),
+            "the parameter is recovered as a struct:\n{body}"
+        );
+        let checked = Command::new(compiler)
+            .args(["-fsyntax-only", "-x", "c", "-I"])
+            .arg(&out_dir)
+            .arg(file)
+            .output()
+            .expect("run the C compiler");
+        assert!(
+            checked.status.success(),
+            "{file} does not compile with the header:\n{}\n{header}\n{body}",
+            String::from_utf8_lossy(&checked.stderr)
+        );
+    }
+}
