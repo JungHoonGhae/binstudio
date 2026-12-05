@@ -2512,7 +2512,17 @@ fn promote_stack_slots(
                     let a = ssa.resolve(addr);
                     let v = ssa.resolve(val);
                     if let SsaOp::StackAddr(off) = ssa.values[a.0 as usize].op {
-                        if matches!(ssa.values[v.0 as usize].op, SsaOp::InitialSaved(_)) {
+                        let saves_entry_value = match ssa.values[v.0 as usize].op {
+                            SsaOp::InitialSaved(_) => true,
+                            // arm64 saves only the low 64 bits of `v8` to `v15` (`stp d9, d8`),
+                            // a slice of the 128-bit value the register held on entry (#64).
+                            SsaOp::BitSlice { val, lsb: 0, .. } => matches!(
+                                ssa.values[ssa.resolve(val).0 as usize].op,
+                                SsaOp::InitialSaved(reg) if reg >= REG_VEC_BASE
+                            ),
+                            _ => false,
+                        };
+                        if saves_entry_value {
                             callee_spill_stores.insert((sid, off));
                         } else {
                             touched_stack_slots.push((off, width.bytes() as usize));

@@ -2478,6 +2478,45 @@ fn test_decompile_arm64_macho_chained_fixups_applied() {
     }
 }
 
+/// arm64 saves the callee-saved `d8` to `d15` as the low 64 bits of `v8` to `v15`. The prologue's
+/// `stp d9, d8, [sp, #0x10]` is a save like that of `x29` and `x30` next to it: it is not printed,
+/// and it ends the local struct below it, whose address escapes to `take` (#64).
+#[test]
+fn test_decompile_arm64_fp_callee_saves_are_not_locals() {
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        eprintln!("skipping: the reproducer is arm64 Mach-O code");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = macho_sweep_fixture("fp-saves/fp_saves.c");
+    let bin = build_macho_fixture(
+        dir.path(),
+        "fp_saves",
+        &[
+            "-O2",
+            "-arch",
+            "arm64",
+            "-Wl,-undefined,dynamic_lookup",
+            src.to_str().unwrap(),
+        ],
+    );
+    let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+    let dec = decompile_function(&idx, find_func(&idx, "fp_and_buf")).unwrap();
+    if std::env::var("BINSTUDIO_PRINT_DEC").is_ok() {
+        eprintln!("=== fp_and_buf ===\n{}\n", dec.c_code);
+    }
+    assert!(
+        !dec.c_code.contains("saved_r"),
+        "fp_and_buf stores the saves of d8 and d9 as locals:\n{}",
+        dec.c_code
+    );
+    assert!(
+        dec.c_code.contains("buf_0[4]"),
+        "fp_and_buf's struct pair is 16 bytes:\n{}",
+        dec.c_code
+    );
+}
+
 /// The reproducer of #76: `lib_<n>.c` defines `n` functions, and `calls_<n>.c` has `n / 10`
 /// functions `get<i>`, each calling ten of them, so the program has `n` imports.
 fn write_import_calls_sources(
