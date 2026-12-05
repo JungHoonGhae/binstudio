@@ -2369,6 +2369,56 @@ fn test_decompile_macho_call_clobbers_caller_saved_registers() {
     );
 }
 
+/// A value that the caller moves into an argument register of a call of unknown signature from
+/// another register is an argument of that call (#75): both calls of `use(p.hi)` get `x1` (`rdx`)
+/// after `make`, and on x86_64, which moves both halves of `p` into `rdi` and `rsi`, both calls of
+/// `consume(p)` get them. Both calls of `use(self)` get Swift's `self`, the entry value of `x20`
+/// (`r13`). A value left in its own argument register is not taken for an argument, so arm64's
+/// `consume(p)`, which leaves the second half in `x1`, still loses it.
+#[test]
+fn test_decompile_moved_values_are_call_arguments() {
+    if !cfg!(target_os = "macos") {
+        eprintln!("skipping: the reproducer is Mach-O built with the host clang");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let print_c = std::env::var("BINSTUDIO_PRINT_DEC").is_ok();
+    let src = macho_sweep_fixture("call-clobber/forward.c");
+    for (arch, reg, self_reg) in [("arm64", "x1", 20), ("x86_64", "rdx", 13)] {
+        let bin = build_macho_fixture(
+            dir.path(),
+            &format!("forward_{arch}"),
+            &[
+                "-O2",
+                "-arch",
+                arch,
+                "-Wl,-undefined,dynamic_lookup",
+                src.to_str().unwrap(),
+            ],
+        );
+        let idx = BinaryIndex::open(&bin, &LoadOptions::default()).unwrap();
+        let mut cases = vec![
+            ("pass_second", format!("use({reg}_after_")),
+            ("pass_self", format!("use(saved_r{self_reg})")),
+        ];
+        if arch == "x86_64" {
+            cases.push(("pass_both", format!("consume(v0, {reg}_after_")));
+        }
+        for (name, call) in cases {
+            let dec = decompile_function(&idx, find_func(&idx, name)).unwrap();
+            if print_c {
+                eprintln!("=== {name} {arch} ===\n{}\n", dec.c_code);
+            }
+            assert_eq!(
+                dec.c_code.matches(call.as_str()).count(),
+                2,
+                "{arch}: {name} passes the value it moved on to both calls:\n{}",
+                dec.c_code
+            );
+        }
+    }
+}
+
 /// arm64 Mach-O chained fixups are applied (#56). A load of a rebased pointer is the pointer's
 /// target, a load of a read-only slot bound to an import is the import (bound by chained fixups
 /// or by opcodes), an `__objc_stubs` entry calls `objc_msgSend` through its bound slot, and a
