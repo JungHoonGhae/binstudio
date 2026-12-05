@@ -10,7 +10,7 @@
   },
   "decompile": {
     "versions": {
-      "binstudio": "binstudio 0.1.2",
+      "binstudio": "binstudio 0.1.3",
       "kuna": "kuna 1.1014",
       "ghidra": "Ghidra 12.2",
       "java": "openjdk version \"25.0.5.0.3\" 2026-10-24"
@@ -64,6 +64,7 @@
           "rva": "0x100038588",
           "name": "sub_100038588",
           "warnings": [
+            "reads x26, which the calling convention preserves, before writing it; saved_r26 is its value on entry",
             "the call at 0x100038780 does not preserve x1, which can hold a second return value; x1_after_100038780 stands for x1 after it",
             "the call at 0x100038924 does not preserve x1, which can hold a second return value; x1_after_100038924 stands for x1 after it",
             "the call at 0x100038924 does not preserve x16; x16_after_100038924 stands for x16 after it",
@@ -92,7 +93,7 @@
             "the call at 0x10003a228 does not preserve x1, which can hold a second return value; x1_after_10003a228 stands for x1 after it",
             "the call at 0x10003a274 does not preserve x1, which can hold a second return value; x1_after_10003a274 stands for x1 after it"
           ],
-          "lines": 4172
+          "lines": 4165
         },
         "ghidra": {
           "status": "function_at_address",
@@ -1989,5 +1990,5 @@
       }
     ]
   },
-  "binstudio_rerun_at": "2026-12-04T18:18:42+00:00"
+  "binstudio_rerun_at": "2026-12-05T00:46:19+00:00"
 }
