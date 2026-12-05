@@ -3102,14 +3102,14 @@ fn recover_calls_and_abi(
                 // Caller-side register-def fallback for unknown external / indirect calls.
                 for (i, &a) in args.iter().enumerate() {
                     let r = ssa.resolve(a);
-                    if i >= 1 && is_unset_arg(ssa, r, i) {
+                    if i >= 1 && is_unset_arg(ssa, abi, r, i) {
                         break;
                     }
                     recovered_args.push(r);
                 }
                 while let Some(&last) = recovered_args.last() {
                     let idx = recovered_args.len() - 1;
-                    if is_unset_arg(ssa, last, idx) {
+                    if is_unset_arg(ssa, abi, last, idx) {
                         recovered_args.pop();
                     } else {
                         break;
@@ -3339,17 +3339,20 @@ fn recover_calls_and_abi(
 }
 
 /// Whether the value an argument register holds at a call of unknown signature is one the
-/// function did not set for that call: unknown on entry or undefined, the value a callee-saved
-/// register or an earlier call left, the function's own parameter in the same slot, or a phi of
-/// only such values. Such a register is not an argument of the call. `false` when the phis to look
-/// through are too many.
-fn is_unset_arg(ssa: &SsaFunc, v: ValueId, slot: usize) -> bool {
+/// function did not set for that call: undefined, the value the register itself held on entry or
+/// after an earlier call, the function's own parameter in the same slot, or a phi of only such
+/// values. Such a register is not an argument of the call. A value from another register was moved
+/// there, so it is one, as when a call's second return value is passed on as the first argument
+/// of the next (#75). `false` when the phis to look through are too many.
+fn is_unset_arg(ssa: &SsaFunc, abi: &AbiProfile, v: ValueId, slot: usize) -> bool {
+    let reg = abi.arg_regs[slot];
     let mut stack = vec![v];
     let mut seen_phis = FxHashSet::default();
     while let Some(cur) = stack.pop() {
         let r = ssa.resolve(cur);
         match &ssa.values[r.0 as usize].op {
-            SsaOp::Undef | SsaOp::EntryValue(_) | SsaOp::AfterCall(_) | SsaOp::InitialSaved(_) => {}
+            SsaOp::Undef => {}
+            SsaOp::EntryValue(from) | SsaOp::AfterCall(from) if *from == reg => {}
             SsaOp::Param(p) if *p as usize == slot && slot > 0 => {}
             SsaOp::Phi { incoming, .. } => {
                 if seen_phis.insert(r) {
